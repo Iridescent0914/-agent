@@ -22,7 +22,11 @@ from app.schemas.question_import_s6 import S6CommitRequest, S6PreflightRequest
 from app.schemas.questions import QuestionReviewRequest
 from app.services.knowledge_catalog import formal_question_literacy
 from app.services.question_import import ImportProblem, OWNER_SCOPE, content_fingerprint
+from app.services.question_import import _purge_files
 from app.services.question_import_s3_images import image_bytes
+from app.services.question_import_s3_review import list_review_issues
+from app.services.question_import_s4_review import read_catalog_review
+from app.services.question_import_s5_review import read_item_reviews
 from app.services.question_import_s6_preflight import preflight_commit
 from app.services.question_review import promote_question
 
@@ -191,3 +195,79 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
         for path in created_files:
             path.unlink(missing_ok=True)
         raise
+
+
+def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
+    """Close a reviewed batch explicitly, then release temporary source files."""
+    batch = db.scalar(select(QuestionImportBatch).where(
+        QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE,
+    ).with_for_update())
+    if batch is None:
+        raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    if batch.status not in {"review_pending", "completed", "completed_with_unassigned"}:
+        raise ImportProblem("COMMIT_CONFLICT", "当前批次不能完成", 409)
+    if batch.status == "review_pending":
+        s3 = (batch.checkpoint or {}).get("s3") or {}
+        if (batch.stage != "s2_completed"
+                or (s3.get("global_dedupe") or {}).get("status") != "completed"
+                or (batch.source_mode == "separate"
+                    and (s3.get("separate_answers") or {}).get("status") != "completed")
+                or any((s3.get(task) or {}).get("status") in {"queued", "processing"}
+                       for task in ("answer_model_matching", "answer_generation", "labels"))):
+            raise ImportProblem("COMMIT_CONFLICT", "识别、去重或标签任务尚未结束，不能完成批次", 409)
+        items = list(db.scalars(select(QuestionImportItem).where(
+            QuestionImportItem.batch_id == batch_id,
+        ).order_by(QuestionImportItem.ordinal)))
+        reviews = {row["item_id"]: row for row in read_item_reviews(db, batch_id)["items"]}
+        catalog = {row["item_id"]: row for row in read_catalog_review(db, batch_id)["items"]}
+        unresolved = []
+        for item in items:
+            payload = item.payload or {}
+            if item.is_fake or payload.get("teacher_deleted_at") or payload.get("imported_question_id"):
+                continue
+            review = reviews.get(str(item.id))
+            skipped = catalog.get(str(item.id))
+            if review and review["valid"] and review["decision"] == "rejected":
+                continue
+            if (payload.get("teacher_decision") == "skipped_duplicate" and skipped
+                    and not skipped["candidate_stale"] and not skipped["catalog_stale"]
+                    and any(match["decision"] == "skip_existing" and not match["catalog_stale"]
+                            for match in skipped["matches"])):
+                continue
+            unresolved.append({"item_id": str(item.id), "ordinal": item.ordinal,
+                               "reason": "题目仍待审核或已审核但未正式提交"})
+        if unresolved:
+            raise ImportProblem("S6_BATCH_INCOMPLETE", "还有候选题未处理，本批次不能完成", 409,
+                                details=unresolved)
+        issues = list_review_issues(db, batch_id)
+        open_issues = sum(not (row.get("handling") or {}).get("valid") for row in issues)
+        linked_assets = {str(asset_id) for item in items if not (item.payload or {}).get("teacher_deleted_at")
+                         for asset_id in (((item.payload or {}).get("content") or {}).get("asset_ids") or [])}
+        image_assets = ((((batch.checkpoint or {}).get("s3") or {}).get("images") or {}).get("assets") or [])
+        unassigned_images = sum(str(asset.get("asset_id")) not in linked_assets
+                                and not asset.get("duplicate_of_kept_image") for asset in image_assets)
+        batch.status = "completed_with_unassigned" if open_issues or unassigned_images else "completed"
+        batch.stage = "s6_completed"
+        db.add(QuestionImportAuditEvent(
+            batch_id=batch_id, item_id=None, kind="complete", decision=batch.status,
+            detail={"unresolved_issues": open_issues, "unassigned_images": unassigned_images},
+            actor_scope=OWNER_SCOPE,
+        ))
+        db.commit()
+
+    cleanup_pending = False
+    if batch.files_purged_at is None:
+        folder = get_settings().question_import_dir.resolve() / str(batch.id)
+        root = get_settings().question_import_dir.resolve()
+        if folder.is_symlink() or folder.resolve().parent != root:
+            cleanup_pending = True
+        else:
+            try:
+                _purge_files(batch, now=datetime.now(timezone.utc))
+                db.commit()
+            except OSError:
+                db.rollback()
+                cleanup_pending = True
+    return {"batch_id": str(batch_id), "status": batch.status, "stage": batch.stage,
+            "files_purged_at": batch.files_purged_at.isoformat() if batch.files_purged_at else None,
+            "cleanup_pending": cleanup_pending}

@@ -10,22 +10,37 @@ export function apiUrl(path: string): string {
 }
 
 interface ApiErrorShape {
+  code?: string
   message?: string
   detail?: string
-  details?: Array<{ msg?: string }>
+  details?: unknown
+}
+
+export class ApiError extends Error {
+  constructor(message: string, public status: number, public code: string | undefined,
+    public details: unknown) {
+    super(message)
+    this.name = 'ApiError'
+  }
 }
 
 async function apiRequest<T>(path: string, options: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, options)
   if (!response.ok) {
     let message = `请求失败（${response.status}）`
+    let code: string | undefined
+    let details: unknown
     try {
       const body = (await response.json()) as ApiErrorShape
-      message = body.details?.map((detail) => detail.msg).filter(Boolean).join('；') || body.message || body.detail || message
+      details = body.details
+      code = body.code
+      const validationMessage = Array.isArray(details)
+        ? details.map((detail: { msg?: string }) => detail.msg).filter(Boolean).join('；') : ''
+      message = validationMessage || body.message || body.detail || message
     } catch {
       // Keep the status-based fallback when the server did not return JSON.
     }
-    throw new Error(message)
+    throw new ApiError(message, response.status, code, details)
   }
   if (response.status === 204) return undefined as T
   return (await response.json()) as T

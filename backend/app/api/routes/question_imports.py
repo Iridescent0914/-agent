@@ -43,7 +43,7 @@ from app.services.question_import_s5_review import (
     read_item_reviews, revoke_bulk_decision,
 )
 from app.services.question_import_s6_preflight import preflight_commit
-from app.services.question_import_s6_commit import commit_import
+from app.services.question_import_s6_commit import commit_import, complete_import_batch
 
 
 router = APIRouter(prefix="/question-imports", tags=["question-imports"])
@@ -255,6 +255,11 @@ def read_s6_preflight(batch_id: UUID, request: S6PreflightRequest,
 def commit_s6_import(batch_id: UUID, request: S6CommitRequest,
                      db: Session = Depends(get_db)):
     return commit_import(db, batch_id, request)
+
+
+@router.post("/{batch_id}/s6/complete")
+def complete_s6_import(batch_id: UUID, db: Session = Depends(get_db)):
+    return complete_import_batch(db, batch_id)
 
 
 @router.get("/{batch_id}/s5/summary")

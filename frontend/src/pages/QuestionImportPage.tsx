@@ -1,6 +1,6 @@
 import { Alert, Button, Card, Checkbox, Empty, Input, InputNumber, List, Modal, Progress, Select, Space, Table, Tag, Typography, message } from 'antd'
 import { useEffect, useState } from 'react'
-import { apiDelete, apiPost, apiPostForm, apiGet, apiPatch, apiUrl } from '../api/client'
+import { ApiError, apiDelete, apiPost, apiPostForm, apiGet, apiPatch, apiUrl } from '../api/client'
 import { RichQuestionText } from '../components/RichQuestionText'
 
 type Batch = {
@@ -57,6 +57,7 @@ type Candidate = {
     answer_match_status?: string
     teacher_decision?: string
     commit_intent?: 'library_only' | 'direct_pool' | null
+    imported_question_id?: string
     duplicate_status?: string
     label_status?: string
     tags?: { question_type?: string; difficulty?: number | null; main_kp_code?: string | null; grade?: string | null; chapter_code?: string | null; section?: string | null; core_literacies?: string[]; is_required?: boolean }
@@ -147,6 +148,37 @@ type S5ReviewDraft = { itemId: string; revision: number; route: 'library_only' |
 type S5BulkDraft = { selectedIds: string[]; route: 'library_only' | 'direct_pool'; reason: string;
   units: Record<string, AnswerUnitDraft[]>; preflight: S5Preflight | null; screening: S5Preflight | null }
 type S5IssueDraft = { issue: ReviewIssue; decision: 'acknowledged' | 'deferred' | 'ignored' | 'pending'; reason: string }
+type S6Selection = { item_id: string; expected_revision: number; question_event_id: string }
+type S6Request = { operation_id: string; items: S6Selection[] }
+type S6PreflightRow = { item_id: string; ordinal: number | null; current_revision: number | null;
+  route: 'library_only' | 'direct_pool' | null; blockers: S5Problem[]; warnings: S5Problem[]; eligible: boolean }
+type S6Preflight = { items: S6PreflightRow[]; summary: { selected: number; eligible: number; blocked: number;
+  library_only: number; direct_pool: number } }
+type S6Result = { count: number; replayed: boolean; items: Array<{ item_id: string; question_id: string;
+  route: 'library_only' | 'direct_pool'; grading_readiness: string }> }
+type S6Draft = { selectedIds: string[]; preflight: S6Preflight | null; requestItems: S6Selection[] | null;
+  pendingRequest: S6Request | null; result: S6Result | null; serverBlockers: S6PreflightRow[] | null }
+
+function s6PendingKey(batchId: string) { return `math-agent:s6-pending:${batchId}` }
+
+function readPendingS6(batchId: string): S6Request | null {
+  try {
+    const raw = localStorage.getItem(s6PendingKey(batchId))
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as S6Request
+    if (typeof parsed.operation_id === 'string' && Array.isArray(parsed.items)
+        && parsed.items.length > 0 && parsed.items.every((row) => typeof row.item_id === 'string'
+          && Number.isInteger(row.expected_revision) && typeof row.question_event_id === 'string')) return parsed
+  } catch { /* Invalid or unavailable browser storage; the server remains authoritative. */ }
+  return null
+}
+
+function savePendingS6(batchId: string, request: S6Request | null) {
+  try {
+    if (request) localStorage.setItem(s6PendingKey(batchId), JSON.stringify(request))
+    else localStorage.removeItem(s6PendingKey(batchId))
+  } catch { /* Keep the request in component state when browser storage is unavailable. */ }
+}
 
 function defaultAnswerUnit(item: Candidate): AnswerUnitDraft {
   const questionType = item.payload.tags?.question_type
@@ -234,6 +266,8 @@ function teacherFacingBatch(batch: Batch): Batch {
 }
 
 function stageLabel(batch: Batch): string {
+  if (batch.stage === 's6_completed') return batch.status === 'completed_with_unassigned'
+    ? '批次已完成，部分来源材料未分配' : '批次已完成'
   if (batch.stage === 'awaiting_s2') return '文件已校验，等待题目识别'
   if (batch.stage === 's2_queued') return '等待识别题目文件'
   if (batch.stage === 's2_processing') return '正在识别题目文件页段'
@@ -345,6 +379,9 @@ export function QuestionImportPage() {
   const [bulkDraft, setBulkDraft] = useState<S5BulkDraft | null>(null)
   const [bulkBusy, setBulkBusy] = useState(false)
   const [bulkRevokeBusy, setBulkRevokeBusy] = useState(false)
+  const [s6Draft, setS6Draft] = useState<S6Draft | null>(null)
+  const [s6Busy, setS6Busy] = useState(false)
+  const [s6CompleteBusy, setS6CompleteBusy] = useState(false)
   const [figureTextBusy, setFigureTextBusy] = useState<string | null>(null)
   const [issueDraft, setIssueDraft] = useState<S5IssueDraft | null>(null)
   const [issueBusy, setIssueBusy] = useState(false)
@@ -362,6 +399,7 @@ export function QuestionImportPage() {
     setS5Summary(null)
     setS5Reviews(null)
     setReviewDraft(null)
+    setS6Draft(null)
     setIssueDraft(null)
     setAnswerSourceDraft(null)
   }
@@ -568,6 +606,10 @@ export function QuestionImportPage() {
       setCatalogReviewResult(savedReview)
       setS5Summary(summary)
       setS5Reviews(reviews)
+      const pending = readPendingS6(id)
+      setS6Draft(pending ? { selectedIds: pending.items.map((row) => row.item_id),
+        preflight: null, requestItems: pending.items, pendingRequest: pending,
+        result: null, serverBlockers: null } : null)
       if (imageRows !== initialImages) await refreshS5(id)
     } catch (error) { message.error(error instanceof Error ? error.message : '候选题加载失败') }
   }
@@ -835,6 +877,109 @@ export function QuestionImportPage() {
           message.error(error instanceof Error ? error.message : '全部撤回失败，请刷新后重试')
           await viewCandidates(batchId)
         } finally { setBulkRevokeBusy(false) }
+      },
+    })
+  }
+
+  function openS6Commit() {
+    if (!selectedBatchId) return
+    const pending = readPendingS6(selectedBatchId)
+    setS6Draft({ selectedIds: pending?.items.map((row) => row.item_id)
+      || approvedReviewRows.slice(0, 200).map((row) => row.item_id),
+      preflight: null, requestItems: pending?.items || null, pendingRequest: pending,
+      result: null, serverBlockers: null })
+  }
+
+  async function previewS6Commit() {
+    if (!selectedBatchId || !s6Draft || s6Draft.pendingRequest) return
+    if (!s6Draft.selectedIds.length) { message.warning('请先选择要正式入库的题目'); return }
+    const selections = s6Draft.selectedIds.map((id) => {
+      const item = candidates.find((row) => row.id === id)
+      const review = approvedReviewRows.find((row) => row.item_id === id)
+      return item && review?.question_event_id ? { item_id: id, expected_revision: item.revision,
+        question_event_id: review.question_event_id } : null
+    })
+    if (selections.some((row) => row === null)) {
+      message.warning('拟入库清单已变化，请刷新批次后重新选择'); return
+    }
+    setS6Busy(true)
+    try {
+      const requestItems = selections as S6Selection[]
+      const preflight = await apiPost<S6Preflight>(`/question-imports/${selectedBatchId}/s6/preflight`,
+        { items: requestItems })
+      setS6Draft((current) => current ? { ...current, preflight, requestItems,
+        serverBlockers: null } : current)
+    } catch (error) { message.error(error instanceof Error ? error.message : '正式提交预检失败') }
+    finally { setS6Busy(false) }
+  }
+
+  async function submitS6Commit(request: S6Request) {
+    if (!selectedBatchId) return
+    const batchId = selectedBatchId
+    savePendingS6(batchId, request)
+    setS6Draft((current) => current ? { ...current, pendingRequest: request, serverBlockers: null } : current)
+    setS6Busy(true)
+    try {
+      const result = await apiPost<S6Result>(`/question-imports/${batchId}/s6/commit`, request)
+      savePendingS6(batchId, null)
+      setS6Draft((current) => current ? { ...current, pendingRequest: null, result,
+        preflight: null, requestItems: null, serverBlockers: null } : current)
+      message.success(result.replayed ? `已找回上次提交结果，共 ${result.count} 题` : `已正式入库 ${result.count} 题`)
+      const refreshed = await Promise.allSettled([
+        apiGet<Candidate[]>(`/question-imports/${batchId}/items`).then(setCandidates),
+        refreshS5(batchId), reload(batchId),
+      ])
+      if (refreshed.some((row) => row.status === 'rejected')) message.warning('入库成功，批次信息刷新未完成，请点击刷新')
+    } catch (error) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+        savePendingS6(batchId, null)
+        const serverBlockers = error.code === 'S6_COMMIT_BLOCKED' && Array.isArray(error.details)
+          ? error.details as S6PreflightRow[] : null
+        setS6Draft((current) => current ? { ...current, pendingRequest: null,
+          preflight: null, requestItems: null, serverBlockers } : current)
+        message.error(error.message)
+      } else {
+        message.warning('提交结果尚未确认。请在本页使用同一操作编号重试；关闭页面后也可重新打开该批次继续重试。')
+      }
+    } finally { setS6Busy(false) }
+  }
+
+  function confirmS6Commit() {
+    if (!selectedBatchId || !s6Draft || s6Busy) return
+    if (s6Draft.pendingRequest) { void submitS6Commit(s6Draft.pendingRequest); return }
+    if (!s6Draft.preflight || !s6Draft.requestItems
+        || s6Draft.preflight.summary.selected !== s6Draft.selectedIds.length
+        || s6Draft.preflight.summary.blocked > 0) {
+      message.warning('请先通过本次所选题目的正式提交预检'); return
+    }
+    const batchId = selectedBatchId
+    const request: S6Request = { operation_id: crypto.randomUUID(), items: s6Draft.requestItems }
+    const warningCount = s6Draft.preflight.items.reduce((total, row) => total + row.warnings.length, 0)
+    Modal.confirm({
+      title: `确认正式入库 ${request.items.length} 题？`,
+      content: `其中仅入题库 ${s6Draft.preflight.summary.library_only} 题，直接进入自动组卷池 ${s6Draft.preflight.summary.direct_pool} 题。${warningCount ? `预检有 ${warningCount} 条提醒，请确认已逐题核对。` : ''}提交后题目将从待审清单移出；其余候选题继续保留。`,
+      okText: '确认正式入库', cancelText: '继续核对',
+      onOk: () => { if (selectedBatchId === batchId) return submitS6Commit(request) },
+    })
+  }
+
+  function confirmS6Complete() {
+    if (!selectedBatchId || s6CompleteBusy) return
+    const batchId = selectedBatchId
+    Modal.confirm({
+      title: '确认完成该导入批次？',
+      content: '系统会再次检查是否还有未处理或已审核但未提交的候选题。完成后不能再编辑本批次，并会清理临时源文件和题图；已入库题目及正式题图保留。',
+      okText: '完成批次', cancelText: '继续处理',
+      onOk: async () => {
+        setS6CompleteBusy(true)
+        try {
+          const result = await apiPost<{ status: string; cleanup_pending: boolean }>(
+            `/question-imports/${batchId}/s6/complete`, {})
+          closeCandidateModal()
+          await reload(batchId)
+          message.success(result.cleanup_pending ? '批次已完成，临时文件清理将在后续重试' : '批次已完成，临时文件已清理')
+        } catch (error) { message.error(error instanceof Error ? error.message : '批次尚不能完成') }
+        finally { setS6CompleteBusy(false) }
       },
     })
   }
@@ -1435,7 +1580,7 @@ export function QuestionImportPage() {
           onClick={() => void saveBulkReview('rejected')}>整批拒绝所选题目</Button>
       </Space>}>
       {bulkDraft && <Space direction="vertical" size="middle" style={{ width: '100%', maxHeight: '68vh', overflowY: 'auto' }}>
-        <Alert showIcon type="info" message="这里保存教师审核意向；正式入库将在后续步骤执行。任一所选题被阻断，本次整批操作都不会保存。" />
+        <Alert showIcon type="info" message="这里保存教师审核意向；审核完成后还需在正式提交区入库。任一所选题被阻断，本次整批操作都不会保存。" />
         <Space wrap>
           <Typography.Text strong>拟入库路径</Typography.Text>
           <Select aria-label="批量拟入库路径" style={{ width: 280 }} value={bulkDraft.route}
@@ -1512,6 +1657,72 @@ export function QuestionImportPage() {
           message={`预检 ${bulkDraft.preflight.summary.selected} 题：通过 ${bulkDraft.preflight.summary.eligible}，阻断 ${bulkDraft.preflight.summary.blocked}`} />}
         <label>批量拒绝理由（拒绝时必填）<Input.TextArea rows={2} maxLength={500} value={bulkDraft.reason}
           onChange={(event) => setBulkDraft((current) => current ? { ...current, reason: event.target.value } : current)} /></label>
+      </Space>}
+    </Modal>
+    <Modal title="正式提交题目" open={!!s6Draft} width={1050}
+      onCancel={() => { if (!s6Busy) setS6Draft(null) }}
+      footer={<Space wrap>
+        <Button disabled={s6Busy} onClick={() => setS6Draft(null)}>关闭</Button>
+        {!s6Draft?.pendingRequest && !s6Draft?.result && <Button loading={s6Busy}
+          disabled={!s6Draft?.selectedIds.length} onClick={() => void previewS6Commit()}>预检所选题目</Button>}
+        {!s6Draft?.result && <Button type="primary" loading={s6Busy}
+          disabled={!s6Draft?.pendingRequest && (!s6Draft?.preflight || !!s6Draft.preflight.summary.blocked
+            || s6Draft.preflight.summary.selected !== s6Draft.selectedIds.length)}
+          onClick={confirmS6Commit}>{s6Draft?.pendingRequest ? '用原操作编号重试' : '确认正式入库'}</Button>}
+      </Space>}>
+      {s6Draft && <Space direction="vertical" size="middle" style={{ width: '100%', maxHeight: '68vh', overflowY: 'auto' }}>
+        {s6Draft.pendingRequest ? <Alert showIcon type="warning" message="上次提交结果尚未确认"
+          description={<>请用原操作编号重试，系统会返回首次提交结果，不会重复建题。操作编号：<Typography.Text copyable>{s6Draft.pendingRequest.operation_id}</Typography.Text></>} />
+          : s6Draft.result ? <Alert showIcon type="success"
+            message={`${s6Draft.result.replayed ? '已找回' : '已完成'} ${s6Draft.result.count} 道题的正式入库结果`} />
+            : <Alert showIcon type="info" message="正式提交会创建题库题目"
+              description="仅入题库的题目仍需后续答案审核；直接入池的题目可用于自动组卷。服务器会在提交事务中重新核对审核、标签和查重状态。" />}
+        {!s6Draft.pendingRequest && !s6Draft.result && <>
+          <Space wrap>
+            <Button size="small" disabled={s6Busy} onClick={() => setS6Draft((current) => current ? {
+              ...current, selectedIds: approvedReviewRows.slice(0, 200).map((row) => row.item_id),
+              preflight: null, requestItems: null, serverBlockers: null } : current)}>选择全部已审核题</Button>
+            <Typography.Text>所选 {s6Draft.selectedIds.length} 题；未选 {Math.max(0, approvedReviewRows.length - s6Draft.selectedIds.length)} 题；待审 {s5Summary?.counts.pending ?? 0} 题。每次最多 200 题。</Typography.Text>
+          </Space>
+          <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid #eee', padding: 8 }}>
+            {approvedReviewRows.map((review) => {
+              const item = candidates.find((row) => row.id === review.item_id)
+              if (!item) return null
+              return <div key={item.id} style={{ marginBottom: 6 }}><Checkbox
+                checked={s6Draft.selectedIds.includes(item.id)}
+                disabled={s6Busy || (!s6Draft.selectedIds.includes(item.id) && s6Draft.selectedIds.length >= 200)}
+                onChange={(event) => setS6Draft((current) => current ? { ...current,
+                  selectedIds: event.target.checked ? [...current.selectedIds, item.id]
+                    : current.selectedIds.filter((id) => id !== item.id),
+                  preflight: null, requestItems: null, serverBlockers: null } : current)}>
+                第 {item.ordinal} 题 · {review.route === 'direct_pool' ? '直接入自动组卷池' : '仅入题库'} · {item.payload.content.question_text.slice(0, 90)}
+              </Checkbox></div>
+            })}
+            {!approvedReviewRows.length && <Empty description="当前没有可提交的已审核题目" />}
+          </div>
+        </>}
+        {s6Draft.preflight && <Alert showIcon type={s6Draft.preflight.summary.blocked ? 'warning' : 'success'}
+          message={`预检 ${s6Draft.preflight.summary.selected} 题：通过 ${s6Draft.preflight.summary.eligible}，阻断 ${s6Draft.preflight.summary.blocked}`}
+          description={`仅入题库 ${s6Draft.preflight.summary.library_only} 题；直接入池 ${s6Draft.preflight.summary.direct_pool} 题。`} />}
+        {s6Draft.serverBlockers && <Alert showIcon type="warning" message="提交前状态已变化，本次没有写入题库；请查看阻断原因并重新预检" />}
+        {(s6Draft.preflight?.items || s6Draft.serverBlockers || []).map((row) => {
+          const item = candidates.find((candidate) => candidate.id === row.item_id)
+          return <Card size="small" key={row.item_id} title={`第 ${row.ordinal ?? item?.ordinal ?? '?'} 题 · ${row.route === 'direct_pool' ? '直接入池' : '仅入题库'}`}
+            extra={<Tag color={row.eligible ? 'green' : 'red'}>{row.eligible ? '预检通过' : '有阻断项'}</Tag>}>
+            {item && <><RichQuestionText text={item.payload.content.question_text} assets={[]} />
+              {item.payload.content.options.map((option) => <RichQuestionText key={option.key} text={`${option.key}. ${option.text}`} assets={[]} />)}
+              {item.payload.content.asset_ids?.map((assetId) => selectedBatch && images?.files_available && <img key={assetId} alt={`第 ${item.ordinal} 题题图`}
+                src={apiUrl(`/question-imports/${selectedBatch.id}/s3/images/${assetId}/content`)} className="question-import-review-image" />)}
+              <Typography.Paragraph type="secondary">答案：{item.payload.answers?.find((answer) => answer.answer_id === item.payload.selected_answer_id)?.text || '尚无确认答案'}；知识点：{labelCatalog.find((point) => point.code === item.payload.tags?.main_kp_code)?.name || '待确认'}</Typography.Paragraph></>}
+            {row.blockers.map((problem, index) => <Typography.Paragraph type="danger" key={`b-${index}`}>阻断：{problem.message}</Typography.Paragraph>)}
+            {row.warnings.map((problem, index) => <Typography.Paragraph type="warning" key={`w-${index}`}>提醒：{problem.message}</Typography.Paragraph>)}
+          </Card>
+        })}
+        {s6Draft.result?.items.map((row) => <Card key={row.item_id} size="small"
+          title={`${row.route === 'direct_pool' ? '已进入自动组卷池' : '已进入题库，答案待审核'}`}>
+          <a href={`/questions/${row.question_id}`} target="_blank" rel="noopener noreferrer">打开正式题详情</a>
+          <Typography.Text type="secondary" style={{ marginLeft: 12 }}>来源候选题 {row.item_id}</Typography.Text>
+        </Card>)}
       </Space>}
     </Modal>
     <Modal title="逐题审核与预检" open={!!reviewDraft} width={1050}
@@ -1670,6 +1881,13 @@ export function QuestionImportPage() {
       {s5Summary && <Card size="small" title="教师审核概况" style={{ marginBottom: 16 }}>
         <Button style={{ marginBottom: 10 }} type="primary" disabled={!canEditCandidates || s5Summary.counts.pending === 0}
           onClick={openBulkReview}>批量预检与审核</Button>
+        <Space wrap style={{ marginBottom: 10, marginLeft: 8 }}>
+          <Button type="primary" disabled={!canEditCandidates || (!approvedReviewRows.length && !readPendingS6(selectedBatchId || ''))}
+            onClick={openS6Commit}>{readPendingS6(selectedBatchId || '') ? '继续核对上次提交' : `正式提交已审核题（${approvedReviewRows.length}）`}</Button>
+          <Button disabled={!canEditCandidates || s5Summary.counts.pending > 0 || s5Summary.counts.approved > 0
+            || s5Summary.counts.invalid_review_records > 0 || !!readPendingS6(selectedBatchId || '')}
+            loading={s6CompleteBusy} onClick={confirmS6Complete}>完成批次并清理临时文件</Button>
+        </Space>
         <Space wrap>
           <Tag color="blue">真实候选 {s5Summary.counts.active_real}</Tag>
           <Tag>待审 {s5Summary.counts.pending}</Tag>
@@ -1683,7 +1901,7 @@ export function QuestionImportPage() {
         <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 4 }}>
           查重未检查 {s5Summary.counts.missing_catalog_check} 题，已过期 {s5Summary.counts.stale_catalog_check} 题；相同题 {s5Summary.counts.exact_match_items} 题，可能相似 {s5Summary.counts.near_match_items} 题；待认领答案 {s5Summary.counts.unassigned_answer_issues} 条，待认领题图 {s5Summary.counts.unassigned_images} 张。
         </Typography.Paragraph>
-        <Typography.Text type="secondary">选择“批量预检与审核”中的“题目与答案直接入池”，系统会预填当前答案；教师核对后可批量确认拟入池意向。正式入库和入池将在后续步骤完成。</Typography.Text>
+        <Typography.Text type="secondary">先确认审核意向，再点击“正式提交已审核题”查看逐题阻断项与入库路径。可分批提交；所有候选题处理完后再完成批次。</Typography.Text>
         {!!approvedReviewRows.length && <details style={{ marginTop: 8 }}>
           <summary>查看拟入库清单</summary>
           <Space direction="vertical" size="small" style={{ marginTop: 8, width: '100%' }}>

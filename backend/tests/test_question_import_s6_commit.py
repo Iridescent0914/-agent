@@ -17,7 +17,7 @@ from app.schemas.question_import_s6 import S6CommitRequest
 from app.services.question_import import ImportProblem
 from app.services.question_import_s4_review import _candidate_signature
 from app.services.question_import_s5_review import decide_item
-from app.services.question_import_s6_commit import commit_import
+from app.services.question_import_s6_commit import commit_import, complete_import_batch
 from tests.test_question_import_s5_preflight import _case, _second_item, db  # noqa: F401
 
 
@@ -120,6 +120,9 @@ def test_formal_image_is_copied_out_of_temporary_import_dir(db, tmp_path, monkey
     target = get_settings().teacher_asset_dir / question.assets[0]["path"].split("/")[-1]
     assert question.has_image is True
     assert target.read_bytes() == image
+    complete_import_batch(db, batch.id)
+    assert target.read_bytes() == image
+    assert not (get_settings().question_import_dir / str(batch.id)).exists()
 
 
 def test_failed_pool_promotion_rolls_back_question_and_removes_new_asset(db, tmp_path, monkeypatch):
@@ -163,3 +166,49 @@ def test_commit_http_contract_and_idempotent_retry(db):
     assert first.json()["count"] == 1
     assert second.json()["replayed"] is True
     assert second.json()["items"] == first.json()["items"]
+
+
+def test_complete_requires_all_candidates_resolved_and_is_repeatable(db):
+    batch, item, _ = _case(db)
+    with pytest.raises(ImportProblem) as error:
+        complete_import_batch(db, batch.id)
+    assert error.value.code == "S6_BATCH_INCOMPLETE"
+    approval = _approve(db, batch, item)
+    with pytest.raises(ImportProblem) as uncommitted:
+        complete_import_batch(db, batch.id)
+    assert uncommitted.value.code == "S6_BATCH_INCOMPLETE"
+    commit_import(db, batch.id, _request([(item, approval)]))
+    completed = complete_import_batch(db, batch.id)
+    assert completed["status"] == "completed"
+    assert completed["stage"] == "s6_completed"
+    assert completed["cleanup_pending"] is False
+    assert complete_import_batch(db, batch.id)["status"] == "completed"
+
+
+def test_complete_purges_temporary_source_after_formal_commit(db, tmp_path, monkeypatch):
+    batch, item, _ = _case(db)
+    monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    source_id = uuid.uuid4()
+    batch.files = [{"file_id": str(source_id), "original_name": "questions.pdf", "role": "questions"}]
+    source = get_settings().question_import_dir / str(batch.id) / source_id.hex
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"temporary source")
+    approval = _approve(db, batch, item)
+    result = commit_import(db, batch.id, _request([(item, approval)]))
+    question_id = uuid.UUID(result["items"][0]["question_id"])
+    closed = complete_import_batch(db, batch.id)
+    assert closed["files_purged_at"] is not None
+    assert not source.exists()
+    assert db.get(Question, question_id) is not None
+
+
+def test_complete_http_reports_unfinished_candidates(db):
+    batch, _, _ = _case(db)
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(f"/api/v1/question-imports/{batch.id}/s6/complete")
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert response.status_code == 409
+    assert response.json()["code"] == "S6_BATCH_INCOMPLETE"
+    assert response.json()["details"][0]["ordinal"] == 1
