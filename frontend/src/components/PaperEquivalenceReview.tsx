@@ -105,8 +105,7 @@ export function PaperEquivalenceReview({ data, onAdopted }: { data: SubmissionDe
         <Alert type="info" showIcon message="先检查整卷，再统一发起必要的逐空判断"
           description="规则已确认的答案直接保留；结合发布题干和目标空位，判断学生答案在本空是否可接受。模型建议经教师按题确认后，才更新评分与画像。" />
         {status && <Typography.Text>{status.provider === 'fake' ? '模拟模式：结果不能用于正式评分' : `文本模型：${status.model ?? '尚未配置'}`}</Typography.Text>}
-        {status?.budget && <Typography.Text>本库累计调用 {status.budget.calls}/{status.budget.max_calls} 次，估算 ¥{status.budget.estimated_cost_cny.toFixed(4)} / ¥{status.budget.max_budget_cny}。
-          {status.budget.unknown_calls > 0 && '存在用量未知的调用，费用估算可能偏低；可直接发起或重试。'}</Typography.Text>}
+        {status?.budget && <Typography.Text>本库累计调用 {status.budget.calls}/{status.budget.max_calls} 次，估算 ¥{status.budget.estimated_cost_cny.toFixed(4)} / ¥{status.budget.max_budget_cny}。</Typography.Text>}
         {error && <Alert type="error" showIcon message={error} />}
         {data.items.map(item => <AdoptedEquivalenceReview key={item.id} item={item} />)}
         <Button onClick={() => void inspect()} loading={busy}>检查或刷新整卷</Button>

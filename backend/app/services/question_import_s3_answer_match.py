@@ -74,7 +74,7 @@ def _validate_response(body: dict[str, Any], context: dict[str, Any]) -> list[di
             raise ValueError("truncated")
         output = MatchOutput.model_validate_json(choice["message"]["content"])
     except (KeyError, IndexError, TypeError, ValueError, ValidationError) as exc:
-        raise ImportProblem("S3_MATCH_OUTPUT_INVALID", "答案配对模型输出无效；本次调用可能已产生费用") from exc
+        raise ImportProblem("S3_MATCH_OUTPUT_INVALID", "答案配对模型输出无效") from exc
     answers = {row["answer_id"] for row in context["answers"]}
     candidates = {row["item_id"] for row in context["questions"]}
     seen: set[str] = set()
@@ -123,7 +123,7 @@ class QwenAnswerMatchProvider:
                 response.raise_for_status()
                 body = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise ImportProblem("MODEL_REQUEST_FAILED", "答案配对模型请求失败；可点击重试，实际费用可能高于估算") from exc
+            raise ImportProblem("MODEL_REQUEST_FAILED", "答案配对模型请求失败，请点击重试") from exc
         if capture_response is not None:
             capture_response(body)
         decisions = _validate_response(body, context)
@@ -620,7 +620,7 @@ def process_answer_matching_one() -> bool:
                                "price_snapshot": _price_snapshot()}))
         if meta["estimated_cny"] is None:
             _finish_group(batch_id, token, group["index"], None, meta, "failed",
-                          "答案配对模型用量未知；可点击重试，实际费用可能高于估算")
+                          "答案配对任务已暂停，请点击重试")
         else:
             _finish_group(batch_id, token, group["index"], decisions, meta, None, None)
     except Exception as exc:
@@ -638,7 +638,7 @@ def process_answer_matching_one() -> bool:
         _finish_group(batch_id, token, group["index"], None,
                       {"usage": usage, "estimated_cny": cost,
                        "model": settings.question_import_s2_model, "price_snapshot": prices}, "failed",
-                      str(exc) if isinstance(exc, ImportProblem) else "答案配对失败，可点击重试；实际费用可能高于估算")
+                      str(exc) if isinstance(exc, ImportProblem) else "答案配对失败，请点击重试")
     return True
 
 

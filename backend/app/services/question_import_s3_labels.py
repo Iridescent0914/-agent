@@ -147,7 +147,7 @@ def _read_label_artifact(path: Path, group: list[dict[str, Any]], allowed: dict[
             raise ValueError("truncated")
         value = json.loads(choice["message"]["content"])
     except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "标签模型响应不完整；本次调用可能已产生费用") from exc
+        raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "标签模型响应不完整") from exc
     usage = raw.get("usage") or {}
     return validate_suggestions(value, group, allowed), {
         "usage": usage, "estimated_cny": _text_cost(usage),
@@ -288,14 +288,14 @@ class QwenLabelProvider:
                 if capture is not None:
                     capture(raw, round(time.monotonic() - started, 3))
         except (httpx.HTTPError, ValueError) as exc:
-            raise ImportProblem("MODEL_REQUEST_FAILED", "标签建议请求失败；本次调用可能已产生费用") from exc
+            raise ImportProblem("MODEL_REQUEST_FAILED", "标签建议请求失败") from exc
         try:
             choice = raw["choices"][0]
             if choice["finish_reason"] != "stop":
                 raise ValueError("truncated")
             value = json.loads(choice["message"]["content"])
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "标签模型响应不完整；本次调用可能已产生费用") from exc
+            raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "标签模型响应不完整") from exc
         suggestions = validate_suggestions(value, group, allowed)
         usage = raw.get("usage") or {}
         return suggestions, {"usage": usage, "estimated_cny": _text_cost(usage),
@@ -508,7 +508,7 @@ def _process_parallel_labels_one() -> bool:
             if missing:
                 state.update({"status": "paused", "cost_unknown": True,
                               "error_code": "S3_LABEL_COST_UNKNOWN",
-                              "error_message": "标签调用中断，部分请求用量未知；可点击重试，实际费用可能高于估算"})
+                              "error_message": "标签任务中断，请点击重试"})
                 s3["labels"] = state
                 checkpoint["s3"] = s3
                 batch.checkpoint = checkpoint
@@ -623,7 +623,7 @@ def _process_parallel_labels_one() -> bool:
                           "error_message": str(first_error)})
         elif state.get("cost_unknown"):
             state.update({"status": "paused", "error_code": "S3_LABEL_COST_UNKNOWN",
-                          "error_message": "标签调用用量未知；可点击重试，实际费用可能高于估算"})
+                          "error_message": "标签任务已暂停，请点击重试"})
         elif any(group["status"] == "pending" for group in state["groups"]):
             if float(state["estimated_cny"]) >= float(state["budget_cny"]):
                 state.update({"status": "paused", "error_code": "S3_LABEL_BUDGET",
@@ -681,7 +681,7 @@ def process_labels_one() -> bool:
                 pass
             state.update({"status": "paused", "cost_unknown": True,
                           "error_code": "S3_LABEL_COST_UNKNOWN",
-                          "error_message": "标签调用中断，用量未确认；可点击重试，实际费用可能高于估算"})
+                          "error_message": "标签任务中断，请点击重试"})
             s3["labels"] = state
             checkpoint["s3"] = s3
             batch.checkpoint = checkpoint
@@ -798,7 +798,7 @@ def process_labels_one() -> bool:
         if meta.get("estimated_cny") is None:
             state.update({"status": "paused", "cost_unknown": True,
                           "error_code": "S3_LABEL_COST_UNKNOWN",
-                          "error_message": "本组用量未知；可点击重试，实际费用可能高于估算"})
+                          "error_message": "标签任务已暂停，请点击重试"})
         else:
             state["estimated_cny"] = round(float(state["estimated_cny"]) + meta["estimated_cny"], 6)
             state["status"] = "completed" if not any(row["status"] == "pending" for row in state["groups"]) else "queued"

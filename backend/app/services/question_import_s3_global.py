@@ -49,7 +49,7 @@ def _queue_separate_answers_after_dedupe(db: Session, batch: QuestionImportBatch
         s3["separate_answers"] = {
             "status": "paused", "calls": 0, "estimated_cny": 0.0,
             "error_code": "S3_ANSWER_BUDGET",
-            "error_message": ("题目识别用量未知；可手动点击识别答案，实际费用可能高于估算"
+            "error_message": ("题目识别已暂停；可手动点击识别答案"
                               if s2.get("cost_unknown") else
                               "题目识别和去重已用完估算预算，请增加预算后继续识别答案"),
         }
@@ -199,7 +199,7 @@ class QwenGlobalDedupProvider:
                 raise ValueError("truncated")
             output = GlobalDedupOutput.model_validate_json(choice["message"]["content"])
         except (KeyError, IndexError, TypeError, ValueError, ValidationError) as exc:
-            raise ImportProblem("INVALID_MODEL_OUTPUT", "整批模型判重结果无效；本次调用可能已产生费用") from exc
+            raise ImportProblem("INVALID_MODEL_OUTPUT", "整批模型判重结果无效") from exc
         ids = {question["item_id"] for question in context["questions"]}
         removed: set[str] = set()
         for decision in output.duplicates:
@@ -279,7 +279,7 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
     except Exception:
         result = {"status": "failed", "version": GLOBAL_DEDUPE_VERSION,
                   "reserved_cny": round(minimum_cost, 6),
-                  "error_code": "S3_GLOBAL_FAILED", "error_message": "整批判重失败；本次调用可能已产生费用",
+                  "error_code": "S3_GLOBAL_FAILED", "error_message": "整批判重失败",
                   "cost_may_have_occurred": True}
     batch = db.scalar(select(QuestionImportBatch).where(QuestionImportBatch.id == batch_id).with_for_update())
     checkpoint = dict(batch.checkpoint or {})

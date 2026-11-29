@@ -30,6 +30,8 @@ ANSWER_GENERATION_VERSION = "s3-answer-generation-v4"
 GROUP_SIZE = 8
 MAX_GROUP_CHARACTERS = 24_000
 MAX_IMAGES_PER_GROUP = 8
+TARGET_GROUP_CHARACTERS = 4_000
+TARGET_IMAGES_PER_GROUP = 2
 MAX_OUTPUT_TOKENS = 8192
 logger = logging.getLogger(__name__)
 
@@ -65,31 +67,68 @@ def _eligible(item: QuestionImportItem) -> bool:
 
 
 def _groups(items: list[QuestionImportItem]) -> list[dict[str, Any]]:
-    groups: list[dict[str, Any]] = []
-    current: list[dict[str, Any]] = []
-    characters = images = 0
+    entries: list[dict[str, Any]] = []
     for item in items:
         content = item.payload.get("content") or {}
-        entry = {"item_id": str(item.id), "revision": item.revision, "fingerprint": _fingerprint(item),
-                 "question_text": content.get("question_text") or "", "options": content.get("options") or [],
-                 "subquestions": (item.payload.get("extraction") or {}).get("subquestions") or [],
-                 "diagram_clues": (item.payload.get("extraction") or {}).get("diagram_clues") or [],
-                 "figure_status": (item.payload.get("extraction") or {}).get("figure_status"),
-                 "asset_ids": content.get("asset_ids") or []}
+        entries.append({"item_id": str(item.id), "revision": item.revision, "fingerprint": _fingerprint(item),
+                        "question_text": content.get("question_text") or "", "options": content.get("options") or [],
+                        "subquestions": (item.payload.get("extraction") or {}).get("subquestions") or [],
+                        "diagram_clues": (item.payload.get("extraction") or {}).get("diagram_clues") or [],
+                        "figure_status": (item.payload.get("extraction") or {}).get("figure_status"),
+                        "asset_ids": content.get("asset_ids") or []})
+    return [{"index": index, "status": "pending", "items": chunk}
+            for index, chunk in enumerate(_partition_entries(entries))]
+
+
+def _partition_entries(entries: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    chunks: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    characters = images = 0
+    for entry in entries:
         length = len(json.dumps(entry, ensure_ascii=False))
         count = len(entry["asset_ids"])
         if length > MAX_GROUP_CHARACTERS or count > MAX_IMAGES_PER_GROUP:
             raise ImportProblem("S3_ANSWER_INPUT_TOO_LARGE", "单题内容或图片过多，请先人工整理", 409)
         if current and (len(current) >= GROUP_SIZE or characters + length > MAX_GROUP_CHARACTERS
-                        or images + count > MAX_IMAGES_PER_GROUP):
-            groups.append({"index": len(groups), "status": "pending", "items": current})
+                        or images + count > TARGET_IMAGES_PER_GROUP
+                        or characters + length > TARGET_GROUP_CHARACTERS):
+            chunks.append(current)
             current, characters, images = [], 0, 0
         current.append(entry)
         characters += length
         images += count
     if current:
-        groups.append({"index": len(groups), "status": "pending", "items": current})
-    return groups
+        chunks.append(current)
+    return chunks
+
+
+def _split_failed_group_for_retry(state: dict[str, Any]) -> None:
+    if state.get("error_code") != "MODEL_RESPONSE_TIMEOUT":
+        return
+    groups = state.get("groups") or []
+    failed = next((row for row in groups if row.get("status") == "pending" and row.get("attempts")), None)
+    if failed is None:
+        return
+    attempts = failed["attempts"]
+    if attempts[-1].get("error_code") != "MODEL_RESPONSE_TIMEOUT":
+        return
+    chunks = _partition_entries(failed["items"])
+    if (len(chunks) < 2 and len(failed["items"]) > 1
+            and len(attempts) >= 2
+            and all(row.get("error_code") == "MODEL_RESPONSE_TIMEOUT" for row in attempts[-2:])):
+        midpoint = len(failed["items"]) // 2
+        chunks = [failed["items"][:midpoint], failed["items"][midpoint:]]
+    if len(chunks) < 2:
+        return
+    next_index = max(row["index"] for row in groups) + 1
+    replacements = [{"index": next_index + offset, "status": "pending", "items": chunk}
+                    for offset, chunk in enumerate(chunks)]
+    state.setdefault("split_groups", []).append({**failed,
+        "split_at": datetime.now(timezone.utc).isoformat(),
+        "split_reason": "response_timeout",
+        "split_into": [row["index"] for row in replacements]})
+    position = groups.index(failed)
+    groups[position:position + 1] = replacements
 
 
 def validate_answers(value: object, group: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -115,6 +154,7 @@ class QwenAnswerGenerationProvider:
         self.settings = get_settings()
         self.transport = transport
         self.last_response: dict[str, Any] | None = None
+        self.last_elapsed_seconds: float | None = None
 
     def generate(self, group: list[dict[str, Any]], images: dict[str, list[tuple[str, bytes]]]
                  ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -169,15 +209,29 @@ class QwenAnswerGenerationProvider:
                 response.raise_for_status()
                 raw = response.json()
                 self.last_response = raw
-        except (httpx.HTTPError, ValueError) as exc:
-            raise ImportProblem("MODEL_REQUEST_FAILED", "答案生成请求失败；本次调用可能已产生费用") from exc
+        except httpx.ReadTimeout as exc:
+            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "等待答案生成模型响应超时；重试时会检查是否需要拆小分组") from exc
+        except httpx.ConnectTimeout as exc:
+            raise ImportProblem("MODEL_CONNECTION_TIMEOUT", "连接答案生成服务超时") from exc
+        except httpx.TimeoutException as exc:
+            raise ImportProblem("MODEL_TRANSPORT_TIMEOUT", "答案生成请求传输超时") from exc
+        except httpx.HTTPStatusError as exc:
+            raise ImportProblem("MODEL_HTTP_ERROR",
+                                f"答案生成服务返回 HTTP {exc.response.status_code}") from exc
+        except httpx.HTTPError as exc:
+            raise ImportProblem("MODEL_TRANSPORT_FAILED",
+                                "答案生成服务连接或传输失败") from exc
+        except ValueError as exc:
+            raise ImportProblem("S3_ANSWER_OUTPUT_INVALID", "答案生成服务返回的 JSON 无效") from exc
+        finally:
+            self.last_elapsed_seconds = round(time.monotonic() - started, 3)
         try:
             choice = raw["choices"][0]
             if choice["finish_reason"] != "stop":
                 raise ValueError("truncated")
             value = json.loads(choice["message"]["content"])
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise ImportProblem("S3_ANSWER_OUTPUT_INVALID", "答案生成模型响应不完整；本次调用可能已产生费用") from exc
+            raise ImportProblem("S3_ANSWER_OUTPUT_INVALID", "答案生成模型响应不完整") from exc
         answers = validate_answers(value, group)
         usage = raw.get("usage") or {}
         return answers, {"usage": usage, "estimated_cny": _text_cost(usage),
@@ -225,7 +279,7 @@ def start_answer_generation(db: Session, batch_id: uuid.UUID, *, budget_cny: flo
     if had_unknown_cost:
         if not retry_unknown_cost or prior.get("status") not in {"failed", "paused"}:
             raise ImportProblem("S3_ANSWER_RETRY_CONFIRMATION_REQUIRED",
-                                "上次答案生成调用费用未知，请确认可能再次计费后重试未完成分组", 409)
+                                "请点击重试未完成的答案生成", 409)
         if item_ids is not None:
             raise ImportProblem("S3_ANSWER_RESUME", "请先续跑未完成的答案生成任务", 409)
         prior.setdefault("unknown_cost_retries", []).append({
@@ -252,6 +306,7 @@ def start_answer_generation(db: Session, batch_id: uuid.UUID, *, budget_cny: flo
             row.get("status") == "pending" for row in prior.get("groups") or []):
         if item_ids is not None:
             raise ImportProblem("S3_ANSWER_RESUME", "请先续跑未完成的答案生成任务", 409)
+        _split_failed_group_for_retry(prior)
         groups = prior["groups"]
     else:
         items = list(db.scalars(select(QuestionImportItem).where(
@@ -362,7 +417,7 @@ def process_answer_generation_one() -> bool:
         if state["status"] == "processing":
             state.update({"status": "paused", "cost_unknown": True,
                           "error_code": "S3_ANSWER_COST_UNKNOWN",
-                          "error_message": "答案生成调用中断，用量未确认；可直接重试未完成分组，实际费用可能高于估算"})
+                          "error_message": "答案生成调用中断，请重试未完成分组"})
             s3["answer_generation"] = state
             checkpoint["s3"] = s3
             batch.checkpoint = checkpoint
@@ -438,7 +493,8 @@ def process_answer_generation_one() -> bool:
                 state["calls"] += 0 if failure else 1
                 attempt = {"at": datetime.now(timezone.utc).isoformat(), "error_code": exc.code,
                            "response_id": raw.get("id") if isinstance(raw, dict) else None,
-                           "usage": usage, "estimated_cny": known_cost}
+                           "usage": usage, "estimated_cny": known_cost,
+                           "elapsed_seconds": provider.last_elapsed_seconds}
                 if known_cost is not None:
                     state["estimated_cny"] = round(float(state["estimated_cny"]) + known_cost, 6)
                     unit["usage"] = usage
@@ -479,7 +535,9 @@ def process_answer_generation_one() -> bool:
         if meta["estimated_cny"] is None:
             state.update({"status": "paused", "cost_unknown": True,
                           "error_code": "S3_ANSWER_COST_UNKNOWN",
-                          "error_message": "本组用量未知；可直接重试未完成分组，实际费用可能高于估算"})
+                          "error_message": ("本组已处理，请继续未完成的答案生成分组"
+                                            if any(row["status"] == "pending" for row in state["groups"])
+                                            else "答案生成已完成，请确认结果")})
         else:
             state["estimated_cny"] = round(float(state["estimated_cny"]) + meta["estimated_cny"], 6)
             state["status"] = "completed" if not any(row["status"] == "pending" for row in state["groups"]) else "queued"

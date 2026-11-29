@@ -16,7 +16,7 @@ const errorLabels: Record<string, string> = {
   IMAGE_INTEGRITY_ERROR: '图片校验失败，请补拍或重新上传', MODEL_RESPONSE_TOO_LARGE: '返回结果超过长度限制',
   VISION_CONFIG_INCOMPLETE: '请检查新版视觉模型的Key、接口地址和模型名称', CONFIG_CHANGED: '模型配置已改变，请重新建立任务',
   VISION_BUDGET_EXHAUSTED: '已达到视觉模型调用次数或金额限制',
-  MODEL_USAGE_UNKNOWN: '此前调用用量未知；点击重试本页可继续，费用估算可能偏低',
+  MODEL_USAGE_UNKNOWN: '请点击重试本页继续',
   MODEL_USAGE_BOUND_EXCEEDED: '用量超过预估范围，已暂停后续真实提取',
   MODEL_AUTH_FAILED: '模型Key无效或与地域、业务空间不匹配', MODEL_PERMISSION_DENIED: '没有调用模型的权限',
   MODEL_NOT_FOUND: '模型不存在或当前地域不可用', MODEL_RATE_LIMITED: '调用限流或配额不足',
@@ -100,12 +100,12 @@ export function VisionPageTasksPanel({ scope, collection, reviewer, reason }: {
   </Card>
   return <Card title={`4. 逐页提取任务${real ? '' : '（模拟）'}`} extra={<Button aria-label="刷新提取任务" disabled={busy} onClick={refresh}>刷新任务</Button>}>
     <Space direction="vertical" className="full-width">
-      {real ? <Alert type="info" showIcon message={`真实视觉提取 · ${data?.configuration.model ?? ''}`} description="将当前有效答题页照片发送至已配置的视觉模型，按页提取答案；结果待核对，尚不进入成绩或画像。重试和重新提取可能产生费用。" />
+      {real ? <Alert type="info" showIcon message={`真实视觉提取 · ${data?.configuration.model ?? ''}`} description="将当前有效答题页照片发送至已配置的视觉模型，按页提取答案；结果待核对，尚不进入成绩或画像。" />
         : <Alert type="info" showIcon message="当前验证任务流程，尚未读取手写答案" description="模拟结果统一标为无法辨认、纸面编号未确认，不用于判分。补拍后重新建立任务，未变化的页面可以复用。" />}
       {error && <Alert type="error" message="提取任务操作失败" description={error} />}
       {data?.configuration.error_code && <Alert type="warning" message="多页视觉配置不可用" description={errorLabels[data.configuration.error_code] ?? '供应商不受支持，不会自动切换到其他模型。'} />}
-      {real && data?.budget && <Typography.Text type={data.budget.unknown_calls ? 'warning' : 'secondary'}>
-        累计调用 {data.budget.calls} / {data.budget.max_calls} 次 · 预估费用 {data.budget.estimated_cost_cny} 元 · 预占 {data.budget.reserved_cost_cny} 元 · 上限 {data.budget.max_budget_cny} 元{data.budget.unknown_calls > 0 ? `；${data.budget.unknown_calls} 次用量未知，费用估算可能偏低；可点击重试或重新提取` : ''}。此限额不会按月重置。
+      {real && data?.budget && <Typography.Text type="secondary">
+        累计调用 {data.budget.calls} / {data.budget.max_calls} 次 · 预估费用 {data.budget.estimated_cost_cny} 元 · 预占 {data.budget.reserved_cost_cny} 元 · 上限 {data.budget.max_budget_cny} 元。此限额不会按月重置。
       </Typography.Text>}
       {real && <Checkbox checked={externalReviewed} onChange={event => setExternalReviewed(event.target.checked)}>已核对当前照片中的姓名、学号等个人信息已遮挡，可发送至已配置的模型</Checkbox>}
       <Button type="primary" aria-label={real ? '运行真实提取' : '运行模拟提取'} loading={busy} disabled={!enabled || !collection.collection_ready || !auditReady || (real && !externalReviewed)} onClick={start}>{real ? '运行真实提取' : '运行模拟提取'}</Button>
@@ -122,7 +122,7 @@ export function VisionPageTasksPanel({ scope, collection, reviewer, reason }: {
           const slot = detail.snapshot.slots.find(s => s.slot_token === answer.slot_token)
           return <Typography.Text key={answer.slot_token}>第 {slot?.order_no} 题 · 第 {slot?.subquestion_no} 小题 · 第 {slot?.blank_no} 空：{({ readable: '清晰', blank: '留白', missing: '缺失', illegible: '无法辨认', ambiguous: '歧义' } as Record<string, string>)[answer.recognition_status]} {answer.answer}</Typography.Text>
         })}
-        {detail.calls.map(call => <details key={call.id}><summary>调用 {call.call_no} · {call.status}{call.late_response ? ' · 迟到响应，未采用' : ''} · {detail.synthetic ? `模拟费用 ${call.usage.cost_cny} 元` : call.usage.cost_cny === null ? '费用待核对' : `预估费用 ${call.usage.cost_cny} 元`}</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{call.raw_response ?? '尚无返回内容'}</pre></details>)}
+        {detail.calls.map(call => <details key={call.id}><summary>调用 {call.call_no} · {call.status}{call.late_response ? ' · 迟到响应，未采用' : ''}{call.usage.cost_cny === null ? '' : ` · ${detail.synthetic ? '模拟费用' : '预估费用'} ${call.usage.cost_cny} 元`}</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{call.raw_response ?? '尚无返回内容'}</pre></details>)}
         {detail.action_history.map((event, i) => <Typography.Text key={i}>{event.reviewer} · {event.reason}</Typography.Text>)}
       </Space>}
     </Drawer>

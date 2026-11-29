@@ -71,6 +71,97 @@ def test_provider_sends_only_selected_questions_and_images(monkeypatch):
     assert content[2]["image_url"]["url"].startswith("data:image/png;base64,")
 
 
+def test_generation_splits_image_heavy_groups_and_retains_failed_attempts():
+    items = [_item(number) for number in range(8)]
+    for number, count in [(5, 1), (6, 2), (7, 2)]:
+        items[number].payload["content"]["asset_ids"] = [f"asset-{number}-{index}" for index in range(count)]
+    original = {"index": 5, "status": "pending", "items": [
+        generation_service._groups([item])[0]["items"][0] for item in items],
+        "attempts": [{"error_code": "MODEL_RESPONSE_TIMEOUT"}, {"error_code": "MODEL_RESPONSE_TIMEOUT"}]}
+    state = {"status": "failed", "error_code": "MODEL_RESPONSE_TIMEOUT", "calls": 7,
+             "groups": [{"index": 0, "status": "completed", "items": []}, original,
+                        {"index": 6, "status": "pending", "items": []}]}
+
+    generation_service._split_failed_group_for_retry(state)
+
+    assert state["calls"] == 7
+    assert state["groups"][0]["status"] == "completed"
+    assert state["groups"][-1]["index"] == 6
+    replacement = state["groups"][1:-1]
+    assert len(replacement) == 3
+    assert [len(row["items"]) for row in replacement] == [6, 1, 1]
+    assert {entry["item_id"] for row in replacement for entry in row["items"]} == {
+        entry["item_id"] for entry in original["items"]}
+    assert state["split_groups"][0]["attempts"] == original["attempts"]
+    assert state["split_groups"][0]["split_reason"] == "response_timeout"
+    assert state["split_groups"][0]["split_into"] == [row["index"] for row in replacement]
+
+    next_state = {"error_code": "MODEL_RESPONSE_TIMEOUT", "groups": [
+        {**replacement[0], "attempts": [{"error_code": "MODEL_RESPONSE_TIMEOUT"},
+                                       {"error_code": "MODEL_RESPONSE_TIMEOUT"}]}]}
+    generation_service._split_failed_group_for_retry(next_state)
+    assert [len(row["items"]) for row in next_state["groups"]] == [3, 3]
+
+
+@pytest.mark.parametrize("error_code", ["MODEL_CONNECTION_TIMEOUT", "MODEL_TRANSPORT_TIMEOUT",
+                                          "MODEL_HTTP_ERROR", "MODEL_TRANSPORT_FAILED"])
+def test_network_or_unclassified_failure_does_not_split(error_code):
+    entries = [_groups([_item(index)])[0]["items"][0] for index in range(8)]
+    state = {"error_code": error_code, "groups": [{"index": 0, "status": "pending",
+              "items": entries, "attempts": [{"error_code": error_code}]}]}
+    generation_service._split_failed_group_for_retry(state)
+    assert len(state["groups"]) == 1
+    assert "split_groups" not in state
+
+
+def test_provider_reports_timeout_without_exposing_transport_details(monkeypatch):
+    def timeout(_request: httpx.Request):
+        raise httpx.ReadTimeout("private upstream detail")
+
+    monkeypatch.setattr(generation_service, "get_settings", lambda: Settings(
+        question_import_s2_api_key="test-only",
+        question_import_s2_base_url="https://example.invalid/v1"))
+    provider = QwenAnswerGenerationProvider(transport=httpx.MockTransport(timeout))
+    with pytest.raises(ImportProblem) as raised:
+        provider.generate(_groups([_item(1)])[0]["items"], {})
+    assert raised.value.code == "MODEL_RESPONSE_TIMEOUT"
+    assert "超时" in str(raised.value)
+    assert "private upstream detail" not in str(raised.value)
+    assert provider.last_elapsed_seconds is not None
+
+
+@pytest.mark.parametrize("raised_error,expected_code", [
+    (httpx.ConnectTimeout("private connection detail"), "MODEL_CONNECTION_TIMEOUT"),
+    (httpx.WriteTimeout("private transfer detail"), "MODEL_TRANSPORT_TIMEOUT"),
+    (httpx.ConnectError("private network detail"), "MODEL_TRANSPORT_FAILED"),
+])
+def test_provider_classifies_network_errors_without_split_code(monkeypatch, raised_error, expected_code):
+    def fail(_request: httpx.Request):
+        raise raised_error
+
+    monkeypatch.setattr(generation_service, "get_settings", lambda: Settings(
+        question_import_s2_api_key="test-only",
+        question_import_s2_base_url="https://example.invalid/v1"))
+    with pytest.raises(ImportProblem) as raised:
+        QwenAnswerGenerationProvider(transport=httpx.MockTransport(fail)).generate(
+            _groups([_item(1)])[0]["items"], {})
+    assert raised.value.code == expected_code
+    assert "private" not in str(raised.value)
+
+
+def test_provider_classifies_http_status_without_split_code(monkeypatch):
+    monkeypatch.setattr(generation_service, "get_settings", lambda: Settings(
+        question_import_s2_api_key="test-only",
+        question_import_s2_base_url="https://example.invalid/v1"))
+    provider = QwenAnswerGenerationProvider(transport=httpx.MockTransport(
+        lambda _request: httpx.Response(503, text="private upstream detail")))
+    with pytest.raises(ImportProblem) as raised:
+        provider.generate(_groups([_item(1)])[0]["items"], {})
+    assert raised.value.code == "MODEL_HTTP_ERROR"
+    assert "HTTP 503" in str(raised.value)
+    assert "private upstream detail" not in str(raised.value)
+
+
 @pytest.fixture
 def db():
     with engine.connect() as connection:
@@ -222,7 +313,7 @@ def test_unknown_answer_generation_cost_can_be_retried_without_bill_lookup(db, t
               {"index": 1, "status": "pending", "items": []}]
     batch.checkpoint = {"s3": {"global_dedupe": {"status": "completed"},
         "answer_generation": {"status": "failed", "cost_unknown": True,
-                              "error_code": "MODEL_REQUEST_FAILED", "groups": groups,
+                              "error_code": "MODEL_CONNECTION_TIMEOUT", "groups": groups,
                               "calls": 6, "estimated_cny": 0.3, "budget_cny": 1}}}
     with pytest.raises(ImportProblem) as blocked:
         start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test")
@@ -237,7 +328,7 @@ def test_unknown_answer_generation_cost_can_be_retried_without_bill_lookup(db, t
     assert state["status"] == "queued"
     assert state["estimated_cny"] == pytest.approx(0.3)
     assert state["calls"] == 6
-    assert state["unknown_cost_retries"][0]["prior_error_code"] == "MODEL_REQUEST_FAILED"
+    assert state["unknown_cost_retries"][0]["prior_error_code"] == "MODEL_CONNECTION_TIMEOUT"
     assert state["unknown_cost_retries"][0]["pending_group_indices"] == [1]
     assert [row["status"] for row in state["groups"]] == ["completed", "pending"]
 
@@ -253,3 +344,40 @@ def test_unknown_answer_generation_cost_can_be_retried_without_bill_lookup(db, t
     assert finished["status"] == "completed"
     assert finished["calls"] == 6
     assert finished["unknown_cost_retries"][-1]["pending_group_indices"] == []
+
+
+def test_retry_splits_existing_failed_group_without_repeating_completed_groups(db, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "questions.pdf", _pdf())])
+    batch.owner_scope = "s3-answer-split-retry-test"
+    monkeypatch.setattr(generation_service, "OWNER_SCOPE", "s3-answer-split-retry-test")
+    batch.status, batch.stage = "review_pending", "s2_completed"
+    entries = [generation_service._groups([_item(index)])[0]["items"][0] for index in range(8)]
+    for index, image_count in [(5, 1), (6, 2), (7, 2)]:
+        entries[index]["asset_ids"] = [f"image-{index}-{number}" for number in range(image_count)]
+    batch.checkpoint = {"s3": {"global_dedupe": {"status": "completed"},
+        "answer_generation": {"status": "failed", "cost_unknown": True,
+                              "error_code": "MODEL_RESPONSE_TIMEOUT", "calls": 7,
+                              "estimated_cny": 0.126368, "budget_cny": 2,
+                              "groups": [{"index": 0, "status": "completed", "items": []},
+                                         {"index": 5, "status": "pending", "items": entries,
+                                          "attempts": [{"error_code": "MODEL_RESPONSE_TIMEOUT"}]},
+                                         {"index": 6, "status": "pending", "items": []}]}}}
+
+    start_answer_generation(db, batch.id, budget_cny=2, operator_token="operator-test",
+                            retry_unknown_cost=True)
+    state = batch.checkpoint["s3"]["answer_generation"]
+    assert state["status"] == "queued"
+    assert state["calls"] == 7
+    assert state["estimated_cny"] == pytest.approx(0.126368)
+    assert state["groups"][0]["index"] == 0 and state["groups"][0]["status"] == "completed"
+    assert [len(row["items"]) for row in state["groups"][1:-1]] == [6, 1, 1]
+    assert state["groups"][-1]["index"] == 6
+    assert state["split_groups"][0]["index"] == 5
+    assert len(state["split_groups"][0]["attempts"]) == 1
+    assert state["split_groups"][0]["split_reason"] == "response_timeout"

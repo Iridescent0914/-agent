@@ -11,7 +11,7 @@ type Batch = {
   files: Array<{ file_id: string; original_name: string; size_bytes: number; page_count: number | null; role: string }>
   checkpoint: {
     s2?: { calls?: number; page_count?: number; budget_cny?: number; estimated_cny?: number; cost_unknown?: boolean; prompt_version?: string; auto_global_dedupe?: boolean; auto_answer_matching?: boolean; failed_unit?: { index: number; code: string }; units?: Array<{ index: number; first_page: number; last_page: number; core_first_page: number; core_last_page: number; status: string; candidate_count?: number; skipped_by_teacher?: boolean; skip_error_message?: string | null; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; source_answer_signals?: Array<{ page: number; evidence: string }>; overlap_suspects?: Array<{ candidate_item_id: string; other_item_id: string }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }
-    s3?: { global_dedupe?: { status: string; error_code?: string; reviewed_candidate_count?: number; removed_duplicate_count?: number; error_message?: string; estimated_cny?: number }; separate_answers?: { status: string; auto_answer_matching?: boolean; calls?: number; error_message?: string; units?: Array<{ index: number; first_page: number; core_last_page: number; status: string; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }; answer_model_matching?: { status: string; calls?: number; estimated_cny?: number; error_message?: string; cost_unknown?: boolean; skipped?: Array<{ answer_id: string; reason: string }>; groups?: Array<{ status: string }> }; answer_generation?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_message?: string; groups?: Array<{ status: string; applied_count?: number; skipped_item_ids?: string[] }> }; labels?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; skipped_item_ids?: string[]; groups?: Array<{ index: number; status: string; applied_count?: number; skipped_item_ids?: string[] }> }; source_answer_reconciliation?: { schema_version: string; source_answer_count: number; linked_answer_count: number; linked_question_count: number; manual_candidate_changes_pending?: boolean; overlap_duplicate_answers?: Array<{ text: string; page_start: number; matched_original_number: string; matched_page: number }>; unassigned_answers: Array<{ source_file_id?: string; original_number: string | null; text: string; page_start: number; subquestion_number?: string | null; reason: string; candidate_item_ids?: string[] }> } }
+    s3?: { global_dedupe?: { status: string; error_code?: string; reviewed_candidate_count?: number; removed_duplicate_count?: number; error_message?: string; estimated_cny?: number }; separate_answers?: { status: string; auto_answer_matching?: boolean; calls?: number; error_message?: string; units?: Array<{ index: number; first_page: number; core_last_page: number; status: string; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }; answer_model_matching?: { status: string; calls?: number; estimated_cny?: number; error_message?: string; cost_unknown?: boolean; skipped?: Array<{ answer_id: string; reason: string }>; groups?: Array<{ status: string }> }; answer_generation?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; groups?: Array<{ status: string; applied_count?: number; skipped_item_ids?: string[] }> }; labels?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; skipped_item_ids?: string[]; groups?: Array<{ index: number; status: string; applied_count?: number; skipped_item_ids?: string[] }> }; source_answer_reconciliation?: { schema_version: string; source_answer_count: number; linked_answer_count: number; linked_question_count: number; manual_candidate_changes_pending?: boolean; overlap_duplicate_answers?: Array<{ text: string; page_start: number; matched_original_number: string; matched_page: number }>; unassigned_answers: Array<{ source_file_id?: string; original_number: string | null; text: string; page_start: number; subquestion_number?: string | null; reason: string; candidate_item_ids?: string[] }> } }
   }
   error_code: string | null
   error_message: string | null
@@ -262,7 +262,8 @@ function teacherFacingBatch(batch: Batch): Batch {
         global_dedupe: s3.global_dedupe ? { ...s3.global_dedupe, error_message: teacherFacingStageMessage(s3.global_dedupe.error_message) } : undefined,
         separate_answers: s3.separate_answers ? { ...s3.separate_answers, error_message: teacherFacingStageMessage(s3.separate_answers.error_message) } : undefined,
         answer_model_matching: s3.answer_model_matching ? { ...s3.answer_model_matching, error_message: teacherFacingStageMessage(s3.answer_model_matching.error_message) } : undefined,
-        answer_generation: s3.answer_generation ? { ...s3.answer_generation, error_message: teacherFacingStageMessage(s3.answer_generation.error_message) } : undefined,
+        answer_generation: s3.answer_generation ? { ...s3.answer_generation,
+          error_message: teacherFacingStageMessage(s3.answer_generation.error_message) } : undefined,
         labels: s3.labels ? { ...s3.labels, error_message: teacherFacingStageMessage(s3.labels.error_message) } : undefined,
       } : undefined,
     },
@@ -315,7 +316,7 @@ function stageLabel(batch: Batch): string {
     return dedupe === 'completed' ? '整批整理完成，待生成标签建议' : '题目识别完成，待人工核对'
   }
   if (batch.stage === 's2_budget_paused') return batch.checkpoint?.s2?.cost_unknown
-    ? '题目识别已暂停，可直接继续识别（费用估算可能偏低）'
+    ? '题目识别已暂停，可继续识别'
     : (batch.checkpoint?.s2?.estimated_cny ?? 0) < (batch.checkpoint?.s2?.budget_cny ?? 0)
       ? '等待继续识别' : '题目识别已暂停，请提高预算后继续'
   if (batch.stage === 's2_failed') return '题目识别失败'
@@ -572,7 +573,7 @@ export function QuestionImportPage() {
     if (!operatorToken) { message.warning('请输入模型任务操作口令'); return }
     Modal.confirm({
       title: '确认发送题目文件到百炼？',
-      content: `将题目文件按页段发送给百炼 ${s2Config?.model || ''}，页段识别完成后自动把整批候选题发送给模型去重${batch.source_mode === 'combined' ? '，再自动关联并用已提取文字辅助核对同文件答案' : batch.source_mode === 'separate' ? '，去重成功后自动识别答案文件；答案识别使用本批剩余估算预算' : ''}。请确认文件不含学生个人信息。本批估算费用停机阈值为 ¥${budget}；实际扣费可能超过该金额。${batch.checkpoint?.s2?.cost_unknown ? '上次调用未返回用量，费用估算可能偏低；继续识别可能再次计费。' : ''}`,
+      content: `将题目文件按页段发送给百炼 ${s2Config?.model || ''}，页段识别完成后自动把整批候选题发送给模型去重${batch.source_mode === 'combined' ? '，再自动关联并用已提取文字辅助核对同文件答案' : batch.source_mode === 'separate' ? '，去重成功后自动识别答案文件；答案识别使用本批剩余估算预算' : ''}。请确认文件不含学生个人信息。本批估算费用停机阈值为 ¥${budget}；实际扣费可能超过该金额。`,
       okText: '开始识别', cancelText: '取消',
       onOk: async () => {
         try {
@@ -1125,7 +1126,7 @@ export function QuestionImportPage() {
     if (!budget || !operatorToken) { message.warning('请先填写预算阈值和模型任务操作口令'); return }
     Modal.confirm({
       title: '确认发送答案文件到百炼？',
-      content: `将独立答案文件按页段发送给百炼 ${s2Config?.model || ''}，只提取原文标准答案；完成后先按规则关联，再用已提取文字自动辅助核对有歧义的对应。答案不会被标记为教师已确认。请确认文件不含学生个人信息。预算阈值 ¥${budget}；单次调用可能使实际费用超过阈值。${(batch.checkpoint?.s3?.separate_answers as { cost_unknown?: boolean } | undefined)?.cost_unknown ? '上次调用未返回用量，费用估算可能偏低；重试可能再次计费。' : ''}`,
+      content: `将独立答案文件按页段发送给百炼 ${s2Config?.model || ''}，只提取原文标准答案；完成后先按规则关联，再用已提取文字自动辅助核对有歧义的对应。答案不会被标记为教师已确认。请确认文件不含学生个人信息。预算阈值 ¥${budget}；单次调用可能使实际费用超过阈值。`,
       okText: '开始识别答案', cancelText: '取消',
       onOk: async () => {
         try {
@@ -1142,7 +1143,7 @@ export function QuestionImportPage() {
     if (!budget || !operatorToken) { message.warning('请先填写预算阈值和模型任务操作口令'); return }
     Modal.confirm({
       title: '启动模型辅助配对答案？',
-      content: `将已提取的题目、答案文字、题号和来源位置分组发送给百炼 ${s2Config?.model || ''}。不会重新发送原页；模型无法确定的继续留给教师核对。此次配对任务的估算费用停机阈值为 ¥${budget}，此前已产生的配对费用计入该阈值；实际费用可能超过该金额。${batch.checkpoint?.s3?.answer_model_matching?.cost_unknown ? '上次调用未返回用量，费用估算可能偏低；重试可能再次计费。' : ''}`,
+      content: `将已提取的题目、答案文字、题号和来源位置分组发送给百炼 ${s2Config?.model || ''}。不会重新发送原页；模型无法确定的继续留给教师核对。此次配对任务的估算费用停机阈值为 ¥${budget}，此前已产生的配对费用计入该阈值；实际费用可能超过该金额。`,
       okText: '开始配对', cancelText: '取消',
       onOk: async () => {
         try {
@@ -1162,7 +1163,7 @@ export function QuestionImportPage() {
     const retryUnknownCost = !itemIds && !!batch.checkpoint?.s3?.answer_generation?.cost_unknown
     Modal.confirm({
       title: pendingGroups ? '重试未完成分组的参考答案？' : retryUnknownCost ? '确认答案生成已完成？' : `为 ${count} 道无答案题生成参考答案？`,
-      content: `仅处理${itemIds ? '所选' : '本批'}尚无答案的候选题；已有资料答案和教师答案不会被覆盖。${batch.source_mode === 'questions_only' ? '' : '请先核对资料中尚未关联的答案，避免为实际已有资料答案的题目重复生成。'}将题干、选项和已关联题图分组发送给百炼 ${s2Config?.model || ''}。模型无法确定时保留无答案，所有生成结果均须教师核对，不会再次调用模型预审，也不会自动入库或入池。预算阈值 ¥${budget}，此前答案生成费用计入该阈值；单次调用可能超过阈值。${retryUnknownCost ? pendingGroups ? '上次失败调用未返回用量，费用估算可能少计；重试可能再次计费，已完成的组不会重新发送。' : '所有分组均已完成，上次调用未返回用量，费用估算可能少计；本次仅更新任务状态，不再调用模型。' : ''}`,
+      content: `仅处理${itemIds ? '所选' : '本批'}尚无答案的候选题；已有资料答案和教师答案不会被覆盖。${batch.source_mode === 'questions_only' ? '' : '请先核对资料中尚未关联的答案，避免为实际已有资料答案的题目重复生成。'}将题干、选项和已关联题图分组发送给百炼 ${s2Config?.model || ''}。模型无法确定时保留无答案，所有生成结果均须教师核对，不会再次调用模型预审，也不会自动入库或入池。预算阈值 ¥${budget}，此前答案生成费用计入该阈值；单次调用可能超过阈值。${retryUnknownCost ? pendingGroups ? '已完成的组不会重新发送。' : '所有分组均已完成；本次仅更新任务状态，不再调用模型。' : ''}`,
       okText: pendingGroups ? '重试未完成分组' : retryUnknownCost ? '确认已完成' : '开始生成答案', cancelText: '取消',
       onOk: async () => {
         try {
@@ -1180,7 +1181,7 @@ export function QuestionImportPage() {
     const replan = batch.checkpoint?.s3?.labels?.error_code === 'S3_LABEL_REPLAN_REQUIRED'
     Modal.confirm({
       title: rerun ? '全部重新打标签？' : replan ? '按新规则重新处理整批标签？' : '生成本批候选题的标签建议？',
-      content: `${rerun ? '将整批候选题按每组最多 12 题重新发送给模型；新结果会直接覆盖已有题型、难度和主属知识点，必做标记保留。此前已通过的题目将回到待审核；已拒绝或跳过的决定保留。原调用费用仍计入累计预算，本次会产生新费用。' : replan ? '旧分组已停用。本次会按每组最多 12 题重新处理整批候选题；此前已成功的题目也会再次发送并产生费用，历史费用仍计入累计预算。' : '仅处理已去重且已完成资料答案关联的候选题。'}将题干、选项和已关联题图分组发送给百炼 ${s2Config?.model || ''}；模型建议题型、难度和主属 KP，教师仍须核对。预算阈值 ¥${budget}；单次调用可能超过阈值。${batch.checkpoint?.s3?.labels?.cost_unknown ? '上次调用未返回用量，费用估算可能偏低；重试可能再次计费。' : ''}`,
+      content: `${rerun ? '将整批候选题按每组最多 12 题重新发送给模型；新结果会直接覆盖已有题型、难度和主属知识点，必做标记保留。此前已通过的题目将回到待审核；已拒绝或跳过的决定保留。原调用费用仍计入累计预算，本次会产生新费用。' : replan ? '旧分组已停用。本次会按每组最多 12 题重新处理整批候选题；此前已成功的题目也会再次发送并产生费用，历史费用仍计入累计预算。' : '仅处理已去重且已完成资料答案关联的候选题。'}将题干、选项和已关联题图分组发送给百炼 ${s2Config?.model || ''}；模型建议题型、难度和主属 KP，教师仍须核对。预算阈值 ¥${budget}；单次调用可能超过阈值。`,
       okText: rerun ? '全部重新打标签' : '开始生成标签', cancelText: '取消',
       onOk: async () => {
         try {
@@ -1358,8 +1359,6 @@ export function QuestionImportPage() {
     ? s2?.auto_answer_matching : separateAnswers?.auto_answer_matching)
   const labelTaskStatus = selectedBatch?.checkpoint?.s3?.labels?.status
   const generationTask = selectedBatch?.checkpoint?.s3?.answer_generation
-  const generationHadUnknownCost = !!generationTask && 'unknown_cost_retries' in generationTask
-    && Array.isArray(generationTask.unknown_cost_retries) && generationTask.unknown_cost_retries.length > 0
   const pendingGenerationGroups = generationTask?.groups?.filter((group) => group.status === 'pending').length || 0
   const canEditCandidates = selectedBatch?.status === 'review_pending' && selectedBatch.stage === 's2_completed'
     && dedupeStatus === 'completed' && (selectedBatch.source_mode !== 'separate' || separateAnswers?.status === 'completed')
@@ -1850,7 +1849,6 @@ export function QuestionImportPage() {
         <Space><Button type="primary" onClick={upload} loading={uploading}>上传并建立批次</Button><Button onClick={() => void reload()}>刷新</Button></Space>
         <Space wrap><Typography.Text>模型任务操作口令</Typography.Text><Input.Password aria-label="模型任务操作口令" value={operatorToken} onChange={(event) => setOperatorToken(event.target.value)} autoComplete="off" style={{ width: 220 }} /><Typography.Text>单批估算费用停机阈值（元）</Typography.Text><InputNumber min={0.01} max={s2Config?.max_budget_cny || 20} step={0.5} value={budget} onChange={setBudget} />
           <Typography.Text type="secondary">{s2Config?.ready ? `已配置 ${s2Config.model}；每段主体 ${s2Config.pages_per_unit} 页，向后重叠 ${s2Config.overlap_pages} 页；单次回答上限 ${s2Config.max_output_tokens} Token` : '百炼尚未在服务端启用；仍可上传与校验'}</Typography.Text></Space>
-        <Typography.Text type="secondary">费用按已返回用量估算；所设金额不是实际扣费上限，用量未知的调用可能未计入估算。</Typography.Text>
         {uploading && <Progress percent={progress} />}
       </Space>
     </Card>
@@ -1874,9 +1872,7 @@ export function QuestionImportPage() {
              {batch.stage === 's2_completed' && batch.source_mode === 'separate' && batch.checkpoint?.s3?.global_dedupe?.status === 'completed' && ['paused', 'failed'].includes(batch.checkpoint?.s3?.separate_answers?.status || '') && <Button type="primary" disabled={!s2Config?.ready || !!batch.files_purged_at} onClick={() => confirmSeparateAnswers(batch)}>{batch.checkpoint?.s3?.separate_answers?.status === 'paused' ? '继续识别答案' : '重试答案识别'}</Button>}
              {batch.stage === 's2_completed' && ['combined', 'separate'].includes(batch.source_mode) && batch.checkpoint?.s3?.global_dedupe?.status === 'completed' && !!batch.checkpoint?.s3?.source_answer_reconciliation && (batch.source_mode !== 'separate' || batch.checkpoint?.s3?.separate_answers?.status === 'completed') && (!batch.checkpoint?.s3?.answer_model_matching || ['pending_budget', 'failed'].includes(batch.checkpoint.s3.answer_model_matching.status)) && (batch.checkpoint?.s3?.answer_model_matching || !(batch.source_mode === 'combined' ? batch.checkpoint?.s2?.auto_answer_matching : batch.checkpoint?.s3?.separate_answers?.auto_answer_matching)) && <Button disabled={!s2Config?.ready || !!batch.files_purged_at || ['queued', 'processing'].includes(batch.checkpoint?.s3?.labels?.status || '')} onClick={() => confirmAnswerMatching(batch)}>{batch.checkpoint?.s3?.answer_model_matching?.status === 'pending_budget' ? '增加预算并继续配对' : batch.checkpoint?.s3?.answer_model_matching?.status === 'failed' ? '重试模型配对' : '模型辅助配对答案'}</Button>}
              {batch.stage === 's2_completed' && batch.checkpoint?.s3?.global_dedupe?.status === 'completed' && (batch.source_mode === 'questions_only' || (batch.source_mode === 'combined' && !!batch.checkpoint?.s3?.source_answer_reconciliation) || (batch.source_mode === 'separate' && batch.checkpoint?.s3?.separate_answers?.status === 'completed' && !!batch.checkpoint?.s3?.source_answer_reconciliation)) && (batch.source_mode === 'questions_only' || (!(batch.source_mode === 'combined' ? batch.checkpoint?.s2?.auto_answer_matching : batch.checkpoint?.s3?.separate_answers?.auto_answer_matching) && !batch.checkpoint?.s3?.answer_model_matching) || batch.checkpoint?.s3?.answer_model_matching?.status === 'completed') && !['queued', 'processing', 'completed'].includes(batch.checkpoint?.s3?.labels?.status || '') && <Button type="primary" disabled={!s2Config?.ready || !!batch.files_purged_at} onClick={() => confirmLabels(batch)}>{batch.checkpoint?.s3?.labels?.status === 'paused' ? '继续打标签' : batch.checkpoint?.s3?.labels?.status === 'failed' ? '重试标签建议' : '生成入库标签建议'}</Button>}
-             {batch.checkpoint?.s3?.answer_model_matching?.cost_unknown && <Typography.Text type="warning">配对调用用量未知，重试可能再次计费，估算费用可能偏低</Typography.Text>}
              {batch.stage === 's2_completed' && batch.checkpoint?.s3?.labels?.status === 'completed' && <Button disabled={!s2Config?.ready || !!batch.files_purged_at} onClick={() => confirmLabels(batch, true)}>全部重新打标签</Button>}
-             {batch.checkpoint?.s3?.labels?.cost_unknown && <Typography.Text type="warning">标签调用用量未知，重试可能再次计费，估算费用可能偏低</Typography.Text>}
              {batch.status === 'failed' && batch.error_code !== 'S2_REVIEW_REQUIRED' && skippableS2Page(batch) === null && !batch.files_purged_at && <Button disabled={loading} onClick={() => confirmRetry(batch)}>{batch.error_code === 'INCOMPLETE_MODEL_OUTPUT' ? '自动调整页段并重试' : '重试'}</Button>}
              {skippableS2Page(batch) !== null && <Button danger disabled={loading} onClick={() => confirmSkipS2Page(batch, skippableS2Page(batch)!)}>跳过第 {skippableS2Page(batch)} 页并继续</Button>}
              {!['cancelled', 'completed', 'completed_with_unassigned'].includes(batch.status) && <Button disabled={loading} onClick={() => confirmCancel(batch)}>取消</Button>}
@@ -1936,12 +1932,6 @@ export function QuestionImportPage() {
         {catalogReviewResult && <Typography.Text type="secondary"> 已检查 {catalogReviewResult.items.length} 道题；{catalogReviewResult.items.filter((row) => row.matches.some((match) => match.kind === 'exact')).length} 道找到相同题，{catalogReviewResult.items.filter((row) => row.candidate_stale || row.catalog_stale).length} 道检查结果已失效。相似题需要人工判断；正式入库前会再次检查。</Typography.Text>}
       </div>}
       {selectedBatch && canGenerateAnswers && <div style={{ marginBottom: 12 }}>
-        {generationTask?.cost_unknown && <Alert type="warning" showIcon style={{ marginBottom: 8 }}
-          message="上次答案生成请求未返回用量，可以直接重试未完成分组。"
-          description="这次失败调用的费用可能未计入估算，重试可能再次计费；已完成的组和答案会保留。" />}
-        {!generationTask?.cost_unknown && generationHadUnknownCost && <Alert type="warning" showIcon style={{ marginBottom: 8 }}
-          message="答案生成费用估算可能低于实际费用"
-          description="此前有调用未返回用量；系统已保留记录，但无法将该次费用计入估算。" />}
         <Button type="primary" disabled={!canEditCandidates || !s2Config?.ready || !!selectedBatch.files_purged_at || (unansweredCandidates.length === 0 && pendingGenerationGroups === 0)}
           onClick={() => confirmAnswerGeneration(selectedBatch, unansweredCandidates.length)}>
           {pendingGenerationGroups ? `重试未完成的 ${pendingGenerationGroups} 组` : '为无答案题生成答案'}

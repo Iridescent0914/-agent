@@ -545,7 +545,9 @@ def process_s2_one() -> bool:
             cached_response = (_result_path(batch_id, source["file_id"], _artifact_slot(state)).is_file()
                                and failed_unit.get("index") != unit.index)
             if not prefetched and not cached_response and (s2.get("cost_unknown") or float(s2.get("estimated_cny") or 0) >= float(s2["budget_cny"])):
-                _pause(batch_id, token, s2, "BUDGET_REACHED", "预算已达到或部分用量缺失；可直接继续识别，实际费用可能高于估算")
+                message = ("识别任务已暂停，可点击继续识别" if s2.get("cost_unknown")
+                           else "预算阈值已达到，请提高阈值后继续识别")
+                _pause(batch_id, token, s2, "BUDGET_REACHED", message)
                 return True
             if not prefetched and not cached_response and int(s2.get("calls") or 0) >= get_settings().question_import_s2_max_calls:
                 _pause(batch_id, token, s2, "CALL_LIMIT_REACHED", "题目识别的单批调用次数达到上限")
@@ -759,8 +761,7 @@ def process_s2_one() -> bool:
                     row.error_message = None
                 else:
                     message = str(exc) if isinstance(exc, ImportProblem) else "题目识别失败；请检查服务日志"
-                    suffix = "" if row.error_code == "S2_REVIEW_REQUIRED" else "。失败调用可能已产生费用"
-                    row.error_message = (f"第 {unit.first_page}–{unit.last_page} 页：" if unit is not None else "") + message[:180] + suffix
+                    row.error_message = (f"第 {unit.first_page}–{unit.last_page} 页：" if unit is not None else "") + message[:180]
                 row.worker_token = None
                 row.lease_until = None
                 db.commit()
