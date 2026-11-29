@@ -1159,7 +1159,7 @@ export function QuestionImportPage() {
     if (!budget || !operatorToken) { message.warning('请先填写预算阈值和模型任务操作口令'); return }
     Modal.confirm({
       title: `为 ${count} 道无答案题生成参考答案？`,
-      content: `仅处理${itemIds ? '所选' : '本批'}尚无答案的候选题；已有教师答案不会被覆盖。将题干、选项和已关联题图分组发送给百炼 ${s2Config?.model || ''}。模型无法确定时保留无答案，所有生成结果均须教师核对，不会再次调用模型预审，也不会自动入库或入池。预算阈值 ¥${budget}，此前答案生成费用计入该阈值；单次调用可能超过阈值。`,
+      content: `仅处理${itemIds ? '所选' : '本批'}尚无答案的候选题；已有资料答案和教师答案不会被覆盖。${batch.source_mode === 'questions_only' ? '' : '请先核对资料中尚未关联的答案，避免为实际已有资料答案的题目重复生成。'}将题干、选项和已关联题图分组发送给百炼 ${s2Config?.model || ''}。模型无法确定时保留无答案，所有生成结果均须教师核对，不会再次调用模型预审，也不会自动入库或入池。预算阈值 ¥${budget}，此前答案生成费用计入该阈值；单次调用可能超过阈值。`,
       okText: '开始生成答案', cancelText: '取消',
       onOk: async () => {
         try {
@@ -1367,6 +1367,8 @@ export function QuestionImportPage() {
     && (!dedupeStatus || dedupeStatus === 'completed')
     && (selectedBatch?.source_mode !== 'separate' || separateAnswers?.status === 'completed')
     && (!answerModelExpected || answerModelTask?.status === 'completed')
+  const canGenerateAnswers = dedupeStatus === 'completed'
+    && (selectedBatch?.source_mode === 'questions_only' || answerMatchingComplete)
   const matchedImageIds = new Set(candidates.flatMap((candidate) => candidate.payload.content.asset_ids || []))
   const unmatchedImageCount = (images?.assets || []).filter((asset) => !matchedImageIds.has(asset.asset_id)).length
   const unmatchedImages = (images?.assets || []).filter((asset) => !matchedImageIds.has(asset.asset_id) && !asset.duplicate_of_kept_image)
@@ -1485,7 +1487,7 @@ export function QuestionImportPage() {
       {item.payload.warnings?.includes('题目已修改，请重新核对答案是否仍适用') && <Typography.Text type="warning">题目已修改，请重新核对答案是否仍适用。</Typography.Text>}
       {canEditCandidates && candidateEditor?.itemId !== item.id && <Space>
         <Button size="small" onClick={() => startEditingCandidate(item)}>编辑题目和答案</Button>
-        {selectedBatch && selectedBatch.source_mode === 'questions_only' && !item.payload.answers?.length && !item.is_fake
+        {selectedBatch && canGenerateAnswers && !item.payload.answers?.length && !item.is_fake
           && (!item.payload.teacher_decision || item.payload.teacher_decision === 'pending')
           && <Button size="small" disabled={!s2Config?.ready || !!selectedBatch.files_purged_at || !!generationTask?.cost_unknown
             || (['failed', 'paused'].includes(generationTask?.status || '') && !!generationTask?.groups?.some((group) => group.status === 'pending'))}
@@ -1922,7 +1924,7 @@ export function QuestionImportPage() {
         <Button loading={exactCatalogBusy} onClick={() => void checkExactCatalog(selectedBatch.id)}>检查题库重复</Button>
         {catalogReviewResult && <Typography.Text type="secondary"> 已检查 {catalogReviewResult.items.length} 道题；{catalogReviewResult.items.filter((row) => row.matches.some((match) => match.kind === 'exact')).length} 道找到相同题，{catalogReviewResult.items.filter((row) => row.candidate_stale || row.catalog_stale).length} 道检查结果已失效。相似题需要人工判断；正式入库前会再次检查。</Typography.Text>}
       </div>}
-      {selectedBatch && selectedBatch.source_mode === 'questions_only' && dedupeStatus === 'completed' && <div style={{ marginBottom: 12 }}>
+      {selectedBatch && canGenerateAnswers && <div style={{ marginBottom: 12 }}>
         {generationTask?.cost_unknown && <Alert type="warning" showIcon message="上次答案生成调用费用未知，请先核对账单；当前不能重新发起调用。" style={{ marginBottom: 8 }} />}
         <Button type="primary" disabled={!canEditCandidates || !s2Config?.ready || !!selectedBatch.files_purged_at || !!generationTask?.cost_unknown || unansweredCandidates.length === 0}
           onClick={() => confirmAnswerGeneration(selectedBatch, unansweredCandidates.length)}>

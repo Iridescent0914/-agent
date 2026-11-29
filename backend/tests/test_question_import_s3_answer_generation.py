@@ -91,28 +91,37 @@ def _pdf():
     return output.getvalue()
 
 
-def test_question_only_generation_preserves_manual_answer_and_needs_teacher_review(db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_mode", ["questions_only", "combined", "separate"])
+def test_generation_preserves_existing_answer_and_needs_teacher_review(db, tmp_path, monkeypatch, source_mode):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
     monkeypatch.setattr(settings, "question_import_s2_enabled", True)
     monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
     monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
     monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
-    batch = create_batch(db, source_mode="questions_only", files=[("questions", "questions.pdf", _pdf())])
+    files = [("questions", "questions.pdf", _pdf())]
+    if source_mode == "separate":
+        files.append(("answers", "answers.pdf", _pdf()))
+    batch = create_batch(db, source_mode=source_mode, files=files)
     batch.owner_scope = "s3-answer-generation-test"
     monkeypatch.setattr(generation_service, "OWNER_SCOPE", "s3-answer-generation-test")
     monkeypatch.setattr(import_service, "OWNER_SCOPE", "s3-answer-generation-test")
     first = add_candidate(db, batch, {"content": {"question_text": "计算1+1", "options": [], "asset_ids": []},
                                       "answers": [], "teacher_decision": "pending"})
     second = add_candidate(db, batch, {"content": {"question_text": "计算2+2", "options": [], "asset_ids": []},
-                                       "answers": [{"answer_id": "teacher-1", "answer_source": "teacher_entered",
+                                       "answers": [{"answer_id": "existing-1", "answer_source": "teacher_entered" if source_mode == "questions_only" else "source_extracted",
                                                     "text": "4", "evidence": [], "teacher_confirmed": False}],
-                                       "selected_answer_id": "teacher-1", "teacher_decision": "pending"})
+                                       "selected_answer_id": "existing-1", "teacher_decision": "pending"})
     third = add_candidate(db, batch, {"content": {"question_text": "计算3+3", "options": [], "asset_ids": []},
                                       "answers": [], "teacher_decision": "pending"})
     batch.status = "review_pending"
     batch.stage = "s2_completed"
-    batch.checkpoint = {"s3": {"global_dedupe": {"status": "completed"}}}
+    s3 = {"global_dedupe": {"status": "completed"}}
+    if source_mode != "questions_only":
+        s3["source_answer_reconciliation"] = {"unassigned_answers": []}
+    if source_mode == "separate":
+        s3["separate_answers"] = {"status": "completed", "auto_answer_matching": False}
+    batch.checkpoint = {"s3": s3}
     start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test",
                             item_ids=[first.id])
     db.commit()
@@ -145,6 +154,7 @@ def test_question_only_generation_preserves_manual_answer_and_needs_teacher_revi
     assert first.payload["precheck_status"] == "not_run"
     assert first.payload["selected_answer_id"] == first.payload["answers"][0]["answer_id"]
     assert second.payload["answers"][0]["text"] == "4"
+    assert second.payload["answers"][0]["answer_source"] == ("teacher_entered" if source_mode == "questions_only" else "source_extracted")
     assert third.payload["answers"] == []
     with pytest.raises(ImportProblem) as forged:
         update_candidate(db, batch.id, first.id, expected_revision=first.revision,
@@ -155,14 +165,18 @@ def test_question_only_generation_preserves_manual_answer_and_needs_teacher_revi
     assert [entry["item_id"] for entry in batch.checkpoint["s3"]["answer_generation"]["groups"][-1]["items"]] == [str(third.id)]
 
 
-def test_generation_rejects_answer_file_modes(db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_mode", ["combined", "separate"])
+def test_generation_waits_for_source_answer_matching(db, tmp_path, monkeypatch, source_mode):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
     monkeypatch.setattr(settings, "question_import_s2_enabled", True)
     monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
     monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
     monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
-    batch = create_batch(db, source_mode="combined", files=[("questions", "questions.pdf", _pdf())])
+    files = [("questions", "questions.pdf", _pdf())]
+    if source_mode == "separate":
+        files.append(("answers", "answers.pdf", _pdf()))
+    batch = create_batch(db, source_mode=source_mode, files=files)
     batch.owner_scope = "s3-answer-generation-reject"
     monkeypatch.setattr(generation_service, "OWNER_SCOPE", "s3-answer-generation-reject")
     batch.status = "review_pending"
@@ -170,4 +184,22 @@ def test_generation_rejects_answer_file_modes(db, tmp_path, monkeypatch):
     batch.checkpoint = {"s3": {"global_dedupe": {"status": "completed"}}}
     with pytest.raises(ImportProblem) as exc:
         start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test")
-    assert exc.value.code == "S3_ANSWER_MODE"
+    assert exc.value.code == "S3_SOURCE_ANSWERS_PENDING"
+    s3 = {"global_dedupe": {"status": "completed"},
+          "source_answer_reconciliation": {"unassigned_answers": []},
+          "answer_model_matching": {"status": "queued"}}
+    if source_mode == "separate":
+        s3["separate_answers"] = {"status": "completed", "auto_answer_matching": True}
+    else:
+        batch.checkpoint = {"s2": {"auto_answer_matching": True}, "s3": s3}
+    if source_mode == "separate":
+        batch.checkpoint = {"s3": s3}
+    with pytest.raises(ImportProblem) as matching:
+        start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test")
+    assert matching.value.code == "S3_SOURCE_ANSWERS_PENDING"
+    s3["answer_model_matching"] = {"status": "completed"}
+    batch.checkpoint = {**batch.checkpoint, "s3": s3}
+    item = add_candidate(db, batch, {"content": {"question_text": "计算1+1", "options": [], "asset_ids": []},
+                                     "answers": [], "teacher_decision": "pending"})
+    start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test")
+    assert batch.checkpoint["s3"]["answer_generation"]["groups"][0]["items"][0]["item_id"] == str(item.id)

@@ -1,4 +1,4 @@
-"""Explicit, resumable answer generation for question-only import batches."""
+"""Explicit, resumable answer generation for unanswered import candidates."""
 
 from __future__ import annotations
 
@@ -199,12 +199,20 @@ def start_answer_generation(db: Session, batch_id: uuid.UUID, *, budget_cny: flo
         QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
-    if batch.source_mode != "questions_only":
-        raise ImportProblem("S3_ANSWER_MODE", "仅只有题目文件的批次可以生成答案", 409)
     s3 = (batch.checkpoint or {}).get("s3") or {}
     if (batch.status != "review_pending" or batch.stage != "s2_completed"
             or (s3.get("global_dedupe") or {}).get("status") != "completed"):
         raise ImportProblem("S3_DEDUPE_PENDING", "请先完成题目识别和整批去重", 409)
+    if batch.source_mode in {"combined", "separate"}:
+        separate_answers = s3.get("separate_answers") or {}
+        if ((batch.source_mode == "separate" and separate_answers.get("status") != "completed")
+                or not s3.get("source_answer_reconciliation")):
+            raise ImportProblem("S3_SOURCE_ANSWERS_PENDING", "请先完成资料答案识别和关联，再为仍无答案的题目生成答案", 409)
+        auto_matching = (((batch.checkpoint or {}).get("s2") or {}).get("auto_answer_matching")
+                         if batch.source_mode == "combined" else separate_answers.get("auto_answer_matching"))
+        model_matching = s3.get("answer_model_matching") or {}
+        if (auto_matching or model_matching) and model_matching.get("status") != "completed":
+            raise ImportProblem("S3_SOURCE_ANSWERS_PENDING", "请先完成资料答案辅助配对，再为仍无答案的题目生成答案", 409)
     if batch.files_purged_at or batch.expires_at <= datetime.now(timezone.utc):
         raise ImportProblem("FILE_EXPIRED", "原文件和题图已过期，请重新上传", 409)
     if (s3.get("labels") or {}).get("status") in {"queued", "processing"}:
