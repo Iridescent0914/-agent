@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models import QuestionImportBatch, QuestionImportItem
+from app.models import QuestionImportAuditEvent, QuestionImportBatch, QuestionImportItem
 from app.services.question_import import OWNER_SCOPE, ImportProblem, _editable_after_dedupe, active_candidate, get_batch
 from app.services.question_import_s2 import prepare_pdf
 
@@ -147,18 +147,21 @@ def list_images(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
             "assets": [decorated(asset) for asset in assets]}
 
 
-def discard_unmatched_images(db: Session, batch_id: uuid.UUID) -> dict[str, int]:
-    """Discard staged images that no active real candidate currently references."""
+def discard_unmatched_images(db: Session, batch_id: uuid.UUID, *,
+                             only_after_all_imported: bool = False) -> dict[str, int]:
+    """Discard staged images not referenced by any retained real candidate."""
     batch = _live_batch(db, batch_id, lock=True)
     _editable_after_dedupe(batch)
-    items = db.scalars(select(QuestionImportItem).where(QuestionImportItem.batch_id == batch_id))
-    linked_ids = {
-        str(asset_id)
-        for item in items if active_candidate(item) and not item.is_fake
-        for asset_id in ((item.payload or {}).get("content") or {}).get("asset_ids") or []
-    }
+    items = list(db.scalars(select(QuestionImportItem).where(QuestionImportItem.batch_id == batch_id)))
     state = _image_state(batch)
     assets = list(state.get("assets") or [])
+    if only_after_all_imported and any(active_candidate(item) and not item.is_fake for item in items):
+        return {"deleted_count": 0, "retained_count": len(assets)}
+    linked_ids = {
+        str(asset_id)
+        for item in items if not (item.payload or {}).get("teacher_deleted_at") and not item.is_fake
+        for asset_id in ((item.payload or {}).get("content") or {}).get("asset_ids") or []
+    }
     discarded = [asset for asset in assets if asset["asset_id"] not in linked_ids]
     if not discarded:
         return {"deleted_count": 0, "retained_count": len(assets)}
@@ -168,6 +171,13 @@ def discard_unmatched_images(db: Session, batch_id: uuid.UUID) -> dict[str, int]
                                          if asset["asset_id"] in linked_ids]}
     checkpoint["s3"] = s3
     batch.checkpoint = checkpoint
+    if only_after_all_imported:
+        db.add(QuestionImportAuditEvent(
+            batch_id=batch_id, item_id=None, kind="image_cleanup",
+            decision="auto_discard_unmatched",
+            detail={"asset_ids": [asset["asset_id"] for asset in discarded],
+                    "deleted_count": len(discarded)}, actor_scope=OWNER_SCOPE,
+        ))
     db.flush()
     for asset in discarded:
         _asset_path(batch_id, uuid.UUID(asset["asset_id"])).unlink(missing_ok=True)

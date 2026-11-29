@@ -23,7 +23,7 @@ from app.schemas.questions import QuestionReviewRequest
 from app.services.knowledge_catalog import formal_question_literacy
 from app.services.question_import import ImportProblem, OWNER_SCOPE, content_fingerprint
 from app.services.question_import import _purge_files
-from app.services.question_import_s3_images import image_bytes
+from app.services.question_import_s3_images import discard_unmatched_images, image_bytes
 from app.services.question_import_s3_review import list_review_issues
 from app.services.question_import_s4_review import read_catalog_review
 from app.services.question_import_s5_review import read_item_reviews
@@ -92,6 +92,17 @@ def _answer_event(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
     return event
 
 
+def _discard_after_last_commit(db: Session, batch_id: uuid.UUID) -> None:
+    try:
+        discard_unmatched_images(db, batch_id, only_after_all_imported=True)
+        db.commit()
+    except ImportProblem as exc:
+        db.rollback()
+        # A concurrent explicit completion or expiry already owns file cleanup.
+        if exc.code not in {"COMMIT_CONFLICT", "FILE_EXPIRED"}:
+            raise
+
+
 def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) -> dict[str, Any]:
     """Commit the selected set once, with fresh checks under catalog and candidate locks."""
     signature = _request_signature(request)
@@ -107,6 +118,8 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
     if prior:
         if prior.request_signature != signature:
             raise ImportProblem("OPERATION_CONFLICT", "同一操作编号对应不同题目清单", 409)
+        if batch.status == "review_pending" and batch.files_purged_at is None:
+            _discard_after_last_commit(db, batch_id)
         return {**prior.result, "replayed": True}
 
     ids = [row.item_id for row in request.items]
@@ -155,7 +168,7 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
                 content_fingerprint=content_fingerprint(content["question_text"], content["options"], assets),
                 exact_fingerprint_v2=rows_by_id[str(item.id)]["fingerprint"],
                 import_batch_id=batch_id, import_item_id=item.id,
-                source_review_status="teacher_approved", grading_readiness="raw_answer_only",
+                source_review_status="reviewed", grading_readiness="raw_answer_only",
                 import_status="reviewed", import_issues=["answer_items_not_structured"] if route == "library_only" else [],
                 review_revision=1, review_history=[{
                     "type": "s6_import", "operation_id": str(request.operation_id),
@@ -189,12 +202,15 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
         db.add(QuestionImportCommit(batch_id=batch_id, operation_id=request.operation_id,
                                     request_signature=signature, result=result))
         db.commit()
-        return result
     except Exception:
         db.rollback()
         for path in created_files:
             path.unlink(missing_ok=True)
         raise
+    # The commit is durable before temporary files are removed. A retry of the
+    # same operation safely resumes this cleanup if it was interrupted.
+    _discard_after_last_commit(db, batch_id)
+    return result
 
 
 def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
