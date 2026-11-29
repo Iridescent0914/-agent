@@ -140,6 +140,107 @@ def test_clear_text_answer_is_sent_to_model(db, tmp_path, monkeypatch):
     assert item.payload["answers"][0]["teacher_confirmed"] is False
 
 
+def test_two_answer_page_units_call_model_concurrently_and_reuse_second_response(db, tmp_path, monkeypatch):
+    from threading import Barrier
+
+    _configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(get_settings(), "question_import_s2_parallel_units", 2)
+    monkeypatch.setattr(separate_service, "plan_answer_units", lambda *_args, **_kwargs: [
+        {"index": 0, "first_page": 1, "last_page": 5,
+         "core_first_page": 1, "core_last_page": 4, "status": "pending"},
+        {"index": 1, "first_page": 5, "last_page": 6,
+         "core_first_page": 5, "core_last_page": 6, "status": "pending"}])
+    batch = create_batch(db, source_mode="separate", files=[
+        ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf(6))])
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s2": {}, "s3": {"global_dedupe": {"status": "completed"}}}
+    start_separate_answers(db, batch.id, budget_cny=2, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(separate_service, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+    barrier = Barrier(2)
+    calls = []
+
+    class Provider:
+        def extract(self, _pdf_data, *, page_count, core_page_count, **_kwargs):
+            barrier.wait(timeout=3)
+            calls.append(page_count)
+            number = "1" if page_count == 5 else "5"
+            return validate_answer_output({"complete": True, "source_answers": [
+                {"original_number": number, "answer_text": number,
+                 "page_start": 1, "page_end": 1}]}, page_count), {
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30},
+                "response_id": f"answer-{number}", "elapsed_seconds": 1.0}
+
+    monkeypatch.setattr(separate_service, "QwenSeparateAnswerProvider", Provider)
+    assert process_separate_answers_one()
+    db.refresh(batch)
+    assert batch.checkpoint["s3"]["separate_answers"]["status"] == "queued"
+    assert process_separate_answers_one()
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["separate_answers"]
+    assert state["status"] == "completed" and state["calls"] == 2
+    assert len(calls) == 2
+    assert [row["source_answers"][0]["page_start"] for row in state["units"]] == [1, 5]
+
+
+def test_answer_parallel_failure_keeps_paid_later_result_for_retry(db, tmp_path, monkeypatch):
+    from threading import Barrier
+
+    _configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(get_settings(), "question_import_s2_parallel_units", 2)
+    monkeypatch.setattr(separate_service, "plan_answer_units", lambda *_args, **_kwargs: [
+        {"index": 0, "first_page": 1, "last_page": 5,
+         "core_first_page": 1, "core_last_page": 4, "status": "pending"},
+        {"index": 1, "first_page": 5, "last_page": 6,
+         "core_first_page": 5, "core_last_page": 6, "status": "pending"}])
+    batch = create_batch(db, source_mode="separate", files=[
+        ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf(6))])
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s2": {}, "s3": {"global_dedupe": {"status": "completed"}}}
+    start_separate_answers(db, batch.id, budget_cny=2, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(separate_service, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+    barrier = Barrier(2)
+    calls = []
+
+    class Provider:
+        def extract(self, _data, *, page_count, core_page_count, capture_response):
+            barrier.wait(timeout=3)
+            calls.append(page_count)
+            if page_count == 5:
+                capture_response({"id": "paid-failed-answer", "usage": {
+                    "prompt_tokens": 100, "completion_tokens": 30,
+                    "x_tools": {"pdf_page_parser": {"count": page_count}}}}, 1.0)
+                raise ImportProblem("MODEL_OUTPUT_TRUNCATED", "first answer unit incomplete")
+            return validate_answer_output({"complete": True, "source_answers": [],
+                                           "unresolved_fragments": []}, page_count), {
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30,
+                          "x_tools": {"pdf_page_parser": {"count": page_count}}},
+                "response_id": str(uuid.uuid4()), "elapsed_seconds": 1.0}
+
+    monkeypatch.setattr(separate_service, "QwenSeparateAnswerProvider", Provider)
+    assert process_separate_answers_one()
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["separate_answers"]
+    assert state["status"] == "failed" and state["calls"] == 2
+    assert separate_service._artifact_path(batch.id, batch.files[1]["file_id"], 1).is_file()
+    start_separate_answers(db, batch.id, budget_cny=2, operator_token="operator-test")
+    db.commit()
+    assert process_separate_answers_one()
+    assert process_separate_answers_one()
+    assert process_separate_answers_one()
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["separate_answers"]
+    assert state["status"] == "completed" and state["calls"] == 4
+    assert sorted(calls) == [2, 4, 4, 5]
+
+
 def _candidate(batch, db, number: str, text: str):
     question = ModelQuestion(original_number=number, question_text=text,
                              page_start=1, page_end=1)
@@ -354,6 +455,7 @@ def test_invalid_paid_answer_response_is_recorded_before_explicit_retry(db, tmp_
 def test_incomplete_answer_retry_splits_failed_core_and_keeps_completed_unit(
         db, tmp_path, monkeypatch, failure_code):
     _configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(get_settings(), "question_import_s2_parallel_units", 1)
     monkeypatch.setattr(get_settings(), "question_import_s2_pages_per_unit", 4)
     monkeypatch.setattr(get_settings(), "question_import_s2_overlap_pages", 1)
     batch = create_batch(db, source_mode="separate", files=[

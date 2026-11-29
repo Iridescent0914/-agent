@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pymupdf as fitz
@@ -189,8 +190,12 @@ def _checkpoint_update(db: Session, batch_id: uuid.UUID, token: uuid.UUID, s2: d
     return True
 
 
-def _result_path(batch_id: uuid.UUID, file_id: str, unit_index: int):
-    return _path_for(batch_id, uuid.UUID(file_id)).with_name(file_id.replace("-", "") + f".unit{unit_index}.json")
+def _result_path(batch_id: uuid.UUID, file_id: str, artifact_slot: int | str):
+    return _path_for(batch_id, uuid.UUID(file_id)).with_name(file_id.replace("-", "") + f".unit{artifact_slot}.json")
+
+
+def _artifact_slot(unit: dict) -> int | str:
+    return unit.get("artifact_slot", unit["index"])
 
 
 def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
@@ -199,21 +204,22 @@ def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
     if failed.get("code") not in {"INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED"} or failed.get("recovery_applied"):
         return False
     units = s2["units"]
+    for row in units:
+        row.setdefault("artifact_slot", row["index"])
     index = failed.get("index")
     if not isinstance(index, int) or not 0 <= index < len(units):
         raise ImportProblem("S2_CONFIG_CHANGED", "失败页段检查点无效，请联系管理员")
     unit = units[index]
     if unit["status"] != "pending" or any(row["status"] != "pending" for row in units[index + 1:]):
         raise ImportProblem("S2_CONFIG_CHANGED", "失败页段状态不一致，请联系管理员")
-    if any(_result_path(batch_id, file_id, row["index"]).exists() for row in units[index + 1:]):
-        raise ImportProblem("S2_CONFIG_CHANGED", "后续页段已有响应，请联系管理员核对")
     page_count = int(s2["page_count"])
     core_count = unit["core_last_page"] - unit["core_first_page"] + 1
     if core_count > 1:
         midpoint = unit["core_first_page"] + (core_count - 1) // 2
         first = {**unit, "core_last_page": midpoint,
                  "last_page": min(page_count, midpoint + 1)}
-        second = {**unit, "index": index + 1,
+        second_slot = f"{_artifact_slot(unit)}-split-{len(s2.get('recovery_history') or []) + 1}"
+        second = {**unit, "index": index + 1, "artifact_slot": second_slot,
                   "first_page": midpoint + 1, "core_first_page": midpoint + 1,
                   "last_page": min(page_count, unit["core_last_page"] + 1)}
         units[index:index + 1] = [first, second]
@@ -280,8 +286,9 @@ def _extract_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
                   *, retry_invalid: bool = False,
                   include_answers: bool = False,
                   document_page_roles: list[str] | None = None,
-                  embedded_images: list[dict] | None = None) -> tuple[ModelOutput | CombinedModelOutput, dict]:
-    artifact = _result_path(batch_id, file_id, unit.index)
+                  embedded_images: list[dict] | None = None,
+                  artifact_slot: int | str | None = None) -> tuple[ModelOutput | CombinedModelOutput, dict]:
+    artifact = _result_path(batch_id, file_id, unit.index if artifact_slot is None else artifact_slot)
     if artifact.is_file():
         data = json.loads(artifact.read_text(encoding="utf-8"))
         if "output" in data:
@@ -327,6 +334,85 @@ def _extract_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
     return output, meta
 
 
+def _run_page_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
+                   state: dict, *, include_answers: bool, document_page_roles: list[str],
+                   embedded_inventory: dict, failed_unit: dict) -> tuple[ModelOutput | CombinedModelOutput, dict]:
+    unit_images = [{"asset_id": asset["asset_id"],
+                    "page": asset["page"] - unit.first_page + 1,
+                    "bbox": [round(value * 999) for value in asset["bbox"]]}
+                   for asset in embedded_inventory["assets"]
+                   if asset["kind"] == "embedded" and unit.first_page <= asset["page"] <= unit.last_page]
+    return _extract_unit(
+        batch_id, file_id, pdf, unit,
+        retry_invalid=failed_unit.get("index") == unit.index and failed_unit.get("code") in {
+            "INVALID_MODEL_OUTPUT", "INVALID_MODEL_PAGE", "INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED"},
+        include_answers=include_answers, document_page_roles=document_page_roles,
+        embedded_images=unit_images, artifact_slot=_artifact_slot(state),
+    )
+
+
+def _parallel_window_size(s2: dict, units: list[PageUnit]) -> int:
+    settings = get_settings()
+    pending = [unit for unit in units if s2["units"][unit.index]["status"] != "completed"]
+    if len(pending) < 2 or settings.question_import_s2_parallel_units < 2:
+        return 1
+    if int(s2.get("calls") or 0) + 2 > settings.question_import_s2_max_calls:
+        return 1
+    # Reserve two plausible full replies before launching paid calls together.
+    reserve = sum(
+        unit.page_count * settings.question_import_s2_pdf_page_price_cny
+        + settings.question_import_s2_max_output_tokens * settings.question_import_s2_output_million_price_cny / 1_000_000
+        + 0.05 for unit in pending[:2]
+    )
+    return 2 if float(s2["budget_cny"]) - float(s2.get("estimated_cny") or 0) >= reserve else 1
+
+
+def _account_parallel_responses(batch_id: uuid.UUID, token: uuid.UUID, file_id: str,
+                                window: list[PageUnit], results: dict[int, tuple | Exception]) -> dict | None:
+    with SessionLocal() as db:
+        row = _locked_batch(db, batch_id, token)
+        if row is None:
+            return None
+        current = copy.deepcopy((row.checkpoint or {}).get("s2") or {})
+        accounted = list(current.get("accounted_response_keys") or [])
+        for unit in window:
+            state = current["units"][unit.index]
+            artifact = _result_path(batch_id, file_id, _artifact_slot(state))
+            result = results[unit.index]
+            if isinstance(result, Exception):
+                try:
+                    saved = json.loads(artifact.read_text(encoding="utf-8"))
+                    body = saved["raw_response"]
+                    usage = body.get("usage") or {}
+                    response_id = body.get("id")
+                except (OSError, ValueError, TypeError, KeyError):
+                    continue
+            else:
+                _, meta = result
+                usage = meta.get("usage") or {}
+                response_id = meta.get("response_id")
+            response_key = str(response_id or hashlib.sha256(artifact.read_bytes()).hexdigest())
+            if response_key in accounted:
+                continue
+            accounted.append(response_key)
+            current["calls"] = int(current.get("calls") or 0) + 1
+            cost = estimate_cost(usage, pdf_pages=unit.page_count)
+            if cost is None:
+                current["cost_unknown"] = True
+            else:
+                current["estimated_cny"] = round(float(current.get("estimated_cny") or 0) + cost, 6)
+        current["accounted_response_keys"] = accounted
+        checkpoint = dict(row.checkpoint or {})
+        checkpoint["s2"] = current
+        row.checkpoint = checkpoint
+        now = datetime.now(timezone.utc)
+        row.heartbeat_at = now
+        row.lease_until = now + timedelta(seconds=max(get_settings().question_import_lease_seconds,
+                                                     int(get_settings().question_import_s2_timeout_seconds) + 120))
+        db.commit()
+        return current
+
+
 def process_s2_one() -> bool:
     with SessionLocal() as db:
         claimed = claim_s2(db)
@@ -355,11 +441,13 @@ def process_s2_one() -> bool:
             s2["source_sha256"] = source["sha256"]
             s2["page_count"] = pages
             s2["conversion_warnings"] = warnings
-            s2["units"] = [{**unit.__dict__, "status": "pending"} for unit in units]
+            s2["units"] = [{**unit.__dict__, "artifact_slot": unit.index, "status": "pending"} for unit in units]
             with SessionLocal() as db:
                 if not _checkpoint_update(db, batch_id, token, s2):
                     return True
         else:
+            for saved_unit in s2["units"]:
+                saved_unit.setdefault("artifact_slot", saved_unit["index"])
             if s2.get("source_sha256") != source["sha256"] or s2.get("page_count") != pages:
                 raise ImportProblem("SOURCE_CHANGED", "源文件或转换页数与检查点不一致")
             if s2.get("model") != get_settings().question_import_s2_model:
@@ -378,32 +466,55 @@ def process_s2_one() -> bool:
                     if not _checkpoint_update(db, batch_id, token, s2):
                         return True
             units = [PageUnit(**{key: row[key] for key in PageUnit.__dataclass_fields__}) for row in s2["units"]]
+        pending_units = [entry for entry in units if s2["units"][entry.index]["status"] != "completed"]
+        window = pending_units[:_parallel_window_size(s2, units)]
+        prefetched: dict[int, tuple | Exception] = {}
+        if len(window) > 1 and not s2.get("cost_unknown") and float(s2.get("estimated_cny") or 0) < float(s2["budget_cny"]):
+            with ThreadPoolExecutor(max_workers=len(window)) as pool:
+                futures = {
+                    entry.index: pool.submit(
+                        _run_page_unit, batch_id, source["file_id"], pdf, entry, s2["units"][entry.index],
+                        include_answers=batch.source_mode == "combined",
+                        document_page_roles=document_page_roles, embedded_inventory=embedded_inventory,
+                        failed_unit=s2.get("failed_unit") or {},
+                    ) for entry in window
+                }
+                for entry in window:
+                    try:
+                        prefetched[entry.index] = futures[entry.index].result()
+                    except Exception as exc:
+                        prefetched[entry.index] = exc
+            accounted = _account_parallel_responses(batch_id, token, source["file_id"], window, prefetched)
+            if accounted is None:
+                return True
+            s2 = accounted
         for unit in units:
             state = s2["units"][unit.index]
             if state["status"] == "completed":
                 continue
+            if window and unit.index not in {entry.index for entry in window}:
+                break
             include_answers = batch.source_mode == "combined"
-            if s2.get("cost_unknown") or float(s2.get("estimated_cny") or 0) >= float(s2["budget_cny"]):
+            failed_unit = s2.get("failed_unit") or {}
+            cached_response = (_result_path(batch_id, source["file_id"], _artifact_slot(state)).is_file()
+                               and failed_unit.get("index") != unit.index)
+            if not prefetched and not cached_response and (s2.get("cost_unknown") or float(s2.get("estimated_cny") or 0) >= float(s2["budget_cny"])):
                 _pause(batch_id, token, s2, "BUDGET_REACHED", "预算已达到或部分用量缺失，请核对账单后调整预算")
                 return True
-            if int(s2.get("calls") or 0) >= get_settings().question_import_s2_max_calls:
+            if not prefetched and not cached_response and int(s2.get("calls") or 0) >= get_settings().question_import_s2_max_calls:
                 _pause(batch_id, token, s2, "CALL_LIMIT_REACHED", "题目识别的单批调用次数达到上限")
                 return True
-            failed_unit = s2.get("failed_unit") or {}
-            unit_images = [{"asset_id": asset["asset_id"],
-                            "page": asset["page"] - unit.first_page + 1,
-                            "bbox": [round(value * 999) for value in asset["bbox"]]}
-                           for asset in embedded_inventory["assets"]
-                           if asset["kind"] == "embedded" and unit.first_page <= asset["page"] <= unit.last_page]
-            output, meta = _extract_unit(batch_id, source["file_id"], pdf, unit,
-                                         retry_invalid=failed_unit.get("index") == unit.index
-                                         and failed_unit.get("code") in {
-                                             "INVALID_MODEL_OUTPUT", "INVALID_MODEL_PAGE",
-                                             "INCOMPLETE_MODEL_OUTPUT",
-                                             "MODEL_OUTPUT_TRUNCATED",
-                                         }, include_answers=include_answers,
-                                         document_page_roles=document_page_roles,
-                                         embedded_images=unit_images)
+            if prefetched:
+                result = prefetched[unit.index]
+                if isinstance(result, Exception):
+                    raise result
+                output, meta = result
+            else:
+                output, meta = _run_page_unit(
+                    batch_id, source["file_id"], pdf, unit, state,
+                    include_answers=include_answers, document_page_roles=document_page_roles,
+                    embedded_inventory=embedded_inventory, failed_unit=s2.get("failed_unit") or {},
+                )
             cost = estimate_cost(meta.get("usage") or {}, pdf_pages=unit.page_count)
             with SessionLocal() as db:
                 row = _locked_batch(db, batch_id, token)
@@ -503,10 +614,12 @@ def process_s2_one() -> bool:
                                                   "cost_estimate_basis": "submitted_pdf_pages" if not ((meta.get("usage") or {}).get("x_tools") or {}).get("pdf_page_parser") else "provider_pdf_pages",
                                                   "elapsed_seconds": meta["elapsed_seconds"],
                                                   "response_id": meta.get("response_id")}
-                already_accounted = bool(meta.get("response_id") and meta["response_id"] in
-                                         (current.get("accounted_response_keys") or []))
-                if not already_accounted:
+                artifact = _result_path(batch_id, source["file_id"], _artifact_slot(state))
+                response_key = str(meta.get("response_id") or hashlib.sha256(artifact.read_bytes()).hexdigest())
+                already_accounted = response_key in (current.get("accounted_response_keys") or [])
+                if not prefetched and not already_accounted:
                     current["calls"] = int(current.get("calls") or 0) + 1
+                    current.setdefault("accounted_response_keys", []).append(response_key)
                     if cost is None:
                         current["cost_unknown"] = True
                     else:
@@ -519,14 +632,19 @@ def process_s2_one() -> bool:
                 now = datetime.now(timezone.utc)
                 row.heartbeat_at = now
                 row.attempt_count = 0
-                if remaining:
+                if remaining and unit.index == window[-1].index:
                     row.status = "uploaded"
                     row.stage = "s2_queued"
                     row.worker_token = None
                     row.lease_until = None
+                elif not remaining:
+                    row.status = "review_pending"
+                    row.stage = "s2_completed"
+                    row.worker_token = None
+                    row.lease_until = None
                 db.commit()
                 s2 = current
-                if remaining:
+                if remaining and unit.index == window[-1].index:
                     return True
         with SessionLocal() as db:
             row = _locked_batch(db, batch_id, token)
@@ -547,7 +665,8 @@ def process_s2_one() -> bool:
                     failed_unit = {"index": unit.index, "first_page": unit.first_page,
                                    "last_page": unit.last_page,
                                    "code": exc.code if isinstance(exc, ImportProblem) else "S2_INTERNAL_ERROR"}
-                    artifact = _result_path(batch_id, s2["source_file_id"], unit.index)
+                    artifact = _result_path(batch_id, s2["source_file_id"],
+                                            _artifact_slot(s2["units"][unit.index]))
                     try:
                         saved = json.loads(artifact.read_text(encoding="utf-8"))
                         raw_response = saved.get("raw_response")

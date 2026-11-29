@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,7 +25,7 @@ from app.services.question_import import (
     DOCX_CONVERSION_VERSION, ImportProblem, OWNER_SCOPE, _path_for, require_s2_operator_token,
 )
 from app.services.question_import_s2 import (
-    FLASH_MODEL, ModelSourceAnswer, estimate_cost, pdf_unit_bytes, plan_units, prepare_pdf,
+    FLASH_MODEL, ModelSourceAnswer, PageUnit, estimate_cost, pdf_unit_bytes, plan_units, prepare_pdf,
 )
 from app.services.question_import_s3 import reconcile_source_answers
 from app.services.question_import_s3_pages import plan_answer_units
@@ -133,9 +135,13 @@ def _answer_file(batch: QuestionImportBatch) -> dict:
     return next(file for file in batch.files if file["role"] == "answers")
 
 
-def _artifact_path(batch_id: uuid.UUID, file_id: str, index: int) -> Path:
+def _artifact_path(batch_id: uuid.UUID, file_id: str, artifact_slot: int | str) -> Path:
     source = _path_for(batch_id, uuid.UUID(file_id))
-    return source.with_name(source.name + f".s3-answer-unit{index}.json")
+    return source.with_name(source.name + f".s3-answer-unit{artifact_slot}.json")
+
+
+def _artifact_slot(unit: dict) -> int | str:
+    return unit.get("artifact_slot", unit["index"])
 
 
 def _answer_records(output: AnswerPageOutput, source_file_id: str, first_page: int,
@@ -196,7 +202,8 @@ def _recover_answer_prefix(state: dict, unit: dict, artifact: Path) -> bool:
     prefix = {**unit, "last_page": prefix_end, "core_last_page": prefix_end,
               "status": "completed", "source_answers": answers,
               "unresolved_fragments": unresolved, "recovered_from_response_id": body.get("id")}
-    suffix = {**unit, "index": index + 1, "first_page": prefix_end + 1,
+    suffix_slot = f"{_artifact_slot(unit)}-split-{len(state.get('recovery_history') or []) + 1}"
+    suffix = {**unit, "index": index + 1, "artifact_slot": suffix_slot, "first_page": prefix_end + 1,
               "core_first_page": prefix_end + 1, "status": "pending"}
     state["units"][index:index + 1] = [prefix, suffix]
     for position in range(index + 2, len(state["units"])):
@@ -212,16 +219,16 @@ def _adapt_incomplete_answer_unit(state: dict, batch_id: uuid.UUID, file_id: str
         return
     index = state.get("failed_unit_index")
     units = state.get("units") or []
+    for row in units:
+        row.setdefault("artifact_slot", row["index"])
     if not isinstance(index, int) or not 0 <= index < len(units):
         raise ImportProblem("S3_CONFIG_CHANGED", "失败的答案页段检查点无效，请联系管理员")
     unit = units[index]
     if (unit["index"] != index or unit["status"] != "pending"
-            or any(row["status"] != "pending" for row in units[index + 1:])
-            or any(_artifact_path(batch_id, file_id, row["index"]).exists()
-                   for row in units[index + 1:])):
+            or any(row["status"] != "pending" for row in units[index + 1:])):
         raise ImportProblem("S3_CONFIG_CHANGED", "答案页段状态不一致，请联系管理员核对")
 
-    if _recover_answer_prefix(state, unit, _artifact_path(batch_id, file_id, index)):
+    if _recover_answer_prefix(state, unit, _artifact_path(batch_id, file_id, _artifact_slot(unit))):
         return
     page_count = int(state["page_count"])
     core_count = unit["core_last_page"] - unit["core_first_page"] + 1
@@ -230,7 +237,8 @@ def _adapt_incomplete_answer_unit(state: dict, batch_id: uuid.UUID, file_id: str
         context = max(2, unit["last_page"] - unit["core_last_page"])
         first = {**unit, "core_last_page": midpoint,
                  "last_page": min(page_count, midpoint + context)}
-        second = {**unit, "index": index + 1,
+        second_slot = f"{_artifact_slot(unit)}-split-{len(state.get('recovery_history') or []) + 1}"
+        second = {**unit, "index": index + 1, "artifact_slot": second_slot,
                   "first_page": midpoint + 1, "core_first_page": midpoint + 1,
                   "last_page": min(page_count, unit["core_last_page"] + context)}
         units[index:index + 1] = [first, second]
@@ -305,7 +313,9 @@ def start_separate_answers(db: Session, batch_id: uuid.UUID, *, budget_cny: floa
     state.pop("error_message", None)
     failed_index = state.pop("failed_unit_index", None)
     if failed_index is not None:
-        artifact = _artifact_path(batch_id, source["file_id"], failed_index)
+        (state.get("prefetched_errors") or {}).pop(str(_artifact_slot(state["units"][failed_index])), None)
+        artifact = _artifact_path(batch_id, source["file_id"],
+                                  _artifact_slot(state["units"][failed_index]))
         if artifact.is_file():
             try:
                 reusable = "output" in json.loads(artifact.read_text(encoding="utf-8"))
@@ -375,6 +385,72 @@ def _update(db: Session, batch_id: uuid.UUID, token: str, state: dict) -> bool:
     return True
 
 
+def _run_answer_unit(batch_id: uuid.UUID, source_file_id: str, pdf: Path,
+                     unit_data: dict) -> tuple[AnswerPageOutput, dict]:
+    unit = PageUnit(**{field: unit_data[field] for field in PageUnit.__dataclass_fields__})
+    artifact = _artifact_path(batch_id, source_file_id, _artifact_slot(unit_data))
+    if artifact.is_file():
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        if "output" in saved:
+            return validate_answer_output(saved["output"], unit.page_count), saved["meta"]
+        return decode_answer_response(saved["raw_response"], page_count=unit.page_count,
+                                      elapsed=saved["elapsed_seconds"])
+    provider = QwenSeparateAnswerProvider()
+    output, meta = provider.extract(
+        pdf_unit_bytes(pdf, unit), page_count=unit.page_count,
+        core_page_count=unit.core_last_page - unit.first_page + 1,
+        capture_response=lambda body, elapsed: _save_artifact(
+            artifact, {"raw_response": body, "elapsed_seconds": elapsed}),
+    )
+    _save_artifact(artifact, {"output": output.model_dump(mode="json"), "meta": meta})
+    return output, meta
+
+
+def _answer_parallel_window_size(state: dict) -> int:
+    settings = get_settings()
+    pending = [unit for unit in state["units"] if unit["status"] != "completed"]
+    if len(pending) < 2 or settings.question_import_s2_parallel_units < 2:
+        return 1
+    if int(state.get("calls") or 0) + 2 > settings.question_import_s2_max_calls:
+        return 1
+    reserve = sum(
+        (unit["last_page"] - unit["first_page"] + 1) * settings.question_import_s2_pdf_page_price_cny
+        + settings.question_import_s2_max_output_tokens * settings.question_import_s2_output_million_price_cny / 1_000_000
+        + 0.05 for unit in pending[:2]
+    )
+    return 2 if float(state["budget_cny"]) - float(state.get("estimated_cny") or 0) >= reserve else 1
+
+
+def _account_answer_responses(state: dict, batch_id: uuid.UUID, source_file_id: str,
+                              window: list[dict], results: dict[int, tuple | Exception]) -> None:
+    accounted = list(state.get("accounted_response_keys") or [])
+    for unit_data in window:
+        artifact = _artifact_path(batch_id, source_file_id, _artifact_slot(unit_data))
+        result = results[unit_data["index"]]
+        if isinstance(result, Exception):
+            try:
+                body = json.loads(artifact.read_text(encoding="utf-8"))["raw_response"]
+                usage = body.get("usage") or {}
+                response_id = body.get("id")
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+        else:
+            _, meta = result
+            usage = meta.get("usage") or {}
+            response_id = meta.get("response_id")
+        response_key = str(response_id or hashlib.sha256(artifact.read_bytes()).hexdigest())
+        if response_key in accounted:
+            continue
+        accounted.append(response_key)
+        state["calls"] = int(state.get("calls") or 0) + 1
+        cost = estimate_cost(usage, pdf_pages=unit_data["last_page"] - unit_data["first_page"] + 1)
+        if cost is None:
+            state["cost_unknown"] = True
+        else:
+            state["estimated_cny"] = round(float(state.get("estimated_cny") or 0) + cost, 6)
+    state["accounted_response_keys"] = accounted
+
+
 def process_separate_answers_one() -> bool:
     with SessionLocal() as db:
         claimed = _claim(db)
@@ -413,6 +489,36 @@ def process_separate_answers_one() -> bool:
                 state["units"] = [{**unit.__dict__, "status": "pending"} for unit in plan_units(
                     pages, pages_per_unit=settings.question_import_s2_pages_per_unit,
                     overlap=settings.question_import_s2_overlap_pages)]
+            for saved_unit in state["units"]:
+                saved_unit["artifact_slot"] = saved_unit["index"]
+            with SessionLocal() as db:
+                if not _update(db, batch_id, token, state):
+                    return True
+                db.commit()
+        for saved_unit in state["units"]:
+            saved_unit.setdefault("artifact_slot", saved_unit["index"])
+        prefetched: dict[int, tuple | Exception] = {}
+        pending = [entry for entry in state["units"] if entry["status"] != "completed"]
+        window = pending[:_answer_parallel_window_size(state)]
+        if len(window) > 1 and not state.get("cost_unknown") and float(state["estimated_cny"]) < float(state["budget_cny"]):
+            with ThreadPoolExecutor(max_workers=len(window)) as pool:
+                futures = {entry["index"]: pool.submit(
+                    _run_answer_unit, batch_id, source["file_id"], pdf, entry) for entry in window}
+                for entry in window:
+                    try:
+                        prefetched[entry["index"]] = futures[entry["index"]].result()
+                    except Exception as exc:
+                        prefetched[entry["index"]] = exc
+            _account_answer_responses(state, batch_id, source["file_id"], window, prefetched)
+            errors = dict(state.get("prefetched_errors") or {})
+            for entry in window:
+                result = prefetched[entry["index"]]
+                if isinstance(result, Exception):
+                    errors[str(_artifact_slot(entry))] = {
+                        "code": result.code if isinstance(result, ImportProblem) else "S3_ANSWER_FAILED",
+                        "message": str(result) if isinstance(result, ImportProblem) else "答案页段识别失败，请检查服务日志和账单",
+                    }
+            state["prefetched_errors"] = errors
             with SessionLocal() as db:
                 if not _update(db, batch_id, token, state):
                     return True
@@ -428,30 +534,23 @@ def process_separate_answers_one() -> bool:
                     db.commit()
             return True
         current_index = unit_data["index"]
-        if state.get("cost_unknown") or float(state["estimated_cny"]) >= float(state["budget_cny"]):
+        artifact = _artifact_path(batch_id, source["file_id"], _artifact_slot(unit_data))
+        cached_response = artifact.is_file() and state.get("failed_unit_index") != current_index
+        if not prefetched and not cached_response and (state.get("cost_unknown") or float(state["estimated_cny"]) >= float(state["budget_cny"])):
             raise ImportProblem("S3_ANSWER_BUDGET", "答案识别预算已达到或用量未知，请核对账单并提高预算")
-        if int(state["calls"]) >= settings.question_import_s2_max_calls:
+        if not prefetched and not cached_response and int(state["calls"]) >= settings.question_import_s2_max_calls:
             raise ImportProblem("S3_ANSWER_CALL_LIMIT", "答案识别已达到单批调用次数上限")
-        from app.services.question_import_s2 import PageUnit
         unit = PageUnit(**{field: unit_data[field] for field in PageUnit.__dataclass_fields__})
-        artifact = _artifact_path(batch_id, source["file_id"], unit.index)
-        if artifact.is_file():
-            saved = json.loads(artifact.read_text(encoding="utf-8"))
-            if "output" in saved:
-                output = validate_answer_output(saved["output"], unit.page_count)
-                meta = saved["meta"]
-            else:
-                output, meta = decode_answer_response(saved["raw_response"], page_count=unit.page_count,
-                                                      elapsed=saved["elapsed_seconds"])
+        if prefetched:
+            result = prefetched[current_index]
+            if isinstance(result, Exception):
+                raise result
+            output, meta = result
         else:
-            provider = QwenSeparateAnswerProvider()
-            output, meta = provider.extract(
-                pdf_unit_bytes(pdf, unit), page_count=unit.page_count,
-                core_page_count=unit.core_last_page - unit.first_page + 1,
-                capture_response=lambda body, elapsed: _save_artifact(
-                    artifact, {"raw_response": body, "elapsed_seconds": elapsed}),
-            )
-            _save_artifact(artifact, {"output": output.model_dump(mode="json"), "meta": meta})
+            prior_error = (state.get("prefetched_errors") or {}).get(str(_artifact_slot(unit_data)))
+            if prior_error:
+                raise ImportProblem(prior_error["code"], prior_error["message"])
+            output, meta = _run_answer_unit(batch_id, source["file_id"], pdf, unit_data)
         usage = meta.get("usage") or {}
         cost = estimate_cost(usage, pdf_pages=unit.page_count)
         parser_usage = (usage.get("x_tools") or {}).get("pdf_page_parser") or {}
@@ -463,11 +562,14 @@ def process_separate_answers_one() -> bool:
                           "response_id": meta.get("response_id"), "estimated_cny": cost,
                           "cost_estimate_basis": cost_basis,
                           "elapsed_seconds": meta.get("elapsed_seconds")})
-        state["calls"] = int(state["calls"]) + 1
-        if cost is None:
-            state["cost_unknown"] = True
-        else:
-            state["estimated_cny"] = round(float(state["estimated_cny"]) + cost, 6)
+        response_key = str(meta.get("response_id") or hashlib.sha256(artifact.read_bytes()).hexdigest())
+        if not prefetched and response_key not in (state.get("accounted_response_keys") or []):
+            state["calls"] = int(state["calls"]) + 1
+            state.setdefault("accounted_response_keys", []).append(response_key)
+            if cost is None:
+                state["cost_unknown"] = True
+            else:
+                state["estimated_cny"] = round(float(state["estimated_cny"]) + cost, 6)
         if all(row["status"] == "completed" for row in state["units"]):
             state["status"] = "completed"
         else:
@@ -489,7 +591,8 @@ def process_separate_answers_one() -> bool:
                 state = dict(s3.get("separate_answers") or {})
                 if state.get("worker_token") == token:
                     if current_index is not None:
-                        artifact = _artifact_path(batch_id, state["source_file_id"], current_index)
+                        artifact = _artifact_path(batch_id, state["source_file_id"],
+                                                  _artifact_slot(state["units"][current_index]))
                         try:
                             saved = json.loads(artifact.read_text(encoding="utf-8"))
                             if "raw_response" in saved:
@@ -497,11 +600,14 @@ def process_separate_answers_one() -> bool:
                                 failed_unit = state["units"][current_index]
                                 submitted_pages = failed_unit["last_page"] - failed_unit["first_page"] + 1
                                 cost = estimate_cost(usage, pdf_pages=submitted_pages)
-                                state["calls"] = int(state.get("calls") or 0) + 1
-                                if cost is None:
-                                    state["cost_unknown"] = True
-                                else:
-                                    state["estimated_cny"] = round(float(state.get("estimated_cny") or 0) + cost, 6)
+                                response_key = str(saved["raw_response"].get("id") or hashlib.sha256(artifact.read_bytes()).hexdigest())
+                                if response_key not in (state.get("accounted_response_keys") or []):
+                                    state.setdefault("accounted_response_keys", []).append(response_key)
+                                    state["calls"] = int(state.get("calls") or 0) + 1
+                                    if cost is None:
+                                        state["cost_unknown"] = True
+                                    else:
+                                        state["estimated_cny"] = round(float(state.get("estimated_cny") or 0) + cost, 6)
                         except (OSError, KeyError, TypeError, ValueError):
                             pass
                     state["status"] = "paused" if isinstance(exc, ImportProblem) and exc.code in {

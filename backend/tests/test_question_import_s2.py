@@ -322,6 +322,20 @@ def test_incomplete_retry_splits_core_with_one_context_page_then_requires_review
     assert checkpoint["units"][0]["last_page"] == 4
 
 
+def test_s2_retry_keeps_prefetched_later_unit_artifact_slot(tmp_path, monkeypatch):
+    monkeypatch.setattr(s2_worker, "_result_path", lambda _batch, _file, slot: tmp_path / f"{slot}.json")
+    (tmp_path / "1.json").write_text("{}", encoding="utf-8")
+    state = {"page_count": 8, "units": [
+        {"index": 0, "first_page": 1, "last_page": 5,
+         "core_first_page": 1, "core_last_page": 4, "status": "pending"},
+        {"index": 1, "first_page": 5, "last_page": 8,
+         "core_first_page": 5, "core_last_page": 8, "status": "pending"}],
+        "failed_unit": {"index": 0, "code": "INCOMPLETE_MODEL_OUTPUT"}}
+    assert s2_worker._adapt_incomplete_unit(state, uuid4(), str(uuid4()))
+    assert [row["artifact_slot"] for row in state["units"]][::2] == [0, 1]
+    assert state["units"][1]["artifact_slot"] not in {0, 1}
+
+
 @pytest.mark.parametrize("batch_error_code", ["INCOMPLETE_MODEL_OUTPUT", "S2_REVIEW_REQUIRED"])
 def test_teacher_can_skip_only_failed_single_core_page_and_keep_review_issue(
         db, tmp_path, monkeypatch, batch_error_code):
@@ -704,6 +718,7 @@ def test_old_docx_s2_pages_cannot_resume_with_new_conversion(db, tmp_path, monke
 
 def test_worker_resumes_by_unit_and_deduplicates_overlap(db, tmp_path, monkeypatch):
     settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 1)
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
     monkeypatch.setattr(settings, "question_import_s2_enabled", True)
     monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
@@ -777,6 +792,114 @@ def test_worker_resumes_by_unit_and_deduplicates_overlap(db, tmp_path, monkeypat
     assert [item.ordinal for item in items] == [1, 2]
 
 
+def test_two_s2_page_units_call_model_concurrently_and_commit_in_page_order(db, tmp_path, monkeypatch):
+    from threading import Barrier
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/compatible-mode/v1")
+    monkeypatch.setattr(settings, "question_import_s2_pages_per_unit", 2)
+    monkeypatch.setattr(settings, "question_import_s2_overlap_pages", 1)
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 2)
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "one.pdf", _pdf())])
+    batch.stage = "awaiting_s2"
+    db.flush()
+    start_s2(db, batch.id, budget_cny=2, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(s2_worker, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+    monkeypatch.setattr(s2_worker, "prepare_pdf", lambda *_: (tmp_path / "unused.pdf", 4, []))
+    monkeypatch.setattr(s2_worker, "pdf_unit_bytes", lambda *_: _pdf())
+    barrier = Barrier(2)
+
+    class Provider:
+        def extract(self, _data, *, page_count, core_page_count, **_kwargs):
+            barrier.wait(timeout=3)
+            number = "1" if page_count == 3 else "2"
+            output = parse_model_output({"complete": True, "questions": [
+                {**_model_question(page=1), "original_number": number,
+                 "question_text": f"question {number}"}],
+                "unresolved_fragments": []},
+                plan_units(page_count, pages_per_unit=page_count, overlap=0)[0])
+            return output, {"usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                            "response_id": f"s2-{number}", "elapsed_seconds": 1.0}, 1.0
+
+    monkeypatch.setattr(s2_worker, "QwenPdfProvider", Provider)
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    assert batch.stage == "s2_completed"
+    assert batch.checkpoint["s2"]["calls"] == 2
+    from app.models import QuestionImportItem
+    items = list(db.scalars(select(QuestionImportItem).where(
+        QuestionImportItem.batch_id == batch.id).order_by(QuestionImportItem.ordinal)))
+    assert [item.payload["source"]["page_start"] for item in items] == [1, 3]
+
+
+def test_s2_parallel_failure_keeps_paid_later_result_for_retry(db, tmp_path, monkeypatch):
+    from threading import Barrier
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/compatible-mode/v1")
+    monkeypatch.setattr(settings, "question_import_s2_pages_per_unit", 4)
+    monkeypatch.setattr(settings, "question_import_s2_overlap_pages", 1)
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 2)
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "one.pdf", _pdf())])
+    batch.stage = "awaiting_s2"
+    db.flush()
+    start_s2(db, batch.id, budget_cny=2, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(s2_worker, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+    monkeypatch.setattr(s2_worker, "prepare_pdf", lambda *_: (tmp_path / "unused.pdf", 8, []))
+    monkeypatch.setattr(s2_worker, "pdf_unit_bytes", lambda *_: _pdf())
+    barrier = Barrier(2)
+    calls = []
+
+    class Provider:
+        def extract(self, _data, *, page_count, core_page_count, capture_response, **_kwargs):
+            barrier.wait(timeout=3)
+            calls.append(page_count)
+            if page_count == 5:
+                capture_response({"id": "paid-failed-first", "usage": {
+                    "prompt_tokens": 100, "completion_tokens": 50,
+                    "x_tools": {"pdf_page_parser": {"count": page_count}}}}, 1.0)
+                raise ImportProblem("INCOMPLETE_MODEL_OUTPUT", "first page unit incomplete")
+            output = parse_model_output({"complete": True, "questions": [
+                {**_model_question(page=1), "original_number": str(page_count),
+                 "question_text": f"question {page_count}"}],
+                "unresolved_fragments": []},
+                plan_units(page_count, pages_per_unit=page_count, overlap=0)[0])
+            return output, {"usage": {"prompt_tokens": 100, "completion_tokens": 50,
+                                      "x_tools": {"pdf_page_parser": {"count": page_count}}},
+                            "response_id": str(uuid4()), "elapsed_seconds": 1.0}, 1.0
+
+    monkeypatch.setattr(s2_worker, "QwenPdfProvider", Provider)
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    assert batch.stage == "s2_failed"
+    assert batch.checkpoint["s2"]["calls"] == 2
+    assert s2_worker._result_path(batch.id, batch.files[0]["file_id"], 1).is_file()
+    retry_batch(db, batch.id, operator_token="operator-test")
+    db.commit()
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    assert batch.stage == "s2_queued"
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    assert batch.stage == "s2_completed"
+    assert batch.checkpoint["s2"]["calls"] == 4
+    assert sorted(calls) == [3, 3, 4, 5]
+
+
 def test_failed_response_cost_is_counted_and_retry_calls_again(db, tmp_path, monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
@@ -835,6 +958,7 @@ def test_failed_response_cost_is_counted_and_retry_calls_again(db, tmp_path, mon
 
 def test_incomplete_retry_replans_failed_unit_without_restarting_batch(db, tmp_path, monkeypatch):
     settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 1)
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
     monkeypatch.setattr(settings, "question_import_s2_enabled", True)
     monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
