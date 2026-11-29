@@ -103,6 +103,20 @@ def test_generation_splits_image_heavy_groups_and_retains_failed_attempts():
     assert [len(row["items"]) for row in next_state["groups"]] == [3, 3]
 
 
+def test_single_read_timeout_does_not_split_even_if_group_exceeds_targets():
+    entries = [_groups([_item(index)])[0]["items"][0] for index in range(3)]
+    for entry in entries:
+        entry["asset_ids"] = ["asset-a", "asset-b"]
+    state = {"error_code": "MODEL_RESPONSE_TIMEOUT", "groups": [{
+        "index": 0, "status": "pending", "items": entries,
+        "attempts": [{"error_code": "MODEL_RESPONSE_TIMEOUT"}]}]}
+
+    generation_service._split_failed_group_for_retry(state)
+
+    assert len(state["groups"]) == 1
+    assert "split_groups" not in state
+
+
 @pytest.mark.parametrize("error_code", ["MODEL_CONNECTION_TIMEOUT", "MODEL_TRANSPORT_TIMEOUT",
                                           "MODEL_HTTP_ERROR", "MODEL_TRANSPORT_FAILED"])
 def test_network_or_unclassified_failure_does_not_split(error_code):
@@ -366,7 +380,8 @@ def test_retry_splits_existing_failed_group_without_repeating_completed_groups(d
                               "estimated_cny": 0.126368, "budget_cny": 2,
                               "groups": [{"index": 0, "status": "completed", "items": []},
                                          {"index": 5, "status": "pending", "items": entries,
-                                          "attempts": [{"error_code": "MODEL_RESPONSE_TIMEOUT"}]},
+                                          "attempts": [{"error_code": "MODEL_RESPONSE_TIMEOUT"},
+                                                       {"error_code": "MODEL_RESPONSE_TIMEOUT"}]},
                                          {"index": 6, "status": "pending", "items": []}]}}}
 
     start_answer_generation(db, batch.id, budget_cny=2, operator_token="operator-test",
@@ -379,5 +394,5 @@ def test_retry_splits_existing_failed_group_without_repeating_completed_groups(d
     assert [len(row["items"]) for row in state["groups"][1:-1]] == [6, 1, 1]
     assert state["groups"][-1]["index"] == 6
     assert state["split_groups"][0]["index"] == 5
-    assert len(state["split_groups"][0]["attempts"]) == 1
+    assert len(state["split_groups"][0]["attempts"]) == 2
     assert state["split_groups"][0]["split_reason"] == "response_timeout"

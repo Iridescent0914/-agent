@@ -110,12 +110,11 @@ def _split_failed_group_for_retry(state: dict[str, Any]) -> None:
     if failed is None:
         return
     attempts = failed["attempts"]
-    if attempts[-1].get("error_code") != "MODEL_RESPONSE_TIMEOUT":
+    if len(attempts) < 2 or not all(
+            row.get("error_code") == "MODEL_RESPONSE_TIMEOUT" for row in attempts[-2:]):
         return
     chunks = _partition_entries(failed["items"])
-    if (len(chunks) < 2 and len(failed["items"]) > 1
-            and len(attempts) >= 2
-            and all(row.get("error_code") == "MODEL_RESPONSE_TIMEOUT" for row in attempts[-2:])):
+    if len(chunks) < 2 and len(failed["items"]) > 1:
         midpoint = len(failed["items"]) // 2
         chunks = [failed["items"][:midpoint], failed["items"][midpoint:]]
     if len(chunks) < 2:
@@ -210,7 +209,7 @@ class QwenAnswerGenerationProvider:
                 raw = response.json()
                 self.last_response = raw
         except httpx.ReadTimeout as exc:
-            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "等待答案生成模型响应超时；重试时会检查是否需要拆小分组") from exc
+            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "读取答案生成服务响应超时；重试时会检查是否需要拆小分组") from exc
         except httpx.ConnectTimeout as exc:
             raise ImportProblem("MODEL_CONNECTION_TIMEOUT", "连接答案生成服务超时") from exc
         except httpx.TimeoutException as exc:
