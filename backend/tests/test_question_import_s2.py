@@ -5,6 +5,7 @@ import shutil
 import uuid
 import zipfile
 from io import BytesIO
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -837,6 +838,81 @@ def test_two_s2_page_units_call_model_concurrently_and_commit_in_page_order(db, 
     items = list(db.scalars(select(QuestionImportItem).where(
         QuestionImportItem.batch_id == batch.id).order_by(QuestionImportItem.ordinal)))
     assert [item.payload["source"]["page_start"] for item in items] == [1, 3]
+
+
+def test_expired_s2_inflight_unit_retries_missing_response_and_accounts_saved_one(db, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "one.pdf", _pdf())])
+    batch.status = "parsing"
+    batch.stage = "s2_processing"
+    batch.worker_token = uuid4()
+    batch.lease_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+    batch.checkpoint = {"s2": {"source_file_id": batch.files[0]["file_id"],
+                                "units": [{"index": 0, "first_page": 1, "last_page": 1,
+                                           "status": "pending"},
+                                          {"index": 1, "first_page": 2, "last_page": 2,
+                                           "status": "pending"}],
+                                "inflight_units": [0, 1]}}
+    usage = {"prompt_tokens": 100, "completion_tokens": 50}
+    s2_worker._result_path(batch.id, batch.files[0]["file_id"], 1).write_text(json.dumps({
+        "output": {}, "meta": {"usage": usage, "response_id": "saved-second"}}), encoding="utf-8")
+    db.commit()
+    assert claim_s2(db) is not None
+    db.commit()
+    db.refresh(batch)
+    assert batch.stage == "s2_processing" and batch.status == "parsing"
+    assert batch.checkpoint["s2"].get("cost_unknown") is not True
+    assert batch.checkpoint["s2"]["calls"] == 1
+    assert batch.checkpoint["s2"]["estimated_cny"] == estimate_cost(usage, pdf_pages=1)
+
+
+@pytest.mark.parametrize("always_fail", [False, True])
+def test_s2_request_failure_without_response_retries_automatically(db, tmp_path, monkeypatch, always_fail):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 1)
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/compatible-mode/v1")
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "one.pdf", _pdf())])
+    batch.stage = "awaiting_s2"
+    db.flush()
+    start_s2(db, batch.id, budget_cny=1, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(s2_worker, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+    monkeypatch.setattr(s2_worker, "prepare_pdf", lambda *_: (tmp_path / "unused.pdf", 1, []))
+    monkeypatch.setattr(s2_worker, "pdf_unit_bytes", lambda *_: _pdf())
+    calls = []
+
+    class Provider:
+        def extract(self, _data, **_kwargs):
+            calls.append(1)
+            if always_fail or len(calls) == 1:
+                raise ImportProblem("MODEL_REQUEST_FAILED", "request timed out")
+            output = parse_model_output({"complete": True, "questions": [_model_question()],
+                                         "unresolved_fragments": []}, plan_units(1, pages_per_unit=1, overlap=0)[0])
+            return output, {"usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                            "response_id": "s2-retry-success", "elapsed_seconds": 1.0}, 1.0
+
+    monkeypatch.setattr(s2_worker, "QwenPdfProvider", Provider)
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    assert batch.stage == "s2_queued" and batch.checkpoint["s2"].get("cost_unknown") is not True
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    if always_fail:
+        assert batch.stage == "s2_queued"
+        assert s2_worker.process_s2_one()
+        db.refresh(batch)
+        assert batch.stage == "s2_failed" and len(calls) == 3
+        assert batch.checkpoint["s2"]["calls"] == 0
+    else:
+        assert batch.stage == "s2_completed" and len(calls) == 2
+        assert batch.checkpoint["s2"]["calls"] == 1
 
 
 def test_s2_parallel_failure_keeps_paid_later_result_for_retry(db, tmp_path, monkeypatch):

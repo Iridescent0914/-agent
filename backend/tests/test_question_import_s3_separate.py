@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 import httpx
@@ -184,6 +185,82 @@ def test_two_answer_page_units_call_model_concurrently_and_reuse_second_response
     assert state["status"] == "completed" and state["calls"] == 2
     assert len(calls) == 2
     assert [row["source_answers"][0]["page_start"] for row in state["units"]] == [1, 5]
+
+
+def test_expired_answer_inflight_unit_retries_missing_response_and_accounts_saved_one(db, tmp_path, monkeypatch):
+    _configure(monkeypatch, tmp_path)
+    batch = create_batch(db, source_mode="separate", files=[
+        ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf())])
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s2": {}, "s3": {"global_dedupe": {"status": "completed"}}}
+    start_separate_answers(db, batch.id, budget_cny=2, operator_token="operator-test")
+    state = dict(batch.checkpoint["s3"]["separate_answers"])
+    state.update({"status": "processing", "lease_until": (
+        datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+        "units": [{"index": 0, "first_page": 1, "last_page": 1, "status": "pending"},
+                  {"index": 1, "first_page": 2, "last_page": 2, "status": "pending"}],
+        "inflight_units": [0, 1],
+        "prefetched_errors": {"0": {"code": "MODEL_REQUEST_FAILED", "message": "stale"}}})
+    usage = {"prompt_tokens": 100, "completion_tokens": 50}
+    separate_service._artifact_path(batch.id, batch.files[1]["file_id"], 1).write_text(
+        json.dumps({"output": {}, "meta": {"usage": usage, "response_id": "saved-second"}}),
+        encoding="utf-8")
+    batch.checkpoint = {**batch.checkpoint, "s3": {**batch.checkpoint["s3"], "separate_answers": state}}
+    db.commit()
+    assert separate_service._claim(db) is not None
+    db.commit()
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["separate_answers"]
+    assert state["status"] == "processing" and state.get("cost_unknown") is not True
+    assert "0" not in state.get("prefetched_errors", {})
+    assert state["calls"] == 1
+    assert state["estimated_cny"] == separate_service.estimate_cost(usage, pdf_pages=1)
+
+
+@pytest.mark.parametrize("always_fail", [False, True])
+def test_answer_request_failure_without_response_retries_automatically(db, tmp_path, monkeypatch, always_fail):
+    _configure(monkeypatch, tmp_path)
+    batch = create_batch(db, source_mode="separate", files=[
+        ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf())])
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s2": {}, "s3": {"global_dedupe": {"status": "completed"}}}
+    start_separate_answers(db, batch.id, budget_cny=2, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(separate_service, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+
+    calls = []
+
+    class Provider:
+        def extract(self, _data, **_kwargs):
+            calls.append(1)
+            if always_fail or len(calls) == 1:
+                raise ImportProblem("MODEL_REQUEST_FAILED", "request timed out")
+            return validate_answer_output({"complete": True, "source_answers": []}, 1), {
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30},
+                "response_id": "answer-retry-success", "elapsed_seconds": 1.0}
+
+    monkeypatch.setattr(separate_service, "QwenSeparateAnswerProvider", Provider)
+    assert process_separate_answers_one()
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["separate_answers"]
+    assert state["status"] == "queued" and state.get("cost_unknown") is not True
+    assert process_separate_answers_one()
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["separate_answers"]
+    if always_fail:
+        assert state["status"] == "queued"
+        assert process_separate_answers_one()
+        db.refresh(batch)
+        state = batch.checkpoint["s3"]["separate_answers"]
+        assert state["status"] == "failed" and len(calls) == 3
+        assert state["calls"] == 0
+    else:
+        assert state["status"] == "completed" and len(calls) == 2
+        assert state["calls"] == 1
 
 
 def test_answer_parallel_failure_keeps_paid_later_result_for_retry(db, tmp_path, monkeypatch):

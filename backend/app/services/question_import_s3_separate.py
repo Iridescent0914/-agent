@@ -124,7 +124,7 @@ class QwenSeparateAnswerProvider:
                 response.raise_for_status()
                 body = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise ImportProblem("MODEL_REQUEST_FAILED", "答案文件模型请求失败；请核对百炼账单") from exc
+            raise ImportProblem("MODEL_REQUEST_FAILED", "答案文件模型请求失败") from exc
         elapsed = time.monotonic() - start
         if capture_response is not None:
             capture_response(body, elapsed)
@@ -340,6 +340,34 @@ def _save_artifact(path: Path, value: dict) -> None:
     os.replace(temp, path)
 
 
+def _account_saved_inflight_answer(state: dict, batch_id: uuid.UUID, file_id: str,
+                                   unit: dict) -> bool:
+    artifact = _artifact_path(batch_id, file_id, _artifact_slot(unit))
+    try:
+        contents = artifact.read_bytes()
+        saved = json.loads(contents)
+        source = saved.get("raw_response") or saved.get("meta")
+        if not isinstance(source, dict):
+            return False
+        usage = source.get("usage") or {}
+        response_key = str(source.get("id") or source.get("response_id") or
+                           hashlib.sha256(contents).hexdigest())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    accounted = list(state.get("accounted_response_keys") or [])
+    if response_key in accounted:
+        return True
+    accounted.append(response_key)
+    state["accounted_response_keys"] = accounted
+    state["calls"] = int(state.get("calls") or 0) + 1
+    cost = estimate_cost(usage, pdf_pages=unit["last_page"] - unit["first_page"] + 1)
+    if cost is None:
+        state["cost_unknown"] = True
+    else:
+        state["estimated_cny"] = round(float(state.get("estimated_cny") or 0) + cost, 6)
+    return True
+
+
 def _claim(db: Session) -> tuple[uuid.UUID, str] | None:
     current = datetime.now(timezone.utc)
     rows = db.scalars(select(QuestionImportBatch).where(
@@ -358,6 +386,30 @@ def _claim(db: Session) -> tuple[uuid.UUID, str] | None:
             and datetime.fromisoformat(state["lease_until"]) < current
         ):
             continue
+        if state.get("status") == "processing" and state.get("inflight_units"):
+            units = state.get("units") or []
+            file_id = state.get("source_file_id")
+            retry_counts = dict(state.get("request_retry_counts") or {})
+            exhausted = False
+            for index in state["inflight_units"]:
+                if index < len(units) and units[index]["status"] != "completed":
+                    saved = file_id and _account_saved_inflight_answer(
+                        state, batch.id, file_id, units[index])
+                    if not saved:
+                        key = str(index)
+                        retry_counts[key] = int(retry_counts.get(key) or 0) + 1
+                        exhausted = exhausted or retry_counts[key] >= get_settings().question_import_max_attempts
+                        (state.get("prefetched_errors") or {}).pop(str(_artifact_slot(units[index])), None)
+            state["request_retry_counts"] = retry_counts
+            if exhausted:
+                state.update({"status": "failed", "error_code": "WORKER_TIMEOUT",
+                              "error_message": "答案页段识别多次中断，已保留完成的页段；可重试"})
+                state.pop("worker_token", None)
+                state.pop("lease_until", None)
+                s3["separate_answers"] = state
+                checkpoint["s3"] = s3
+                batch.checkpoint = checkpoint
+                continue
         token = str(uuid.uuid4())
         state.update({"status": "processing", "worker_token": token,
                       "lease_until": (current + timedelta(seconds=max(600, int(get_settings().question_import_s2_timeout_seconds) + 120))).isoformat()})
@@ -501,6 +553,11 @@ def process_separate_answers_one() -> bool:
         pending = [entry for entry in state["units"] if entry["status"] != "completed"]
         window = pending[:_answer_parallel_window_size(state)]
         if len(window) > 1 and not state.get("cost_unknown") and float(state["estimated_cny"]) < float(state["budget_cny"]):
+            state["inflight_units"] = [entry["index"] for entry in window]
+            with SessionLocal() as db:
+                if not _update(db, batch_id, token, state):
+                    return True
+                db.commit()
             with ThreadPoolExecutor(max_workers=len(window)) as pool:
                 futures = {entry["index"]: pool.submit(
                     _run_answer_unit, batch_id, source["file_id"], pdf, entry) for entry in window}
@@ -550,6 +607,12 @@ def process_separate_answers_one() -> bool:
             prior_error = (state.get("prefetched_errors") or {}).get(str(_artifact_slot(unit_data)))
             if prior_error:
                 raise ImportProblem(prior_error["code"], prior_error["message"])
+            if not cached_response:
+                state["inflight_units"] = [current_index]
+                with SessionLocal() as db:
+                    if not _update(db, batch_id, token, state):
+                        return True
+                    db.commit()
             output, meta = _run_answer_unit(batch_id, source["file_id"], pdf, unit_data)
         usage = meta.get("usage") or {}
         cost = estimate_cost(usage, pdf_pages=unit.page_count)
@@ -562,6 +625,9 @@ def process_separate_answers_one() -> bool:
                           "response_id": meta.get("response_id"), "estimated_cny": cost,
                           "cost_estimate_basis": cost_basis,
                           "elapsed_seconds": meta.get("elapsed_seconds")})
+        state["inflight_units"] = [index for index in state.get("inflight_units") or []
+                                   if index != current_index]
+        state.setdefault("request_retry_counts", {}).pop(str(current_index), None)
         response_key = str(meta.get("response_id") or hashlib.sha256(artifact.read_bytes()).hexdigest())
         if not prefetched and response_key not in (state.get("accounted_response_keys") or []):
             state["calls"] = int(state["calls"]) + 1
@@ -610,10 +676,23 @@ def process_separate_answers_one() -> bool:
                                         state["estimated_cny"] = round(float(state.get("estimated_cny") or 0) + cost, 6)
                         except (OSError, KeyError, TypeError, ValueError):
                             pass
-                    state["status"] = "paused" if isinstance(exc, ImportProblem) and exc.code in {
-                        "S3_ANSWER_BUDGET", "S3_ANSWER_CALL_LIMIT"} else "failed"
-                    state["error_code"] = exc.code if isinstance(exc, ImportProblem) else "S3_ANSWER_FAILED"
-                    state["error_message"] = str(exc) if isinstance(exc, ImportProblem) else "答案识别失败；请检查日志和账单"
+                        retryable = (isinstance(exc, ImportProblem) and exc.code == "MODEL_REQUEST_FAILED"
+                                     and not artifact.is_file())
+                        if retryable:
+                            counts = state.setdefault("request_retry_counts", {})
+                            key = str(current_index)
+                            counts[key] = int(counts.get(key) or 0) + 1
+                            (state.get("prefetched_errors") or {}).pop(str(_artifact_slot(state["units"][current_index])), None)
+                            retryable = counts[key] < get_settings().question_import_max_attempts
+                    else:
+                        retryable = False
+                    state["status"] = "queued" if retryable else (
+                        "paused" if isinstance(exc, ImportProblem) and exc.code in {
+                            "S3_ANSWER_BUDGET", "S3_ANSWER_CALL_LIMIT"} else "failed")
+                    state["error_code"] = None if retryable else (
+                        exc.code if isinstance(exc, ImportProblem) else "S3_ANSWER_FAILED")
+                    state["error_message"] = None if retryable else (
+                        str(exc) if isinstance(exc, ImportProblem) else "答案识别失败；请检查日志")
                     state["failed_unit_index"] = current_index
                     state.pop("worker_token", None)
                     state.pop("lease_until", None)

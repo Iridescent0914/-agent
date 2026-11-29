@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from io import BytesIO
 import json
+from threading import Barrier
 
 import httpx
 import pytest
@@ -141,6 +142,196 @@ def _pdf():
     output = BytesIO()
     writer.write(output)
     return output.getvalue()
+
+
+def _queued_parallel_batch(db, tmp_path, monkeypatch, *, budget=1):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s3_label_parallel_groups", 2)
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "questions.pdf", _pdf())])
+    batch.owner_scope = "s3-label-parallel-test"
+    monkeypatch.setattr(labels_service, "OWNER_SCOPE", batch.owner_scope)
+    monkeypatch.setattr(import_service, "OWNER_SCOPE", batch.owner_scope)
+    items = [add_candidate(db, batch, {"content": {"question_text": f"计算 {index}+1",
+                 "options": [], "asset_ids": []},
+                 "tags": {"question_type": "unknown", "difficulty": None, "main_kp_code": None},
+                 "teacher_decision": "pending"}) for index in range(25)]
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s3": {"global_dedupe": {"status": "completed"}}}
+    code, kp = next(iter(formal_kps_by_code().items()))
+    monkeypatch.setattr(labels_service, "_allowed_kps", lambda _db: {code: kp})
+    start_labels(db, batch.id, budget_cny=budget, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(labels_service, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+    return batch, items, code
+
+
+def test_label_groups_run_two_at_once_then_commit_in_order(db, tmp_path, monkeypatch):
+    batch, items, code = _queued_parallel_batch(db, tmp_path, monkeypatch)
+    rendezvous = Barrier(2)
+    seen = []
+
+    class Provider:
+        def suggest(self, group, allowed, images):
+            seen.append(group[0]["item_id"])
+            if len(group) == 12:
+                rendezvous.wait(timeout=3)
+            return ([{**_suggestion(entry["item_id"]), "main_kp_code": code,
+                      "alternative_kp_codes": []} for entry in group],
+                    {"usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                     "estimated_cny": 0.01, "response_id": group[0]["item_id"]})
+
+    monkeypatch.setattr(labels_service, "QwenLabelProvider", Provider)
+    assert process_labels_one() is True
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["labels"]
+    assert set(seen) == {str(items[0].id), str(items[12].id)}
+    assert [group["status"] for group in state["groups"]] == ["completed", "completed", "pending"]
+    assert state["calls"] == 2 and state["estimated_cny"] == 0.02
+    assert [group["response_id"] for group in state["groups"][:2]] == [
+        str(items[0].id), str(items[12].id)]
+    assert process_labels_one() is True
+    db.refresh(batch)
+    assert batch.checkpoint["s3"]["labels"]["status"] == "completed"
+    assert batch.checkpoint["s3"]["labels"]["calls"] == 3
+    for item in items:
+        db.refresh(item)
+        assert item.payload["tags"]["main_kp_code"] == code
+
+
+def test_label_parallel_resume_uses_saved_responses_without_new_calls(db, tmp_path, monkeypatch):
+    batch, items, code = _queued_parallel_batch(db, tmp_path, monkeypatch)
+    state = dict(batch.checkpoint["s3"]["labels"])
+    groups = state["groups"]
+    for group in groups[:2]:
+        group["active_items"] = group["items"]
+        group["skipped_item_ids"] = []
+        suggestions = [{**_suggestion(entry["item_id"]), "main_kp_code": code,
+                        "alternative_kp_codes": []} for entry in group["items"]]
+        if group["index"] == 0:
+            saved = {"raw_response": {"id": "saved-0", "usage": {"prompt_tokens": 100,
+                "completion_tokens": 50}, "choices": [{"finish_reason": "stop",
+                "message": {"content": json.dumps({"suggestions": suggestions})}}]},
+                "elapsed_seconds": 8.0}
+        else:
+            saved = {"output": suggestions, "meta": {"usage": {"prompt_tokens": 100,
+                "completion_tokens": 50}, "estimated_cny": labels_service._text_cost({
+                "prompt_tokens": 100, "completion_tokens": 50}), "response_id": "saved-1"}}
+        labels_service._save_label_artifact(
+            labels_service._label_artifact(batch.id, state["run_id"], group["index"]), saved)
+    state.update({"status": "processing", "started_at": "2026-11-29T00:00:00+00:00",
+                  "inflight_indices": [0, 1]})
+    batch.checkpoint = {**batch.checkpoint, "s3": {**batch.checkpoint["s3"], "labels": state}}
+    db.commit()
+
+    class NeverProvider:
+        def suggest(self, group, allowed, images):
+            raise AssertionError("saved group must not call the model")
+
+    monkeypatch.setattr(labels_service, "QwenLabelProvider", NeverProvider)
+    assert process_labels_one() is True
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["labels"]
+    assert state["calls"] == 2 and state["estimated_cny"] == 2 * labels_service._text_cost({
+        "prompt_tokens": 100, "completion_tokens": 50})
+    assert [group["status"] for group in state["groups"]] == ["completed", "completed", "pending"]
+    assert "inflight_indices" not in state
+    for item in items[:24]:
+        db.refresh(item)
+        assert item.payload["tags"]["main_kp_code"] == code
+
+
+def test_label_parallel_accounts_later_success_when_first_output_invalid(db, tmp_path, monkeypatch):
+    batch, items, code = _queued_parallel_batch(db, tmp_path, monkeypatch)
+    rendezvous = Barrier(2)
+
+    class Provider:
+        def __init__(self):
+            self.last_response = None
+
+        def suggest(self, group, allowed, images):
+            rendezvous.wait(timeout=3)
+            if group[0]["item_id"] == str(items[0].id):
+                self.last_response = {"id": "paid-invalid", "usage": {
+                    "prompt_tokens": 100, "completion_tokens": 50}}
+                raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "模型输出不完整")
+            return ([{**_suggestion(entry["item_id"]), "main_kp_code": code,
+                      "alternative_kp_codes": []} for entry in group],
+                    {"usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                     "estimated_cny": 0.01, "response_id": "later-success"})
+
+    monkeypatch.setattr(labels_service, "QwenLabelProvider", Provider)
+    assert process_labels_one() is True
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["labels"]
+    assert state["status"] == "failed" and state["error_code"] == "S3_LABEL_OUTPUT_INVALID"
+    assert state["calls"] == 2 and state["cost_unknown"] is False
+    assert state["groups"][0]["status"] == "pending"
+    assert state["groups"][1]["status"] == "completed"
+    assert state["groups"][1]["response_id"] == "later-success"
+    for item in items[12:24]:
+        db.refresh(item)
+        assert item.payload["tags"]["main_kp_code"] == code
+    start_labels(db, batch.id, budget_cny=1, operator_token="operator-test")
+    assert batch.checkpoint["s3"]["labels"]["groups"][0]["status"] == "superseded"
+
+
+def test_label_parallel_reserves_budget_and_falls_back_to_one_group(db, tmp_path, monkeypatch):
+    batch, _items, code = _queued_parallel_batch(db, tmp_path, monkeypatch, budget=0.15)
+    calls = []
+
+    class Provider:
+        def suggest(self, group, allowed, images):
+            calls.append(group[0]["item_id"])
+            return ([{**_suggestion(entry["item_id"]), "main_kp_code": code,
+                      "alternative_kp_codes": []} for entry in group],
+                    {"usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                     "estimated_cny": 0.01, "response_id": group[0]["item_id"]})
+
+    monkeypatch.setattr(labels_service, "QwenLabelProvider", Provider)
+    assert process_labels_one() is True
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["labels"]
+    assert len(calls) == 1
+    assert [group["status"] for group in state["groups"]] == ["completed", "pending", "pending"]
+    assert state["calls"] == 1 and state["status"] == "queued"
+
+
+def test_label_interrupted_window_with_missing_response_pauses_without_recalling(db, tmp_path, monkeypatch):
+    batch, _items, code = _queued_parallel_batch(db, tmp_path, monkeypatch)
+    state = dict(batch.checkpoint["s3"]["labels"])
+    for group in state["groups"][:2]:
+        group["active_items"] = group["items"]
+    first = state["groups"][0]
+    labels_service._save_label_artifact(
+        labels_service._label_artifact(batch.id, state["run_id"], first["index"]),
+        {"output": [{**_suggestion(entry["item_id"]), "main_kp_code": code,
+          "alternative_kp_codes": []} for entry in first["items"]],
+         "meta": {"usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                  "estimated_cny": 0.01, "response_id": "saved-before-interruption"}})
+    state.update({"status": "processing", "started_at": "2026-11-29T00:00:00+00:00",
+                  "inflight_indices": [0, 1]})
+    batch.checkpoint = {**batch.checkpoint, "s3": {**batch.checkpoint["s3"], "labels": state}}
+    db.commit()
+
+    class NeverProvider:
+        def suggest(self, group, allowed, images):
+            raise AssertionError("unknown-cost call must not be repeated")
+
+    monkeypatch.setattr(labels_service, "QwenLabelProvider", NeverProvider)
+    assert process_labels_one() is True
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["labels"]
+    assert state["status"] == "paused" and state["cost_unknown"] is True
+    assert state["calls"] == 1 and state["estimated_cny"] == 0.01
+    assert state["groups"][0]["response_id"] == "saved-before-interruption"
 
 
 def test_label_stage_waits_for_dedupe_then_preserves_candidate_identity(db, tmp_path, monkeypatch):

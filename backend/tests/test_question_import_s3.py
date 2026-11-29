@@ -486,6 +486,54 @@ def test_inclusive_worker_keeps_complete_questions_when_file_starts_with_answers
     assert unit["source_answers"][0]["text"] == "A"
 
 
+def test_combined_page_units_run_concurrently_and_keep_answers_in_page_order(db, tmp_path, monkeypatch):
+    from threading import Barrier
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/compatible-mode/v1")
+    monkeypatch.setattr(settings, "question_import_s2_pages_per_unit", 2)
+    monkeypatch.setattr(settings, "question_import_s2_overlap_pages", 1)
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 2)
+    batch = create_batch(db, source_mode="combined", files=[("questions", "combined.pdf", _pdf(4))])
+    batch.stage = "awaiting_s2"
+    start_s2(db, batch.id, budget_cny=2, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(s2_worker, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+    monkeypatch.setattr(s2_worker, "prepare_pdf", lambda *_: (tmp_path / "unused.pdf", 4, []))
+    monkeypatch.setattr(s2_worker, "pdf_unit_bytes", lambda *_: _pdf())
+    monkeypatch.setattr(s2_worker, "pdf_page_roles", lambda *_: ["question", "answer", "question", "answer"])
+    barrier = Barrier(2)
+
+    class Provider:
+        def extract(self, _data, *, page_count, include_answers, page_roles, **_kwargs):
+            assert include_answers is True
+            assert page_roles == (["question", "answer", "question"] if page_count == 3
+                                  else ["question", "answer"])
+            barrier.wait(timeout=3)
+            number = "1" if page_count == 3 else "2"
+            output = parse_model_output({"complete": True, "questions": [_question(number)],
+                "source_answers": [{"original_number": number, "answer_text": number,
+                                    "page_start": 1, "page_end": 1}],
+                "unresolved_fragments": []},
+                plan_units(page_count, pages_per_unit=page_count, overlap=0)[0], include_answers=True)
+            return output, {"usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                            "elapsed_seconds": 1.0, "response_id": f"combined-{number}"}, 1.0
+
+    monkeypatch.setattr(s2_worker, "QwenPdfProvider", Provider)
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    assert batch.stage == "s2_completed"
+    assert batch.checkpoint["s2"]["calls"] == 2
+    units = batch.checkpoint["s2"]["units"]
+    assert [unit["source_answers"][0]["page_start"] for unit in units] == [1, 3]
+
+
 def test_combined_worker_reads_reference_looking_pages_with_model(db, tmp_path, monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")

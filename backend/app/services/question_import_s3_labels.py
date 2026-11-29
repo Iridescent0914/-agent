@@ -6,16 +6,20 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
@@ -120,6 +124,96 @@ def _text_cost(usage: dict[str, Any]) -> float | None:
                   + completion * settings.question_import_s2_output_million_price_cny) / 1_000_000, 6)
 
 
+def _label_artifact(batch_id: uuid.UUID, run_id: str, index: int) -> Path:
+    return get_settings().question_import_dir / str(batch_id) / f"s3-label-{run_id}-{index}.json"
+
+
+def _save_label_artifact(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _read_label_artifact(path: Path, group: list[dict[str, Any]], allowed: dict[str, dict]
+                         ) -> tuple[list[dict], dict]:
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if "output" in saved:
+        return validate_suggestions({"suggestions": saved["output"]}, group, allowed), saved["meta"]
+    raw = saved["raw_response"]
+    try:
+        choice = raw["choices"][0]
+        if choice["finish_reason"] != "stop":
+            raise ValueError("truncated")
+        value = json.loads(choice["message"]["content"])
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "标签模型响应不完整；本次调用可能已产生费用") from exc
+    usage = raw.get("usage") or {}
+    return validate_suggestions(value, group, allowed), {
+        "usage": usage, "estimated_cny": _text_cost(usage),
+        "elapsed_seconds": saved.get("elapsed_seconds"), "response_id": raw.get("id")}
+
+
+def _run_label_group(batch_id: uuid.UUID, run_id: str, group: dict,
+                     allowed: dict[str, dict], images: dict) -> tuple[list[dict], dict]:
+    path = _label_artifact(batch_id, run_id, group["index"])
+    if path.is_file():
+        return _read_label_artifact(path, group["active_items"], allowed)
+    provider = QwenLabelProvider()
+
+    def capture(raw: dict, elapsed: float) -> None:
+        _save_label_artifact(path, {"raw_response": raw, "elapsed_seconds": elapsed})
+
+    provider.capture_response = capture
+    try:
+        suggestions, meta = provider.suggest(group["active_items"], allowed, images)
+        suggestions = validate_suggestions({"suggestions": suggestions}, group["active_items"], allowed)
+        if not path.is_file():
+            _save_label_artifact(path, {"output": suggestions, "meta": meta})
+        return suggestions, meta
+    except Exception:
+        raw = getattr(provider, "last_response", None)
+        if isinstance(raw, dict) and not path.is_file():
+            capture(raw, 0.0)
+        raise
+
+
+def _account_label_artifact(state: dict, batch_id: uuid.UUID, group: dict) -> None:
+    if group.get("accounted"):
+        return
+    path = _label_artifact(batch_id, state["run_id"], group["index"])
+    if not path.is_file():
+        state["cost_unknown"] = True
+        return
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        raw = saved.get("raw_response") or {}
+        meta = saved.get("meta") or {}
+        usage = raw.get("usage") or meta.get("usage") or {}
+        response_id = raw.get("id") or meta.get("response_id")
+    except (OSError, ValueError, TypeError, AttributeError):
+        state["cost_unknown"] = True
+        return
+    cost = meta.get("estimated_cny") if "output" in saved else _text_cost(usage)
+    group.update({"accounted": True, "usage": usage, "response_id": response_id,
+                  "estimated_cny": cost})
+    state["calls"] += 1
+    if group["estimated_cny"] is None:
+        state["cost_unknown"] = True
+    else:
+        state["estimated_cny"] = round(float(state["estimated_cny"]) + group["estimated_cny"], 6)
+
+
+def _parallel_label_count(state: dict, pending: list[dict]) -> int:
+    if len(pending) < 2 or get_settings().question_import_s3_label_parallel_groups < 2:
+        return 1
+    settings = get_settings()
+    # Leave room for two full replies and their inputs before starting both paid requests.
+    reserve_each = max(0.10, 0.05 + min(8192, settings.question_import_s2_max_output_tokens)
+                       * settings.question_import_s2_output_million_price_cny / 1_000_000)
+    return 2 if float(state["budget_cny"]) - float(state["estimated_cny"]) >= 2 * reserve_each else 1
+
+
 def validate_suggestions(value: object, group: list[dict[str, Any]], allowed: dict[str, dict]) -> list[dict]:
     try:
         output = LabelOutput.model_validate(value)
@@ -190,6 +284,9 @@ class QwenLabelProvider:
                 response.raise_for_status()
                 raw = response.json()
                 self.last_response = raw
+                capture = getattr(self, "capture_response", None)
+                if capture is not None:
+                    capture(raw, round(time.monotonic() - started, 3))
         except (httpx.HTTPError, ValueError) as exc:
             raise ImportProblem("MODEL_REQUEST_FAILED", "标签建议请求失败；本次调用可能已产生费用") from exc
         try:
@@ -270,14 +367,17 @@ def start_labels(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
                 "calls": state.get("calls"), "estimated_cny": state.get("estimated_cny"),
             })
         state.pop("skipped_item_ids", None)
+        state["run_id"] = uuid.uuid4().hex
         state["overwrite_manual_tags"] = True
         state["groups"] = [{"index": index, "status": "pending", "items": group}
                            for index, group in enumerate(groups)]
     elif not state.get("groups"):
+        state["run_id"] = uuid.uuid4().hex
         state["overwrite_manual_tags"] = False
         state["groups"] = [{"index": index, "status": "pending", "items": group}
                            for index, group in enumerate(groups)]
     else:
+        state.setdefault("run_id", uuid.uuid4().hex)
         _split_failed_group(state)
     has_pending = any(row["status"] == "pending" for row in state["groups"])
     state.update({"status": "queued" if has_pending else "completed", "version": LABEL_VERSION,
@@ -349,7 +449,197 @@ def _apply_suggestions(db: Session, batch: QuestionImportBatch, group: dict,
     return applied, skipped
 
 
+def _process_parallel_labels_one() -> bool:
+    with SessionLocal() as db:
+        rows = list(db.scalars(select(QuestionImportBatch).where(
+            QuestionImportBatch.owner_scope == OWNER_SCOPE,
+            QuestionImportBatch.status == "review_pending",
+            QuestionImportBatch.stage == "s2_completed").order_by(QuestionImportBatch.created_at)
+            .with_for_update(skip_locked=True)))
+        batch = None
+        resuming = False
+        for row in rows:
+            state = ((row.checkpoint or {}).get("s3") or {}).get("labels") or {}
+            if state.get("status") == "queued":
+                pending = [group for group in state.get("groups") or [] if group["status"] == "pending"]
+                if pending:
+                    batch = row
+                    break
+            elif state.get("status") == "processing" and state.get("inflight_indices"):
+                try:
+                    expired = datetime.fromisoformat(state["started_at"]) <= datetime.now(timezone.utc) - timedelta(
+                        seconds=get_settings().question_import_s2_timeout_seconds + 120)
+                except (KeyError, ValueError, TypeError):
+                    expired = True
+                if expired:
+                    batch, resuming = row, True
+                    break
+        if batch is None:
+            return False
+        batch_id = batch.id
+        checkpoint = dict(batch.checkpoint or {})
+        s3 = dict(checkpoint.get("s3") or {})
+        state = deepcopy(s3["labels"])
+        state.setdefault("run_id", uuid.uuid4().hex)
+        state.setdefault("cost_unknown", False)
+        allowed = _allowed_kps(db)
+        if not resuming and float(state["estimated_cny"]) >= float(state["budget_cny"]):
+            state.update({"status": "paused", "error_code": "S3_LABEL_BUDGET",
+                          "error_message": "标签建议预算已用完，请增加预算后继续"})
+            s3["labels"] = state
+            checkpoint["s3"] = s3
+            batch.checkpoint = checkpoint
+            db.commit()
+            return True
+        if resuming:
+            selected = [next(group for group in state["groups"] if group["index"] == index)
+                        for index in state["inflight_indices"]]
+            for group in selected:
+                if group.get("active_items") and _label_artifact(
+                        batch_id, state["run_id"], group["index"]).is_file():
+                    _account_label_artifact(state, batch_id, group)
+            missing = [group for group in selected if group.get("active_items") and not
+                       _label_artifact(batch_id, state["run_id"], group["index"]).is_file()]
+            if missing:
+                state.update({"status": "paused", "cost_unknown": True,
+                              "error_code": "S3_LABEL_COST_UNKNOWN",
+                              "error_message": "标签调用中断，部分请求用量未知；请先核对账单"})
+                s3["labels"] = state
+                checkpoint["s3"] = s3
+                batch.checkpoint = checkpoint
+                db.commit()
+                return True
+        else:
+            pending = [group for group in state["groups"] if group["status"] == "pending"]
+            selected = pending[:_parallel_label_count(state, pending)]
+            active = {str(item.id): item for item in db.scalars(select(QuestionImportItem).where(
+                QuestionImportItem.batch_id == batch_id).with_for_update()) if active_candidate(item)}
+            for group in selected:
+                group["active_items"] = [entry for entry in group["items"]
+                                         if (item := active.get(entry["item_id"])) is not None
+                                         and item.revision == entry["revision"]
+                                         and _fingerprint(item) == entry["fingerprint"]
+                                         and (state.get("overwrite_manual_tags") or
+                                              (item.payload.get("teacher_decision") or "pending") == "pending")]
+                chosen = {entry["item_id"] for entry in group["active_items"]}
+                group["skipped_item_ids"] = [entry["item_id"] for entry in group["items"]
+                                             if entry["item_id"] not in chosen]
+            if batch.files_purged_at or batch.expires_at <= datetime.now(timezone.utc):
+                failure = ImportProblem("FILE_EXPIRED", "原文件和题图已过期，请重新上传", 409)
+            elif batch.catalog_snapshot_sha256 != hashlib.sha256(CATALOG_PATH.read_bytes()).hexdigest():
+                failure = ImportProblem("CATALOG_CHANGED", "正式标签目录已变化，请重新上传批次", 409)
+            else:
+                failure = None
+            if failure is not None:
+                state.update({"status": "failed", "error_code": failure.code, "error_message": str(failure)})
+                s3["labels"] = state
+                checkpoint["s3"] = s3
+                batch.checkpoint = checkpoint
+                db.commit()
+                return True
+            state.update({"status": "processing", "started_at": datetime.now(timezone.utc).isoformat(),
+                          "inflight_indices": [group["index"] for group in selected]})
+        try:
+            images = {group["index"]: {entry["item_id"]: [
+                (asset_id, image_bytes(db, batch_id, uuid.UUID(asset_id))) for asset_id in entry["asset_ids"]]
+                for entry in group.get("active_items") or []} for group in selected}
+        except (ImportProblem, ValueError):
+            state.update({"status": "failed", "error_code": "S3_LABEL_IMAGE_MISSING",
+                          "error_message": "候选题图片不可用，请重新上传或核对资产"})
+            s3["labels"] = state
+            checkpoint["s3"] = s3
+            batch.checkpoint = checkpoint
+            db.commit()
+            return True
+        s3["labels"] = state
+        checkpoint["s3"] = s3
+        batch.checkpoint = checkpoint
+        db.commit()
+
+    results: dict[int, tuple[list[dict], dict] | Exception] = {}
+    active_groups = [group for group in selected if group.get("active_items")]
+    with ThreadPoolExecutor(max_workers=min(2, len(active_groups)) or 1) as pool:
+        futures = {group["index"]: pool.submit(_run_label_group, batch_id, state["run_id"], group,
+                                               allowed, images[group["index"]]) for group in active_groups}
+        for group in active_groups:
+            try:
+                results[group["index"]] = futures[group["index"]].result()
+            except Exception as exc:
+                results[group["index"]] = exc
+
+    with SessionLocal() as db:
+        batch = db.scalar(select(QuestionImportBatch).where(QuestionImportBatch.id == batch_id).with_for_update())
+        if batch is None:
+            return True
+        checkpoint = dict(batch.checkpoint or {})
+        s3 = dict(checkpoint.get("s3") or {})
+        state = deepcopy(s3["labels"])
+        by_index = {group["index"]: group for group in state["groups"]}
+        for original in active_groups:
+            _account_label_artifact(state, batch_id, by_index[original["index"]])
+        s3["labels"] = state
+        checkpoint["s3"] = s3
+        batch.checkpoint = checkpoint
+        db.commit()
+
+        first_error: ImportProblem | None = None
+        for original in selected:
+            group = by_index[original["index"]]
+            if group["status"] == "completed":
+                continue
+            if not group.get("active_items"):
+                group.update({"status": "completed", "applied_count": 0})
+                continue
+            result = results[original["index"]]
+            if isinstance(result, Exception):
+                if not isinstance(result, ImportProblem):
+                    logger.exception("S3 label worker failed for batch %s group %s", batch_id, group["index"],
+                                     exc_info=(type(result), result, result.__traceback__))
+                    result = ImportProblem("S3_LABEL_WORKER_FAILED", "标签任务处理失败；请检查服务端日志")
+                if first_error is None:
+                    first_error = result
+                path = _label_artifact(batch_id, state["run_id"], group["index"])
+                if path.is_file():
+                    raw_text = path.read_text(encoding="utf-8")
+                    group["raw_response_excerpt"] = raw_text[:64_000]
+                    group["raw_response_truncated"] = len(raw_text) > 64_000
+                continue
+            suggestions, meta = result
+            applied, late_skipped = _apply_suggestions(
+                db, batch, group, suggestions, allowed,
+                overwrite_manual_tags=bool(state.get("overwrite_manual_tags")))
+            group.update({"status": "completed", "suggestions": suggestions,
+                          "applied_count": applied,
+                          "skipped_item_ids": [*group.get("skipped_item_ids", []), *late_skipped], **meta})
+            group.pop("active_items", None)
+        state.pop("inflight_indices", None)
+        if first_error is not None:
+            state.update({"status": "failed", "error_code": first_error.code,
+                          "error_message": str(first_error)})
+        elif state.get("cost_unknown"):
+            state.update({"status": "paused", "error_code": "S3_LABEL_COST_UNKNOWN",
+                          "error_message": "标签调用用量未知；请先核对账单"})
+        elif any(group["status"] == "pending" for group in state["groups"]):
+            if float(state["estimated_cny"]) >= float(state["budget_cny"]):
+                state.update({"status": "paused", "error_code": "S3_LABEL_BUDGET",
+                              "error_message": "标签建议预算已用完，请增加预算后继续"})
+            else:
+                state["status"] = "queued"
+        else:
+            state["status"] = "completed"
+        checkpoint = dict(batch.checkpoint or {})
+        s3 = dict(checkpoint.get("s3") or {})
+        s3["labels"] = state
+        checkpoint["s3"] = s3
+        batch.checkpoint = checkpoint
+        flag_modified(batch, "checkpoint")
+        db.commit()
+    return True
+
+
 def process_labels_one() -> bool:
+    if _process_parallel_labels_one():
+        return True
     with SessionLocal() as db:
         rows = list(db.scalars(select(QuestionImportBatch).where(
             QuestionImportBatch.owner_scope == OWNER_SCOPE,

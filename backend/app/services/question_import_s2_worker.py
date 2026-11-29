@@ -33,6 +33,33 @@ logger = logging.getLogger(__name__)
 FIGURE_VERSION = "s2-figure-coverage-v1"
 
 
+def _account_saved_inflight_unit(s2: dict, batch_id: uuid.UUID, file_id: str, unit: dict) -> bool:
+    artifact = _result_path(batch_id, file_id, _artifact_slot(unit))
+    try:
+        contents = artifact.read_bytes()
+        saved = json.loads(contents)
+        source = saved.get("raw_response") or saved.get("meta")
+        if not isinstance(source, dict):
+            return False
+        usage = source.get("usage") or {}
+        response_key = str(source.get("id") or source.get("response_id") or
+                           hashlib.sha256(contents).hexdigest())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    accounted = list(s2.get("accounted_response_keys") or [])
+    if response_key in accounted:
+        return True
+    accounted.append(response_key)
+    s2["accounted_response_keys"] = accounted
+    s2["calls"] = int(s2.get("calls") or 0) + 1
+    cost = estimate_cost(usage, pdf_pages=unit["last_page"] - unit["first_page"] + 1)
+    if cost is None:
+        s2["cost_unknown"] = True
+    else:
+        s2["estimated_cny"] = round(float(s2.get("estimated_cny") or 0) + cost, 6)
+    return True
+
+
 def reconcile_completed_unit_costs(s2: dict) -> dict:
     """Repair a paused batch only when every paid response is a completed page unit.
 
@@ -146,6 +173,17 @@ def claim_s2(db: Session, *, now: datetime | None = None) -> tuple[uuid.UUID, uu
     ).order_by(QuestionImportBatch.created_at, QuestionImportBatch.id).with_for_update(skip_locked=True))
     if row is None:
         return None
+    if row.stage == "s2_processing":
+        checkpoint = dict(row.checkpoint or {})
+        s2 = copy.deepcopy(checkpoint.get("s2") or {})
+        units = s2.get("units") or []
+        file_id = s2.get("source_file_id")
+        for index in s2.get("inflight_units") or []:
+            if index < len(units) and units[index]["status"] != "completed":
+                if file_id:
+                    _account_saved_inflight_unit(s2, row.id, file_id, units[index])
+        checkpoint["s2"] = s2
+        row.checkpoint = checkpoint
     if row.stage == "s2_processing" and row.attempt_count >= settings.question_import_max_attempts:
         row.status = "failed"
         row.stage = "s2_failed"
@@ -470,6 +508,10 @@ def process_s2_one() -> bool:
         window = pending_units[:_parallel_window_size(s2, units)]
         prefetched: dict[int, tuple | Exception] = {}
         if len(window) > 1 and not s2.get("cost_unknown") and float(s2.get("estimated_cny") or 0) < float(s2["budget_cny"]):
+            s2["inflight_units"] = [entry.index for entry in window]
+            with SessionLocal() as db:
+                if not _checkpoint_update(db, batch_id, token, s2):
+                    return True
             with ThreadPoolExecutor(max_workers=len(window)) as pool:
                 futures = {
                     entry.index: pool.submit(
@@ -510,6 +552,11 @@ def process_s2_one() -> bool:
                     raise result
                 output, meta = result
             else:
+                if not cached_response:
+                    s2["inflight_units"] = [unit.index]
+                    with SessionLocal() as db:
+                        if not _checkpoint_update(db, batch_id, token, s2):
+                            return True
                 output, meta = _run_page_unit(
                     batch_id, source["file_id"], pdf, unit, state,
                     include_answers=include_answers, document_page_roles=document_page_roles,
@@ -625,6 +672,8 @@ def process_s2_one() -> bool:
                     else:
                         current["estimated_cny"] = round(float(current.get("estimated_cny") or 0) + cost, 6)
                 current.pop("failed_unit", None)
+                current["inflight_units"] = [index for index in current.get("inflight_units") or []
+                                             if index != unit.index]
                 checkpoint = dict(row.checkpoint or {})
                 checkpoint["s2"] = current
                 row.checkpoint = checkpoint
@@ -674,8 +723,7 @@ def process_s2_one() -> bool:
                             usage = raw_response.get("usage") or {}
                             cost = estimate_cost(usage, pdf_pages=unit.page_count)
                             response_key = str(raw_response.get("id") or hashlib.sha256(
-                                json.dumps(saved, ensure_ascii=False, sort_keys=True).encode("utf-8")
-                            ).hexdigest())
+                                artifact.read_bytes()).hexdigest())
                             accounted = list(s2.get("accounted_response_keys") or [])
                             if response_key not in accounted:
                                 accounted.append(response_key)
@@ -689,15 +737,26 @@ def process_s2_one() -> bool:
                                                 "usage": usage, "estimated_cny": cost})
                     except (OSError, ValueError, TypeError, KeyError):
                         pass
+                    retryable = (isinstance(exc, ImportProblem) and exc.code == "MODEL_REQUEST_FAILED"
+                                 and not artifact.is_file())
+                    prior_retries = (s2.get("failed_unit") or {}).get("request_retry_count", 0)
+                    if retryable:
+                        failed_unit["request_retry_count"] = int(prior_retries) + 1
                     s2["failed_unit"] = failed_unit
                     checkpoint["s2"] = s2
                     row.checkpoint = checkpoint
-                row.status = "failed"
-                row.stage = "s2_failed"
-                row.error_code = exc.code if isinstance(exc, ImportProblem) else "S2_INTERNAL_ERROR"
-                message = str(exc) if isinstance(exc, ImportProblem) else "题目识别失败；请检查服务日志"
-                suffix = "" if row.error_code == "S2_REVIEW_REQUIRED" else "。失败调用可能已产生费用，请核对百炼账单"
-                row.error_message = (f"第 {unit.first_page}–{unit.last_page} 页：" if unit is not None else "") + message[:180] + suffix
+                auto_retry = (unit is not None and retryable and
+                              failed_unit["request_retry_count"] < get_settings().question_import_max_attempts)
+                row.status = "uploaded" if auto_retry else "failed"
+                row.stage = "s2_queued" if auto_retry else "s2_failed"
+                row.error_code = None if auto_retry else (
+                    exc.code if isinstance(exc, ImportProblem) else "S2_INTERNAL_ERROR")
+                if auto_retry:
+                    row.error_message = None
+                else:
+                    message = str(exc) if isinstance(exc, ImportProblem) else "题目识别失败；请检查服务日志"
+                    suffix = "" if row.error_code == "S2_REVIEW_REQUIRED" else "。失败调用可能已产生费用"
+                    row.error_message = (f"第 {unit.first_page}–{unit.last_page} 页：" if unit is not None else "") + message[:180] + suffix
                 row.worker_token = None
                 row.lease_until = None
                 db.commit()
