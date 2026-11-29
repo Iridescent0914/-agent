@@ -639,12 +639,23 @@ def test_explicit_start_and_s2_retry(db, tmp_path, monkeypatch):
     assert claim_s2(db) is None
     batch.status = "failed"
     batch.stage = "s2_failed"
+    batch.error_code = "MODEL_REQUEST_FAILED"
+    batch.checkpoint = {**batch.checkpoint, "s2": {**batch.checkpoint["s2"], "cost_unknown": True,
+                                                    "calls": 1, "estimated_cny": 0.2}}
     with pytest.raises(ImportProblem) as retry_without_token:
         retry_batch(db, batch.id)
     assert retry_without_token.value.code == "S2_OPERATOR_REQUIRED"
     retry_batch(db, batch.id, operator_token="operator-test")
     assert batch.stage == "s2_queued"
     assert batch.checkpoint["s2"]["budget_cny"] == 2
+    assert batch.checkpoint["s2"]["cost_unknown"] is False
+    assert batch.checkpoint["s2"]["unknown_cost_retries"][-1]["prior_error_code"] == "MODEL_REQUEST_FAILED"
+    batch.status = "paused"
+    batch.stage = "s2_budget_paused"
+    batch.checkpoint = {**batch.checkpoint, "s2": {**batch.checkpoint["s2"], "cost_unknown": True}}
+    start_s2(db, batch.id, budget_cny=2, operator_token="operator-test")
+    assert batch.stage == "s2_queued" and batch.checkpoint["s2"]["cost_unknown"] is False
+    assert len(batch.checkpoint["s2"]["unknown_cost_retries"]) == 2
 
 
 def test_blank_pdf_page_is_review_warning(db, tmp_path, monkeypatch):

@@ -186,7 +186,8 @@ class QwenAnswerGenerationProvider:
 
 def start_answer_generation(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
                             operator_token: str | None = None,
-                            item_ids: list[uuid.UUID] | None = None) -> QuestionImportBatch:
+                            item_ids: list[uuid.UUID] | None = None,
+                            retry_unknown_cost: bool = False) -> QuestionImportBatch:
     require_s2_operator_token(operator_token)
     settings = get_settings()
     if (not settings.question_import_s2_enabled or not settings.question_import_s2_api_key
@@ -220,10 +221,33 @@ def start_answer_generation(db: Session, batch_id: uuid.UUID, *, budget_cny: flo
     prior = deepcopy(s3.get("answer_generation") or {})
     if prior.get("status") in {"queued", "processing"}:
         raise ImportProblem("COMMIT_CONFLICT", "答案生成任务正在进行", 409)
-    if prior.get("cost_unknown"):
-        raise ImportProblem("S3_ANSWER_COST_UNKNOWN", "上次调用用量未知，请先核对账单", 409)
+    had_unknown_cost = bool(prior.get("cost_unknown"))
+    if had_unknown_cost:
+        if not retry_unknown_cost or prior.get("status") not in {"failed", "paused"}:
+            raise ImportProblem("S3_ANSWER_RETRY_CONFIRMATION_REQUIRED",
+                                "上次答案生成调用费用未知，请确认可能再次计费后重试未完成分组", 409)
+        if item_ids is not None:
+            raise ImportProblem("S3_ANSWER_RESUME", "请先续跑未完成的答案生成任务", 409)
+        prior.setdefault("unknown_cost_retries", []).append({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "prior_error_code": prior.get("error_code"),
+            "pending_group_indices": [row["index"] for row in prior.get("groups") or []
+                                      if row.get("status") == "pending"],
+        })
+        prior["cost_unknown"] = False
     if budget_cny <= float(prior.get("estimated_cny") or 0):
         raise ImportProblem("INVALID_S3_BUDGET", "新预算须高于已记录费用")
+    if had_unknown_cost and prior.get("groups") and all(
+            row.get("status") == "completed" for row in prior["groups"]):
+        prior["status"] = "completed"
+        prior.pop("error_code", None)
+        prior.pop("error_message", None)
+        checkpoint = dict(batch.checkpoint or {})
+        s3 = dict(checkpoint.get("s3") or {})
+        s3["answer_generation"] = prior
+        checkpoint["s3"] = s3
+        batch.checkpoint = checkpoint
+        return batch
     if prior.get("status") in {"failed", "paused"} and any(
             row.get("status") == "pending" for row in prior.get("groups") or []):
         if item_ids is not None:
@@ -338,7 +362,7 @@ def process_answer_generation_one() -> bool:
         if state["status"] == "processing":
             state.update({"status": "paused", "cost_unknown": True,
                           "error_code": "S3_ANSWER_COST_UNKNOWN",
-                          "error_message": "答案生成调用中断，用量未确认；请先核对账单"})
+                          "error_message": "答案生成调用中断，用量未确认；可直接重试未完成分组，实际费用可能高于估算"})
             s3["answer_generation"] = state
             checkpoint["s3"] = s3
             batch.checkpoint = checkpoint
@@ -455,7 +479,7 @@ def process_answer_generation_one() -> bool:
         if meta["estimated_cny"] is None:
             state.update({"status": "paused", "cost_unknown": True,
                           "error_code": "S3_ANSWER_COST_UNKNOWN",
-                          "error_message": "本组用量未知，请核对账单"})
+                          "error_message": "本组用量未知；可直接重试未完成分组，实际费用可能高于估算"})
         else:
             state["estimated_cny"] = round(float(state["estimated_cny"]) + meta["estimated_cny"], 6)
             state["status"] = "completed" if not any(row["status"] == "pending" for row in state["groups"]) else "queued"

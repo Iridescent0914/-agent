@@ -292,7 +292,14 @@ def start_separate_answers(db: Session, batch_id: uuid.UUID, *, budget_cny: floa
     if budget_cny <= float(state.get("estimated_cny") or 0):
         raise ImportProblem("INVALID_S3_BUDGET", "新预算须高于已经记录的估算费用")
     if state.get("cost_unknown"):
-        raise ImportProblem("S3_ANSWER_COST_UNKNOWN", "上次调用用量未知，请核对账单后重新上传", 409)
+        if automatic:
+            raise ImportProblem("S3_ANSWER_COST_UNKNOWN", "上次调用用量未知，请手动重试答案识别", 409)
+        state.setdefault("unknown_cost_retries", []).append({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "prior_error_code": state.get("error_code"),
+            "failed_unit_index": state.get("failed_unit_index"),
+        })
+        state["cost_unknown"] = False
     source = _answer_file(batch)
     if (source["media_type"] != "application/pdf" and state.get("units")
             and state.get("conversion_version") != DOCX_CONVERSION_VERSION):
@@ -573,7 +580,7 @@ def process_separate_answers_one() -> bool:
                 if isinstance(result, Exception):
                     errors[str(_artifact_slot(entry))] = {
                         "code": result.code if isinstance(result, ImportProblem) else "S3_ANSWER_FAILED",
-                        "message": str(result) if isinstance(result, ImportProblem) else "答案页段识别失败，请检查服务日志和账单",
+                        "message": str(result) if isinstance(result, ImportProblem) else "答案页段识别失败，可点击重试；实际费用可能高于估算",
                     }
             state["prefetched_errors"] = errors
             with SessionLocal() as db:
@@ -594,7 +601,7 @@ def process_separate_answers_one() -> bool:
         artifact = _artifact_path(batch_id, source["file_id"], _artifact_slot(unit_data))
         cached_response = artifact.is_file() and state.get("failed_unit_index") != current_index
         if not prefetched and not cached_response and (state.get("cost_unknown") or float(state["estimated_cny"]) >= float(state["budget_cny"])):
-            raise ImportProblem("S3_ANSWER_BUDGET", "答案识别预算已达到或用量未知，请核对账单并提高预算")
+            raise ImportProblem("S3_ANSWER_BUDGET", "答案识别预算已达到或用量未知；可直接重试，实际费用可能高于估算")
         if not prefetched and not cached_response and int(state["calls"]) >= settings.question_import_s2_max_calls:
             raise ImportProblem("S3_ANSWER_CALL_LIMIT", "答案识别已达到单批调用次数上限")
         unit = PageUnit(**{field: unit_data[field] for field in PageUnit.__dataclass_fields__})

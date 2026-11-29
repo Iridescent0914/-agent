@@ -16,7 +16,7 @@ const errorLabels: Record<string, string> = {
   IMAGE_INTEGRITY_ERROR: '图片校验失败，请补拍或重新上传', MODEL_RESPONSE_TOO_LARGE: '返回结果超过长度限制',
   VISION_CONFIG_INCOMPLETE: '请检查新版视觉模型的Key、接口地址和模型名称', CONFIG_CHANGED: '模型配置已改变，请重新建立任务',
   VISION_BUDGET_EXHAUSTED: '已达到视觉模型调用次数或金额限制',
-  MODEL_USAGE_UNKNOWN: '存在用量待核对的调用，已暂停后续真实提取，请核对百炼账单',
+  MODEL_USAGE_UNKNOWN: '此前调用用量未知；点击重试本页可继续，费用估算可能偏低',
   MODEL_USAGE_BOUND_EXCEEDED: '用量超过预估范围，已暂停后续真实提取',
   MODEL_AUTH_FAILED: '模型Key无效或与地域、业务空间不匹配', MODEL_PERMISSION_DENIED: '没有调用模型的权限',
   MODEL_NOT_FOUND: '模型不存在或当前地域不可用', MODEL_RATE_LIMITED: '调用限流或配额不足',
@@ -105,10 +105,10 @@ export function VisionPageTasksPanel({ scope, collection, reviewer, reason }: {
       {error && <Alert type="error" message="提取任务操作失败" description={error} />}
       {data?.configuration.error_code && <Alert type="warning" message="多页视觉配置不可用" description={errorLabels[data.configuration.error_code] ?? '供应商不受支持，不会自动切换到其他模型。'} />}
       {real && data?.budget && <Typography.Text type={data.budget.unknown_calls ? 'warning' : 'secondary'}>
-        累计调用 {data.budget.calls} / {data.budget.max_calls} 次 · 预估费用 {data.budget.estimated_cost_cny} 元 · 预占 {data.budget.reserved_cost_cny} 元 · 上限 {data.budget.max_budget_cny} 元{data.budget.unknown_calls > 0 ? `；${data.budget.unknown_calls} 次用量待核对，已暂停后续真实调用` : ''}。此限额不会按月重置。
+        累计调用 {data.budget.calls} / {data.budget.max_calls} 次 · 预估费用 {data.budget.estimated_cost_cny} 元 · 预占 {data.budget.reserved_cost_cny} 元 · 上限 {data.budget.max_budget_cny} 元{data.budget.unknown_calls > 0 ? `；${data.budget.unknown_calls} 次用量未知，费用估算可能偏低；可点击重试或重新提取` : ''}。此限额不会按月重置。
       </Typography.Text>}
       {real && <Checkbox checked={externalReviewed} onChange={event => setExternalReviewed(event.target.checked)}>已核对当前照片中的姓名、学号等个人信息已遮挡，可发送至已配置的模型</Checkbox>}
-      <Button type="primary" aria-label={real ? '运行真实提取' : '运行模拟提取'} loading={busy} disabled={!enabled || !collection.collection_ready || !auditReady || (real && (!externalReviewed || Boolean(data?.budget?.unknown_calls)))} onClick={start}>{real ? '运行真实提取' : '运行模拟提取'}</Button>
+      <Button type="primary" aria-label={real ? '运行真实提取' : '运行模拟提取'} loading={busy} disabled={!enabled || !collection.collection_ready || !auditReady || (real && !externalReviewed)} onClick={start}>{real ? '运行真实提取' : '运行模拟提取'}</Button>
       {!collection.collection_ready && <Typography.Text type="secondary">请先补齐有效答题页照片，再启动提取。</Typography.Text>}
       {data?.current_tasks.map(row)}
       {data && data.current_tasks.length === 0 && <Typography.Text type="secondary">当前有效照片尚无提取任务。</Typography.Text>}

@@ -144,7 +144,7 @@ def test_budget_reservation_stops_next_page_before_http(real_context, monkeypatc
 
 
 @pytest.mark.parametrize("failure", ["timeout", "missing_usage", "server", "invalid_json", "oversized", "bound"])
-def test_unknown_or_out_of_bound_usage_pauses_real_calls(real_context, failure):
+def test_unknown_or_out_of_bound_usage_allows_explicit_rerun(real_context, failure):
     db, factory, paper, artifact, view, _ = create(real_context)
     task = first_task(db)
     def handle(req):
@@ -161,7 +161,9 @@ def test_unknown_or_out_of_bound_usage_pauses_real_calls(real_context, failure):
     assert task.status == "failed" and budget_state(db)["unknown_calls"] == 1
     assert "PRIVATE_SECRET" not in str(service.task_detail(db, paper.id, artifact.id, task.id))
     service.task_action(db, paper.id, artifact.id, task.id, "rerun", action(task)); db.commit()
-    assert worker.claim_one(factory) is None and budget_state(db)["calls"] == 1
+    claim = worker.claim_one(factory)
+    assert claim is not None and claim.task_id != task.id
+    assert budget_state(db)["calls"] == 2
 
 
 @pytest.mark.parametrize("status,error", [(400,"MODEL_REQUEST_REJECTED"), (401,"MODEL_AUTH_FAILED"),

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 import time
 from uuid import UUID, uuid4
@@ -39,7 +39,7 @@ def budget_state(db, *, lock=False):
         AssessmentTask, AssessmentCall.task_id == AssessmentTask.id,
     ).where(AssessmentTask.provider == "bailian", AssessmentTask.kind == "equivalence")
       .execution_options(populate_existing=True)).all()
-    cost, reserved, unknown = Decimal(0), Decimal(0), 0
+    cost, reserved, unknown, latest_unknown_at = Decimal(0), Decimal(0), 0, None
     for call, task in rows:
         usage = call.usage
         if usage.get("usage_status") == "known" and usage.get("cost_cny") is not None:
@@ -49,8 +49,12 @@ def budget_state(db, *, lock=False):
             reserved += Decimal(str(usage["reserved_cost_cny"]))
         else:
             unknown += 1
+            timestamp = call.completed_at or call.started_at
+            if timestamp and (latest_unknown_at is None or timestamp > latest_unknown_at):
+                latest_unknown_at = timestamp
     settings = get_settings()
     return {"scope": "database_cumulative_equivalence", "calls": len(rows), "unknown_calls": unknown,
+            "latest_unknown_at": latest_unknown_at,
             "estimated_cost_cny": float(cost), "reserved_cost_cny": float(reserved),
             "max_calls": settings.stage6_equivalence_max_calls,
             "max_budget_cny": settings.stage6_equivalence_max_budget_cny}
@@ -92,7 +96,10 @@ def claim_one(session_factory=SessionLocal) -> Claim | None:
                 else:
                     reserve = reservation(task.request_payload, config)
                     budget = budget_state(db, lock=True)
-                    if budget["unknown_calls"]:
+                    retry_times = [datetime.fromisoformat(event["at"]) for event in task.action_history
+                                   if event.get("action") in {"retry", "rerun"}]
+                    authorized_at = max([task.created_at, *retry_times])
+                    if budget["unknown_calls"] and budget["latest_unknown_at"] and authorized_at <= budget["latest_unknown_at"]:
                         error = "MODEL_USAGE_UNKNOWN"
                     elif (budget["calls"] >= budget["max_calls"]
                           or sum(Decimal(str(x)) for x in (budget["estimated_cost_cny"], budget["reserved_cost_cny"], reserve["reserved_cost_cny"]))

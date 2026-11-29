@@ -332,6 +332,13 @@ def test_label_interrupted_window_with_missing_response_pauses_without_recalling
     assert state["status"] == "paused" and state["cost_unknown"] is True
     assert state["calls"] == 1 and state["estimated_cny"] == 0.01
     assert state["groups"][0]["response_id"] == "saved-before-interruption"
+    start_labels(db, batch.id, budget_cny=1, operator_token="operator-test")
+    resumed = batch.checkpoint["s3"]["labels"]
+    assert resumed["status"] == "queued" and not resumed.get("cost_unknown")
+    assert resumed["calls"] == 1 and resumed["estimated_cny"] == 0.01
+    assert resumed["groups"][0]["status"] == "pending"
+    assert labels_service._label_artifact(batch.id, resumed["run_id"], resumed["groups"][0]["index"]).is_file()
+    assert resumed["unknown_cost_retries"][-1]["pending_group_indices"]
 
 
 def test_label_stage_waits_for_dedupe_then_preserves_candidate_identity(db, tmp_path, monkeypatch):

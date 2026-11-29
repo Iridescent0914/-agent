@@ -1,6 +1,6 @@
 """Claim/finish transactions surround an adapter invocation without a DB session."""
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 import hashlib
 import time
@@ -78,7 +78,10 @@ def claim_one(session_factory=SessionLocal):
             try:
                 reserve = reservation(task.request_payload, config)
                 budget = budget_state(db, lock=True)
-                if budget["unknown_calls"]:
+                retry_times = [datetime.fromisoformat(event["at"]) for event in task.action_history
+                               if event.get("action") in {"retry", "rerun", "create"}]
+                authorized_at = max([task.created_at, *retry_times])
+                if budget["unknown_calls"] and budget["latest_unknown_at"] and authorized_at <= budget["latest_unknown_at"]:
                     error = "MODEL_USAGE_UNKNOWN"
                 elif (budget["calls"] >= budget["max_calls"] or
                       sum(Decimal(str(v)) for v in (budget["estimated_cost_cny"], budget["reserved_cost_cny"], reserve["reserved_cost_cny"]))

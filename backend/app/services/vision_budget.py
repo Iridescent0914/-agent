@@ -15,11 +15,14 @@ def budget_state(db, *, lock=False):
     rows = db.execute(select(VisionPageCall, VisionPageTask).join(
         VisionPageTask, VisionPageCall.task_id == VisionPageTask.id
     ).where(VisionPageTask.provider == "bailian").execution_options(populate_existing=True)).all()
-    cost, reserved, unknown = Decimal(0), Decimal(0), 0
+    cost, reserved, unknown, latest_unknown_at = Decimal(0), Decimal(0), 0, None
     for call, task in rows:
         usage = call.usage
         if usage.get("usage_bound_exceeded"):
             unknown += 1
+            timestamp = call.completed_at or call.started_at
+            if timestamp and (latest_unknown_at is None or timestamp > latest_unknown_at):
+                latest_unknown_at = timestamp
         if usage.get("usage_status") == "known" and usage.get("cost_cny") is not None:
             cost += Decimal(str(usage["cost_cny"]))
         elif (usage.get("usage_status") == "reserved" and call.status == "running"
@@ -27,7 +30,11 @@ def budget_state(db, *, lock=False):
             reserved += Decimal(str(usage["reserved_cost_cny"]))
         else:
             unknown += 1
+            timestamp = call.completed_at or call.started_at
+            if timestamp and (latest_unknown_at is None or timestamp > latest_unknown_at):
+                latest_unknown_at = timestamp
     settings = get_settings()
     return {"scope": "database_cumulative_page_vision", "calls": len(rows), "unknown_calls": unknown,
+            "latest_unknown_at": latest_unknown_at,
             "estimated_cost_cny": float(cost), "reserved_cost_cny": float(reserved),
             "max_calls": settings.stage6_vision_max_calls, "max_budget_cny": settings.stage6_vision_max_budget_cny}

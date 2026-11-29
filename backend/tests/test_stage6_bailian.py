@@ -127,7 +127,7 @@ def test_budget_stops_before_request_and_survives_session_restart(real_context, 
 
 
 @pytest.mark.parametrize("failure", ["timeout", "usage_missing", "invalid_json", "server_error"])
-def test_unknown_usage_pauses_later_real_calls(real_context, failure):
+def test_unknown_usage_allows_explicit_rerun_without_bill_lookup(real_context, failure):
     db, factory, *_ = real_context
     task = create(real_context)
     def handle(req):
@@ -142,9 +142,10 @@ def test_unknown_usage_pauses_later_real_calls(real_context, failure):
     assert process_one(factory, adapter(handle))
     task = fresh(db, task)
     assert task.status == "failed" and budget_state(db)["unknown_calls"] == 1
-    rerun = task_action(db, task.id, "rerun", "verify unknown usage gate"); db.commit()
-    assert claim_one(factory) is None
-    assert fresh(db, rerun).error_code == "MODEL_USAGE_UNKNOWN"
+    rerun = task_action(db, task.id, "rerun", "retry after unknown usage"); db.commit()
+    claim = claim_one(factory)
+    assert claim is not None and claim.task_id == rerun.id
+    assert budget_state(db)["unknown_calls"] == 1
     assert db.scalar(select(AssessmentCall).where(AssessmentCall.task_id == task.id)).usage["cost_cny"] is None
 
 

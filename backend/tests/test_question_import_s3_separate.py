@@ -51,6 +51,28 @@ def _pdf(page_count: int = 1) -> bytes:
     return output.getvalue()
 
 
+def test_unknown_answer_recognition_cost_allows_manual_retry(db, tmp_path, monkeypatch):
+    _configure(monkeypatch, tmp_path)
+    batch = create_batch(db, source_mode="separate", files=[
+        ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf())])
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s2": {}, "s3": {"global_dedupe": {"status": "completed"}}}
+    start_separate_answers(db, batch.id, budget_cny=2, operator_token="operator-test")
+    state = dict(batch.checkpoint["s3"]["separate_answers"])
+    state.update({"status": "failed", "cost_unknown": True, "calls": 3,
+                  "estimated_cny": 0.2, "error_code": "MODEL_REQUEST_FAILED"})
+    batch.checkpoint = {**batch.checkpoint, "s3": {**batch.checkpoint["s3"], "separate_answers": state}}
+    with pytest.raises(ImportProblem) as blocked:
+        start_separate_answers(db, batch.id, budget_cny=2, automatic=True)
+    assert blocked.value.code == "S3_ANSWER_COST_UNKNOWN"
+    start_separate_answers(db, batch.id, budget_cny=2, operator_token="operator-test")
+    resumed = batch.checkpoint["s3"]["separate_answers"]
+    assert resumed["status"] == "queued" and resumed["cost_unknown"] is False
+    assert resumed["calls"] == 3 and resumed["estimated_cny"] == 0.2
+    assert resumed["unknown_cost_retries"][-1]["prior_error_code"] == "MODEL_REQUEST_FAILED"
+
+
 def _text_pdf(*pages: tuple[str, bool]) -> bytes:
     document = fitz.open()
     for content, drawing in pages:

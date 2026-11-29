@@ -346,8 +346,6 @@ def start_labels(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
             raise ImportProblem("S3_LABEL_UNAVAILABLE", "请先完成当前整批标签任务", 409)
     elif prior.get("status") in {"queued", "processing", "completed"}:
         raise ImportProblem("COMMIT_CONFLICT", "标签任务已排队、进行中或完成", 409)
-    if prior.get("cost_unknown"):
-        raise ImportProblem("S3_LABEL_COST_UNKNOWN", "上次调用用量未知，请先核对账单", 409)
     if budget_cny <= float(prior.get("estimated_cny") or 0):
         raise ImportProblem("INVALID_S3_BUDGET", "新预算须高于已记录费用")
     if not _allowed_kps(db):
@@ -360,6 +358,13 @@ def start_labels(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
     checkpoint = dict(batch.checkpoint or {})
     s3 = dict(checkpoint.get("s3") or {})
     state = deepcopy(s3.get("labels") or {})
+    if state.get("cost_unknown"):
+        state.setdefault("unknown_cost_retries", []).append({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "prior_error_code": state.get("error_code"),
+            "pending_group_indices": [group["index"] for group in state.get("groups") or []
+                                      if group.get("status") != "completed"],
+        })
     if rerun:
         if state.get("groups"):
             s3.setdefault("label_group_audit", []).append({
@@ -503,7 +508,7 @@ def _process_parallel_labels_one() -> bool:
             if missing:
                 state.update({"status": "paused", "cost_unknown": True,
                               "error_code": "S3_LABEL_COST_UNKNOWN",
-                              "error_message": "标签调用中断，部分请求用量未知；请先核对账单"})
+                              "error_message": "标签调用中断，部分请求用量未知；可点击重试，实际费用可能高于估算"})
                 s3["labels"] = state
                 checkpoint["s3"] = s3
                 batch.checkpoint = checkpoint
@@ -618,7 +623,7 @@ def _process_parallel_labels_one() -> bool:
                           "error_message": str(first_error)})
         elif state.get("cost_unknown"):
             state.update({"status": "paused", "error_code": "S3_LABEL_COST_UNKNOWN",
-                          "error_message": "标签调用用量未知；请先核对账单"})
+                          "error_message": "标签调用用量未知；可点击重试，实际费用可能高于估算"})
         elif any(group["status"] == "pending" for group in state["groups"]):
             if float(state["estimated_cny"]) >= float(state["budget_cny"]):
                 state.update({"status": "paused", "error_code": "S3_LABEL_BUDGET",
@@ -676,7 +681,7 @@ def process_labels_one() -> bool:
                 pass
             state.update({"status": "paused", "cost_unknown": True,
                           "error_code": "S3_LABEL_COST_UNKNOWN",
-                          "error_message": "标签调用中断，用量未确认；请先核对账单"})
+                          "error_message": "标签调用中断，用量未确认；可点击重试，实际费用可能高于估算"})
             s3["labels"] = state
             checkpoint["s3"] = s3
             batch.checkpoint = checkpoint
@@ -793,7 +798,7 @@ def process_labels_one() -> bool:
         if meta.get("estimated_cny") is None:
             state.update({"status": "paused", "cost_unknown": True,
                           "error_code": "S3_LABEL_COST_UNKNOWN",
-                          "error_message": "本组用量未知，请核对账单后重新上传"})
+                          "error_message": "本组用量未知；可点击重试，实际费用可能高于估算"})
         else:
             state["estimated_cny"] = round(float(state["estimated_cny"]) + meta["estimated_cny"], 6)
             state["status"] = "completed" if not any(row["status"] == "pending" for row in state["groups"]) else "queued"

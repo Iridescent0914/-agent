@@ -179,6 +179,7 @@ def test_generation_waits_for_source_answer_matching(db, tmp_path, monkeypatch, 
     batch = create_batch(db, source_mode=source_mode, files=files)
     batch.owner_scope = "s3-answer-generation-reject"
     monkeypatch.setattr(generation_service, "OWNER_SCOPE", "s3-answer-generation-reject")
+    monkeypatch.setattr(import_service, "OWNER_SCOPE", "s3-answer-generation-reject")
     batch.status = "review_pending"
     batch.stage = "s2_completed"
     batch.checkpoint = {"s3": {"global_dedupe": {"status": "completed"}}}
@@ -203,3 +204,52 @@ def test_generation_waits_for_source_answer_matching(db, tmp_path, monkeypatch, 
                                      "answers": [], "teacher_decision": "pending"})
     start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test")
     assert batch.checkpoint["s3"]["answer_generation"]["groups"][0]["items"][0]["item_id"] == str(item.id)
+
+
+def test_unknown_answer_generation_cost_can_be_retried_without_bill_lookup(db, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "questions.pdf", _pdf())])
+    batch.owner_scope = "s3-answer-direct-retry-test"
+    monkeypatch.setattr(generation_service, "OWNER_SCOPE", "s3-answer-direct-retry-test")
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    groups = [{"index": 0, "status": "completed", "items": []},
+              {"index": 1, "status": "pending", "items": []}]
+    batch.checkpoint = {"s3": {"global_dedupe": {"status": "completed"},
+        "answer_generation": {"status": "failed", "cost_unknown": True,
+                              "error_code": "MODEL_REQUEST_FAILED", "groups": groups,
+                              "calls": 6, "estimated_cny": 0.3, "budget_cny": 1}}}
+    with pytest.raises(ImportProblem) as blocked:
+        start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test")
+    assert blocked.value.code == "S3_ANSWER_RETRY_CONFIRMATION_REQUIRED"
+    with pytest.raises(ImportProblem):
+        start_answer_generation(db, batch.id, budget_cny=1, operator_token="wrong-token",
+                                retry_unknown_cost=True)
+    start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test",
+                            retry_unknown_cost=True)
+    state = batch.checkpoint["s3"]["answer_generation"]
+    assert state["cost_unknown"] is False
+    assert state["status"] == "queued"
+    assert state["estimated_cny"] == pytest.approx(0.3)
+    assert state["calls"] == 6
+    assert state["unknown_cost_retries"][0]["prior_error_code"] == "MODEL_REQUEST_FAILED"
+    assert state["unknown_cost_retries"][0]["pending_group_indices"] == [1]
+    assert [row["status"] for row in state["groups"]] == ["completed", "pending"]
+
+    state["status"] = "paused"
+    state["cost_unknown"] = True
+    state["groups"][1]["status"] = "completed"
+    checkpoint = dict(batch.checkpoint)
+    checkpoint["s3"] = {**checkpoint["s3"], "answer_generation": state}
+    batch.checkpoint = checkpoint
+    start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test",
+                            retry_unknown_cost=True)
+    finished = batch.checkpoint["s3"]["answer_generation"]
+    assert finished["status"] == "completed"
+    assert finished["calls"] == 6
+    assert finished["unknown_cost_retries"][-1]["pending_group_indices"] == []

@@ -106,7 +106,7 @@ export function PaperEquivalenceReview({ data, onAdopted }: { data: SubmissionDe
           description="规则已确认的答案直接保留；结合发布题干和目标空位，判断学生答案在本空是否可接受。模型建议经教师按题确认后，才更新评分与画像。" />
         {status && <Typography.Text>{status.provider === 'fake' ? '模拟模式：结果不能用于正式评分' : `文本模型：${status.model ?? '尚未配置'}`}</Typography.Text>}
         {status?.budget && <Typography.Text>本库累计调用 {status.budget.calls}/{status.budget.max_calls} 次，估算 ¥{status.budget.estimated_cost_cny.toFixed(4)} / ¥{status.budget.max_budget_cny}。
-          {status.budget.unknown_calls > 0 && '存在用量未知的调用，已暂停新调用，请核对账单。'}</Typography.Text>}
+          {status.budget.unknown_calls > 0 && '存在用量未知的调用，费用估算可能偏低；可直接发起或重试。'}</Typography.Text>}
         {error && <Alert type="error" showIcon message={error} />}
         {data.items.map(item => <AdoptedEquivalenceReview key={item.id} item={item} />)}
         <Button onClick={() => void inspect()} loading={busy}>检查或刷新整卷</Button>
@@ -115,7 +115,7 @@ export function PaperEquivalenceReview({ data, onAdopted }: { data: SubmissionDe
         {report && <>
           <Typography.Text>共 {report.units.length} 空，需等价判断 {report.candidate_count} 空，需新建任务 {report.new_task_count} 个。</Typography.Text>
           {report.created_count !== undefined && <Typography.Text>本次新建 {report.created_count} 个，复用 {report.reused_count} 个。</Typography.Text>}
-          <Button type="primary" disabled={busy || !audited || !configured || !report.new_task_count || !!status?.budget?.unknown_calls}
+          <Button type="primary" disabled={busy || !audited || !configured || !report.new_task_count}
             onClick={() => setPending('schedule')}>{status?.provider === 'fake' ? '统一生成模拟建议' : '统一发起等价判断（调用模型）'}</Button>
           {report.candidate_count === 0 && <Alert type="success" message="本卷当前没有需要模型处理的候选空位" description="无需为规则已确认的答案重复调用模型；受约束或无法处理的答案仍可人工复核。" />}
           {numbers.map(number => {

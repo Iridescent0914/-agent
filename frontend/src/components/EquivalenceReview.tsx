@@ -178,7 +178,7 @@ export function EquivalenceReview({ item, draft, active }: { item: SubmissionPap
             description="结合发布题干和目标空位，核对本空标答与学生答案。生成建议会调用模型；有效的真实建议可在“整卷等价判断”中按题采用，也可使用原有人工复核。" />)}
         {!!serviceStatus?.budget && <Typography.Text>
           本库累计调用 {serviceStatus.budget.calls}/{serviceStatus.budget.max_calls} 次，估算费用 ¥{serviceStatus.budget.estimated_cost_cny.toFixed(4)}，预算 ¥{serviceStatus.budget.max_budget_cny}。
-          {serviceStatus.budget.unknown_calls > 0 && '存在用量未知的调用，已暂停后续真实调用，请先核对审计记录与供应商账单。'}
+          {serviceStatus.budget.unknown_calls > 0 && '存在用量未知的调用，费用估算可能偏低；可直接生成或重试建议。'}
         </Typography.Text>}
         {error && <Alert type="error" showIcon message={error} />}
         <Typography.Text>选择作答空位</Typography.Text>
@@ -189,7 +189,7 @@ export function EquivalenceReview({ item, draft, active }: { item: SubmissionPap
           <Button onClick={() => void inspect()} loading={busy} disabled={!active || (!item.attempt && draft?.response_status === 'unset')}>检查本空是否需要建议</Button>
           <Button type="primary" onClick={() => void create()} loading={busy}
             disabled={!active || !preview?.eligible || !serviceStatus || !serviceStatus.enabled ||
-              (serviceStatus.provider !== 'fake' && (!serviceStatus.real_provider_available || !!serviceStatus.budget?.unknown_calls))}>
+              (serviceStatus.provider !== 'fake' && !serviceStatus.real_provider_available)}>
             {serviceStatus?.provider === 'fake' ? '生成模拟建议' : '生成等价建议（调用模型）'}
           </Button>
         </Space>

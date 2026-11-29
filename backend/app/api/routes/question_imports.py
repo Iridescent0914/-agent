@@ -118,6 +118,7 @@ class S3ReviewRequest(BaseModel):
 
 class S3AnswerGenerationRequest(S3ReviewRequest):
     item_ids: list[UUID] | None = None
+    retry_unknown_cost: bool = False
 
 
 class ImageLinkRequest(BaseModel):
@@ -408,7 +409,8 @@ def start_model_answer_generation(batch_id: UUID, request: S3AnswerGenerationReq
                                   db: Session = Depends(get_db),
                                   operator_token: str | None = Header(None, alias="X-Import-S2-Token")):
     return start_answer_generation(db, batch_id, budget_cny=request.budget_cny,
-                                   operator_token=operator_token, item_ids=request.item_ids)
+                                   operator_token=operator_token, item_ids=request.item_ids,
+                                   retry_unknown_cost=request.retry_unknown_cost)
 
 
 @router.post("/{batch_id}/s3/start-labels", response_model=BatchOut)

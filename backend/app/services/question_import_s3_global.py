@@ -49,7 +49,7 @@ def _queue_separate_answers_after_dedupe(db: Session, batch: QuestionImportBatch
         s3["separate_answers"] = {
             "status": "paused", "calls": 0, "estimated_cny": 0.0,
             "error_code": "S3_ANSWER_BUDGET",
-            "error_message": ("题目识别用量未知，请核对账单后再识别答案"
+            "error_message": ("题目识别用量未知；可手动点击识别答案，实际费用可能高于估算"
                               if s2.get("cost_unknown") else
                               "题目识别和去重已用完估算预算，请增加预算后继续识别答案"),
         }

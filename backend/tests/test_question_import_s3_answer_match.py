@@ -565,7 +565,13 @@ def test_pending_budget_requires_explicit_resume_and_keeps_completed_work(db, tm
     monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
     monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/compatible-mode/v1")
     monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    state = dict(batch.checkpoint["s3"]["answer_model_matching"])
+    state["cost_unknown"] = True
+    batch.checkpoint = {**batch.checkpoint, "s3": {**batch.checkpoint["s3"], "answer_model_matching": state}}
     matcher.start_answer_matching(db, batch.id, budget_cny=1, operator_token="operator-test")
+    resumed = batch.checkpoint["s3"]["answer_model_matching"]
+    assert resumed["cost_unknown"] is False
+    assert resumed["unknown_cost_retries"][-1]["pending_group_indices"]
     db.commit()
     calls = []
 

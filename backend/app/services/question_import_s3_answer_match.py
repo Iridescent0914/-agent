@@ -123,7 +123,7 @@ class QwenAnswerMatchProvider:
                 response.raise_for_status()
                 body = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise ImportProblem("MODEL_REQUEST_FAILED", "答案配对模型请求失败；请核对账单") from exc
+            raise ImportProblem("MODEL_REQUEST_FAILED", "答案配对模型请求失败；可点击重试，实际费用可能高于估算") from exc
         if capture_response is not None:
             capture_response(body)
         decisions = _validate_response(body, context)
@@ -375,10 +375,16 @@ def start_answer_matching(db: Session, batch_id: uuid.UUID, *, budget_cny: float
     state = dict(s3.get("answer_model_matching") or {})
     if state.get("status") in {"queued", "processing", "completed"}:
         raise ImportProblem("COMMIT_CONFLICT", "模型辅助配对已排队、进行中或完成", 409)
-    if state.get("cost_unknown"):
-        raise ImportProblem("S3_MATCH_COST_UNKNOWN", "上次调用费用未知，请先核对账单", 409)
     if budget_cny <= float(state.get("estimated_cny") or 0):
         raise ImportProblem("INVALID_S3_BUDGET", "新预算须高于已记录费用")
+    if state.get("cost_unknown"):
+        state.setdefault("unknown_cost_retries", []).append({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "prior_error_code": state.get("error_code"),
+            "pending_group_indices": [group["index"] for group in state.get("groups") or []
+                                      if group.get("status") != "completed"],
+        })
+        state["cost_unknown"] = False
     if not state:
         items = [item for item in db.scalars(select(QuestionImportItem).where(
             QuestionImportItem.batch_id == batch.id).order_by(QuestionImportItem.ordinal)) if active_candidate(item)]
@@ -614,7 +620,7 @@ def process_answer_matching_one() -> bool:
                                "price_snapshot": _price_snapshot()}))
         if meta["estimated_cny"] is None:
             _finish_group(batch_id, token, group["index"], None, meta, "failed",
-                          "答案配对模型用量未知，请先核对账单")
+                          "答案配对模型用量未知；可点击重试，实际费用可能高于估算")
         else:
             _finish_group(batch_id, token, group["index"], decisions, meta, None, None)
     except Exception as exc:
@@ -632,7 +638,7 @@ def process_answer_matching_one() -> bool:
         _finish_group(batch_id, token, group["index"], None,
                       {"usage": usage, "estimated_cny": cost,
                        "model": settings.question_import_s2_model, "price_snapshot": prices}, "failed",
-                      str(exc) if isinstance(exc, ImportProblem) else "答案配对失败，请核对账单后重试")
+                      str(exc) if isinstance(exc, ImportProblem) else "答案配对失败，可点击重试；实际费用可能高于估算")
     return True
 
 

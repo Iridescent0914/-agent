@@ -127,6 +127,10 @@ def start_s2(db: Session, batch_id: uuid.UUID, *, budget_cny: float, operator_to
         raise ImportProblem("S2_CONFIG_CHANGED", "DOCX 转换器已修复公式处理，请重新上传并重新识别题目", 409)
     if budget_cny <= float(s2.get("estimated_cny") or 0):
         raise ImportProblem("INVALID_S2_BUDGET", "新预算必须高于已估算费用")
+    if s2.get("cost_unknown"):
+        s2.setdefault("unknown_cost_retries", []).append({"at": datetime.now(timezone.utc).isoformat(),
+                                                         "prior_error_code": batch.error_code})
+        s2["cost_unknown"] = False
     s2["budget_cny"] = budget_cny
     s2["auto_global_dedupe"] = True
     s2["auto_answer_matching"] = True
@@ -541,7 +545,7 @@ def process_s2_one() -> bool:
             cached_response = (_result_path(batch_id, source["file_id"], _artifact_slot(state)).is_file()
                                and failed_unit.get("index") != unit.index)
             if not prefetched and not cached_response and (s2.get("cost_unknown") or float(s2.get("estimated_cny") or 0) >= float(s2["budget_cny"])):
-                _pause(batch_id, token, s2, "BUDGET_REACHED", "预算已达到或部分用量缺失，请核对账单后调整预算")
+                _pause(batch_id, token, s2, "BUDGET_REACHED", "预算已达到或部分用量缺失；可直接继续识别，实际费用可能高于估算")
                 return True
             if not prefetched and not cached_response and int(s2.get("calls") or 0) >= get_settings().question_import_s2_max_calls:
                 _pause(batch_id, token, s2, "CALL_LIMIT_REACHED", "题目识别的单批调用次数达到上限")

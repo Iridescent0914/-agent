@@ -303,7 +303,7 @@ def task_view(db, task):
         "result": task.result, "error_code": task.error_code,
         "attempt_count": task.attempt_count, "max_attempts": task.max_attempts,
         "retryable": task.status == "failed" and task.attempt_count < task.max_attempts
-                     and task.error_code in {"MODEL_TIMEOUT", "MODEL_PROVIDER_FAILED", "MODEL_SCHEMA_INVALID", "LEASE_EXPIRED"},
+                     and task.error_code in {"MODEL_TIMEOUT", "MODEL_PROVIDER_FAILED", "MODEL_SCHEMA_INVALID", "LEASE_EXPIRED", "MODEL_USAGE_UNKNOWN"},
         "rerun_of": task.rerun_of, "rerun_reason": task.rerun_reason,
         "action_history": task.action_history,
         "created_at": task.created_at, "completed_at": task.completed_at,
@@ -329,7 +329,7 @@ def task_action(db, task_id, action, reason):
         task.lease_token, task.lease_until = None, None
         task.completed_at = now()
     elif action == "retry":
-        if task.status != "failed" or task.error_code not in {"MODEL_TIMEOUT", "MODEL_PROVIDER_FAILED", "MODEL_SCHEMA_INVALID", "LEASE_EXPIRED"}:
+        if task.status != "failed" or task.error_code not in {"MODEL_TIMEOUT", "MODEL_PROVIDER_FAILED", "MODEL_SCHEMA_INVALID", "LEASE_EXPIRED", "MODEL_USAGE_UNKNOWN"}:
             raise AssessmentProblem("REVISION_CONFLICT", "当前任务不可重试")
         if task.attempt_count >= task.max_attempts:
             raise AssessmentProblem("BUDGET_EXHAUSTED", "已达到本任务调用次数上限")

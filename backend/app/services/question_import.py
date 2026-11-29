@@ -303,6 +303,14 @@ def retry_batch(db: Session, batch_id: uuid.UUID, *, operator_token: str | None 
         settings = get_settings()
         if not settings.question_import_s2_enabled or not settings.question_import_s2_api_key or not settings.question_import_s2_base_url.startswith("https://"):
             raise ImportProblem("S2_NOT_CONFIGURED", "题目识别模型尚未在服务端配置", 409)
+        checkpoint = dict(batch.checkpoint or {})
+        s2 = dict(checkpoint.get("s2") or {})
+        if s2.get("cost_unknown"):
+            s2.setdefault("unknown_cost_retries", []).append({"at": datetime.now(timezone.utc).isoformat(),
+                                                             "prior_error_code": batch.error_code})
+            s2["cost_unknown"] = False
+            checkpoint["s2"] = s2
+            batch.checkpoint = checkpoint
     batch.status = "uploaded"
     batch.stage = "s2_queued" if batch.stage == "s2_failed" else "files_saved"
     batch.error_code = batch.error_message = None
