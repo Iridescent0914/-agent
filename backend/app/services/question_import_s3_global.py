@@ -253,7 +253,7 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
         db.commit()
         return result
     if len(json.dumps(context, ensure_ascii=False)) > 150_000:
-        raise ImportProblem("S3_GLOBAL_TOO_LARGE", "整批题目文字超过模型单次判重范围", 409)
+        raise ImportProblem("S3_GLOBAL_TOO_LARGE", "整批去重输入超限；请按章节或讲次拆小 PDF，分别创建独立的导入任务", 409)
     minimum_cost = (len(json.dumps(context, ensure_ascii=False)) / 2
                     * settings.question_import_s2_input_million_price_cny / 1_000_000
                     + min(GLOBAL_DEDUPE_MAX_OUTPUT_TOKENS, settings.question_import_s2_max_output_tokens)
