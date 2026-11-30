@@ -2,6 +2,7 @@ import { Alert, Button, Card, Checkbox, Empty, Input, InputNumber, List, Modal, 
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, apiDelete, apiPost, apiPostForm, apiGet, apiPatch, apiUrl } from '../api/client'
 import { RichQuestionText } from '../components/RichQuestionText'
+import { QuestionImportHelp } from '../components/QuestionImportHelp'
 
 type Batch = {
   id: string
@@ -1897,8 +1898,8 @@ export function QuestionImportPage() {
         placeholder="请填写关联依据（必填）"
         onChange={(event) => setAnswerSourceDraft((current) => current ? { ...current, reason: event.target.value } : current)} />
     </Modal>
-    <Card title="批量题目导入 · 内部识别与候选核对">
-      <Typography.Paragraph>上传后先校验文件，再按页段识别题目并自动整批去重。同文件场景同时提取答案；分文件场景先读取题目文件，整批去重完成后自动识别答案文件。来源答案先按规则关联，再对有歧义的对应进行模型辅助判断，仍无法确定的留给教师核对。“只有题目”批次可选择为无答案题生成参考答案，或由教师手填；之后可单独启动标签建议。</Typography.Paragraph>
+    <Card title="批量题目导入 · 内部识别与候选核对" extra={<QuestionImportHelp />}>
+      <Typography.Paragraph>上传后先校验文件，再按页段识别题目并自动整批去重。同文件场景同时提取答案；分文件场景先读取题目文件，整批去重完成后自动识别答案文件。来源答案先按规则关联，再对有歧义的对应进行模型辅助判断，仍无法确定的留给教师核对。三种场景都可为无答案题生成参考答案，或由教师手填；有答案资料时请先核对未关联答案。之后可单独启动标签建议。</Typography.Paragraph>
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
         <Select aria-label="文件场景" value={mode} onChange={(value) => { setMode(value); setAnswerFile(null) }}
           options={Object.entries(modeLabels).map(([value, label]) => ({ value, label }))} style={{ width: 260 }} />
