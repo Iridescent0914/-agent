@@ -8,12 +8,14 @@ from pypdf import PdfWriter
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+import app.services.question_import as import_service
 from app.api.routes.question_imports import router
 from app.core.config import get_settings
 from app.core.database import engine
 from app.models import QuestionImportBatch, QuestionImportItem
 from app.services.question_import import (
     ImportProblem, add_candidate, cancel_batch, create_batch, delete_cancelled_batch,
+    purge_expired_import_files,
 )
 
 
@@ -63,6 +65,56 @@ def test_delete_cancelled_batch_removes_record_items_and_every_staged_file(db, t
     assert db.get(QuestionImportBatch, batch.id) is None
     assert db.scalar(select(func.count(QuestionImportItem.id)).where(
         QuestionImportItem.batch_id == batch.id)) == 0
+    assert folder.exists()
+    db.commit()
+    assert not folder.exists()
+
+
+def test_cancelled_batch_delete_rollback_keeps_files(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    batch = create_batch(db, source_mode="questions_only", files=[
+        ("questions", "questions.pdf", _pdf())])
+    cancel_batch(db, batch.id)
+    db.commit()
+    folder = get_settings().question_import_dir / str(batch.id)
+
+    delete_cancelled_batch(db, batch.id)
+    assert folder.is_dir()
+    db.rollback()
+
+    assert db.get(QuestionImportBatch, batch.id) is not None
+    assert folder.is_dir()
+    delete_cancelled_batch(db, batch.id)
+    db.commit()
+    assert not folder.exists()
+
+
+def test_failed_post_commit_cleanup_is_retried_by_maintenance(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    batch = create_batch(db, source_mode="questions_only", files=[
+        ("questions", "questions.pdf", _pdf())])
+    cancel_batch(db, batch.id)
+    db.commit()
+    folder = get_settings().question_import_dir / str(batch.id)
+    original_rmtree = import_service.shutil.rmtree
+    failures = 0
+
+    def fail_once(path, *args, **kwargs):
+        nonlocal failures
+        if path == folder and failures == 0:
+            failures += 1
+            raise OSError("simulated cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(import_service.shutil, "rmtree", fail_once)
+    delete_cancelled_batch(db, batch.id)
+    db.commit()
+    assert db.get(QuestionImportBatch, batch.id) is None
+    assert folder.is_dir()
+
+    assert purge_expired_import_files(db) == 0
+    db.commit()
+    assert failures == 1
     assert not folder.exists()
 
 

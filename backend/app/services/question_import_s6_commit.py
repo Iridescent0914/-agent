@@ -279,8 +279,9 @@ def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
             cleanup_pending = True
         else:
             try:
-                _purge_files(batch, now=datetime.now(timezone.utc))
+                _purge_files(db, batch, now=datetime.now(timezone.utc))
                 db.commit()
+                cleanup_pending = folder.exists()
             except OSError:
                 db.rollback()
                 cleanup_pending = True

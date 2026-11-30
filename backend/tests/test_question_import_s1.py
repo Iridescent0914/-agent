@@ -10,6 +10,7 @@ from pypdf import PdfWriter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+import app.services.question_import as import_service
 from app.core.config import get_settings
 from app.core.database import engine, get_db
 from app.api.routes.question_imports import list_items
@@ -224,4 +225,38 @@ def test_worker_lease_and_expiration(db, private_dir):
     assert batch.status == "failed"
     assert batch.error_code == "FILE_EXPIRED"
     assert batch.files_purged_at is not None
+    assert list(private_dir.rglob("*"))
+    db.commit()
     assert not list(private_dir.rglob("*"))
+
+
+def test_capacity_cleanup_waits_for_commit_and_rollback_preserves_old_files(db, private_dir, monkeypatch):
+    monkeypatch.setattr(import_service, "OWNER_SCOPE", "s1-capacity-cleanup-test")
+    monkeypatch.setattr(get_settings(), "question_import_recent_batches", 1)
+    old = create_batch(db, source_mode="questions_only", files=[("questions", "old.pdf", _pdf())])
+    old.status = "completed"
+    db.commit()
+    old_folder = private_dir / str(old.id)
+    assert old_folder.is_dir()
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    writer.add_blank_page(width=612, height=792)
+    output = BytesIO()
+    writer.write(output)
+    new_file = output.getvalue()
+    new = create_batch(db, source_mode="questions_only", files=[("questions", "new.pdf", new_file)])
+    new_folder = private_dir / str(new.id)
+    assert old.files_purged_at is not None
+    assert old_folder.is_dir() and new_folder.is_dir()
+
+    db.rollback()
+    assert db.get(QuestionImportBatch, old.id).files_purged_at is None
+    assert old_folder.is_dir()
+    assert not new_folder.exists()
+
+    replacement = create_batch(db, source_mode="questions_only", files=[("questions", "new.pdf", new_file)])
+    assert old_folder.is_dir()
+    db.commit()
+    assert not old_folder.exists()
+    assert (private_dir / str(replacement.id)).is_dir()

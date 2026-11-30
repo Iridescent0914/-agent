@@ -22,7 +22,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import QuestionImportAuditEvent, QuestionImportBatch, QuestionImportItem
-from app.services.question_import import OWNER_SCOPE, ImportProblem, _editable_after_dedupe, active_candidate, get_batch
+from app.services.question_import import (
+    OWNER_SCOPE, ImportProblem, _editable_after_dedupe, active_candidate, get_batch,
+    schedule_import_image_cleanup,
+)
 from app.services.question_import_s2 import prepare_pdf
 
 
@@ -180,7 +183,7 @@ def discard_unmatched_images(db: Session, batch_id: uuid.UUID, *,
         ))
     db.flush()
     for asset in discarded:
-        _asset_path(batch_id, uuid.UUID(asset["asset_id"])).unlink(missing_ok=True)
+        schedule_import_image_cleanup(db, batch_id, uuid.UUID(asset["asset_id"]))
     return {"deleted_count": len(discarded), "retained_count": len(assets) - len(discarded)}
 
 
@@ -391,7 +394,7 @@ def set_candidate_image(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
         batch.checkpoint = checkpoint
     db.flush()
     if not linked and was_linked and asset.get("kind") == "upload":
-        _asset_path(batch_id, asset_id).unlink(missing_ok=True)
+        schedule_import_image_cleanup(db, batch_id, asset_id)
     return item
 
 

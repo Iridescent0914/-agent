@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import shutil
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from pypdf import PdfReader
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import event, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -28,6 +29,64 @@ OWNER_SCOPE = "internal-demo"
 FINISHED = {"completed", "completed_with_unassigned", "cancelled", "failed"}
 PURGEABLE_FOR_CAP = {"completed", "completed_with_unassigned", "cancelled"}
 MODES = {"questions_only", "combined", "separate"}
+logger = logging.getLogger(__name__)
+_CLEANUP_AFTER_COMMIT = "question_import_cleanup_after_commit"
+_IMAGE_CLEANUP_AFTER_COMMIT = "question_import_image_cleanup_after_commit"
+_NEW_FOLDERS_ON_ROLLBACK = "question_import_new_folders_on_rollback"
+
+
+def _safe_batch_folder(root: Path, batch_id: uuid.UUID) -> Path:
+    folder = root / str(batch_id)
+    if folder.is_symlink() or folder.resolve().parent != root:
+        raise ImportProblem("IMPORT_FILE_PATH_INVALID", "批次文件目录异常，无法安全清理", 409)
+    return folder
+
+
+def _schedule_batch_folder_cleanup(db: Session, batch_id: uuid.UUID) -> None:
+    root = get_settings().question_import_dir.resolve()
+    _safe_batch_folder(root, batch_id)
+    db.info.setdefault(_CLEANUP_AFTER_COMMIT, set()).add((root, batch_id))
+
+
+def schedule_import_image_cleanup(db: Session, batch_id: uuid.UUID, asset_id: uuid.UUID) -> None:
+    root = get_settings().question_import_dir.resolve()
+    _safe_batch_folder(root, batch_id)
+    db.info.setdefault(_IMAGE_CLEANUP_AFTER_COMMIT, set()).add((root, batch_id, asset_id))
+
+
+@event.listens_for(Session, "after_commit")
+def _cleanup_committed_import_folders(session: Session) -> None:
+    if session.in_nested_transaction():
+        return
+    session.info.pop(_NEW_FOLDERS_ON_ROLLBACK, None)
+    for root, batch_id, asset_id in session.info.pop(_IMAGE_CLEANUP_AFTER_COMMIT, set()):
+        try:
+            folder = _safe_batch_folder(root, batch_id)
+            (folder / f"s3-image-{asset_id.hex}.png").unlink(missing_ok=True)
+        except (OSError, ImportProblem):
+            logger.exception("Committed import image %s has pending file cleanup", asset_id)
+    for root, batch_id in session.info.pop(_CLEANUP_AFTER_COMMIT, set()):
+        try:
+            folder = _safe_batch_folder(root, batch_id)
+            if folder.exists():
+                shutil.rmtree(folder)
+        except (OSError, ImportProblem):
+            logger.exception("Committed import batch %s has pending file cleanup", batch_id)
+
+
+@event.listens_for(Session, "after_rollback")
+def _discard_rolled_back_import_cleanup(session: Session) -> None:
+    if session.in_nested_transaction():
+        return
+    session.info.pop(_CLEANUP_AFTER_COMMIT, None)
+    session.info.pop(_IMAGE_CLEANUP_AFTER_COMMIT, None)
+    for root, batch_id in session.info.pop(_NEW_FOLDERS_ON_ROLLBACK, set()):
+        try:
+            folder = _safe_batch_folder(root, batch_id)
+            if folder.exists():
+                shutil.rmtree(folder)
+        except (OSError, ImportProblem):
+            logger.exception("Could not remove files for rolled-back import batch %s", batch_id)
 
 
 def active_candidate(item: QuestionImportItem) -> bool:
@@ -134,17 +193,10 @@ def _path_for(batch_id: uuid.UUID, file_id: uuid.UUID) -> Path:
     return get_settings().question_import_dir / str(batch_id) / file_id.hex
 
 
-def _purge_files(batch: QuestionImportBatch, *, now: datetime) -> None:
+def _purge_files(db: Session, batch: QuestionImportBatch, *, now: datetime) -> None:
     if batch.files_purged_at is not None:
         return
-    for item in batch.files:
-        _path_for(batch.id, uuid.UUID(item["file_id"])).unlink(missing_ok=True)
-    folder = get_settings().question_import_dir / str(batch.id)
-    if folder.is_dir():
-        for artifact in folder.iterdir():
-            if artifact.is_file():
-                artifact.unlink()
-        folder.rmdir()
+    _schedule_batch_folder_cleanup(db, batch.id)
     batch.files_purged_at = now
 
 
@@ -182,7 +234,7 @@ def create_batch(db: Session, *, source_mode: str,
         if existing.status != "cancelled" and existing.expires_at > now:
             existing.reused_existing = True
             return existing
-        _purge_files(existing, now=now)
+        _purge_files(db, existing, now=now)
         db.flush()
     retained = list(db.scalars(select(QuestionImportBatch).where(
         QuestionImportBatch.owner_scope == OWNER_SCOPE,
@@ -196,7 +248,7 @@ def create_batch(db: Session, *, source_mode: str,
                 f"已有 {settings.question_import_recent_batches} 个批次保留原文件，且都不能自动清理；请取消不再使用的批次，或等待临时文件到期清理",
                 409,
             )
-        _purge_files(removable, now=now)
+        _purge_files(db, removable, now=now)
         db.flush()
     batch = QuestionImportBatch(
         id=uuid.uuid4(), owner_scope=OWNER_SCOPE, request_fingerprint=request_hash,
@@ -235,6 +287,7 @@ def create_batch(db: Session, *, source_mode: str,
             _path_for(batch.id, uuid.UUID(item["file_id"])).unlink(missing_ok=True)
         folder.rmdir()
         raise
+    db.info.setdefault(_NEW_FOLDERS_ON_ROLLBACK, set()).add((settings.question_import_dir.resolve(), batch.id))
     return batch
 
 
@@ -276,18 +329,9 @@ def delete_cancelled_batch(db: Session, batch_id: uuid.UUID) -> None:
     if formal_question is not None:
         raise ImportProblem("COMMIT_CONFLICT", "该批次已有正式题库题目引用，不能删除", 409)
 
-    root = get_settings().question_import_dir.resolve()
-    folder = root / str(batch.id)
-    if folder.is_symlink() or folder.resolve().parent != root:
-        raise ImportProblem("IMPORT_FILE_PATH_INVALID", "批次文件目录异常，无法安全删除", 409)
-
+    _schedule_batch_folder_cleanup(db, batch.id)
     db.delete(batch)
-    db.flush()  # The item FK cascades; reject DB conflicts before removing files.
-    if folder.exists():
-        try:
-            shutil.rmtree(folder)
-        except OSError as exc:
-            raise ImportProblem("IMPORT_FILE_DELETE_FAILED", "批次文件删除失败，请重试", 500) from exc
+    db.flush()  # The item FK cascades; files are removed only after commit succeeds.
 
 
 def retry_batch(db: Session, batch_id: uuid.UUID, *, operator_token: str | None = None) -> QuestionImportBatch:
@@ -573,12 +617,15 @@ def update_candidate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
 
 def purge_expired_import_files(db: Session, *, now: datetime | None = None) -> int:
     current = now or datetime.now(timezone.utc)
+    # Serialize the directory scan with uploads, which create their folder before
+    # committing the batch row. Otherwise an in-flight upload could look orphaned.
+    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x51494D504F5254})
     rows = list(db.scalars(select(QuestionImportBatch).where(
         QuestionImportBatch.files_purged_at.is_(None),
         QuestionImportBatch.expires_at <= current,
     ).with_for_update(skip_locked=True)))
     for batch in rows:
-        _purge_files(batch, now=current)
+        _purge_files(db, batch, now=current)
         if batch.status not in FINISHED:
             batch.status = "failed"
             batch.stage = "expired"
@@ -586,4 +633,20 @@ def purge_expired_import_files(db: Session, *, now: datetime | None = None) -> i
             batch.error_message = "临时文件已过期，请重新上传"
             batch.worker_token = None
             batch.lease_until = None
+    root = get_settings().question_import_dir.resolve()
+    if root.is_dir():
+        retained = set(db.scalars(select(QuestionImportBatch.id).where(
+            QuestionImportBatch.files_purged_at.is_(None))))
+        for folder in root.iterdir():
+            if not folder.is_dir():
+                continue
+            try:
+                batch_id = uuid.UUID(folder.name)
+            except ValueError:
+                continue
+            if batch_id not in retained:
+                try:
+                    _schedule_batch_folder_cleanup(db, batch_id)
+                except ImportProblem:
+                    logger.warning("Import batch folder %s is unsafe to clean automatically", folder)
     return len(rows)

@@ -83,10 +83,40 @@ def test_discard_unmatched_images_keeps_linked_candidate_image(db, private_dir):
 
     result = discard_unmatched_images(db, batch.id)
     assert result == {"deleted_count": 1, "retained_count": 1}
-    assert not _asset_path(batch.id, orphan_id).exists()
+    assert _asset_path(batch.id, orphan_id).is_file()
     assert _asset_path(batch.id, linked_id).is_file()
     assert [row["asset_id"] for row in list_images(db, batch.id)["assets"]] == [str(linked_id)]
+    db.commit()
+    assert not _asset_path(batch.id, orphan_id).exists()
     assert discard_unmatched_images(db, batch.id)["deleted_count"] == 0
+
+
+def test_discarded_image_remains_available_if_transaction_rolls_back(db, private_dir):
+    batch, _ = _batch_with_candidate(db)
+    orphan_id = UUID(extract_images(db, batch.id)["assets"][0]["asset_id"])
+    db.commit()
+
+    discard_unmatched_images(db, batch.id)
+    assert _asset_path(batch.id, orphan_id).is_file()
+    db.rollback()
+
+    assert _asset_path(batch.id, orphan_id).is_file()
+    assert any(row["asset_id"] == str(orphan_id) for row in list_images(db, batch.id)["assets"])
+
+
+def test_unlinked_uploaded_image_is_removed_after_commit(db, private_dir):
+    batch, candidate = _batch_with_candidate(db)
+    uploaded = BytesIO()
+    Image.new("RGB", (20, 20), "blue").save(uploaded, format="PNG")
+    upload_candidate_image(db, batch.id, candidate.id, uploaded.getvalue(), expected_revision=1)
+    asset_id = UUID(candidate.payload["content"]["asset_ids"][0])
+    db.commit()
+
+    set_candidate_image(db, batch.id, candidate.id, asset_id,
+                        expected_revision=candidate.revision, linked=False)
+    assert _asset_path(batch.id, asset_id).is_file()
+    db.commit()
+    assert not _asset_path(batch.id, asset_id).exists()
 
 
 def test_embedded_image_is_private_and_can_be_linked(db, private_dir):
@@ -127,6 +157,8 @@ def test_embedded_image_is_private_and_can_be_linked(db, private_dir):
 
     batch.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
     assert purge_expired_import_files(db) == 1
+    assert list(private_dir.rglob("*"))
+    db.commit()
     assert not list(private_dir.rglob("*"))
 
 
