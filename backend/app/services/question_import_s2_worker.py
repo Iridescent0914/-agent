@@ -188,11 +188,11 @@ def claim_s2(db: Session, *, now: datetime | None = None) -> tuple[uuid.UUID, uu
                     _account_saved_inflight_unit(s2, row.id, file_id, units[index])
         checkpoint["s2"] = s2
         row.checkpoint = checkpoint
-    if row.stage == "s2_processing" and row.attempt_count >= settings.question_import_max_attempts:
+    if row.stage == "s2_processing":
         row.status = "failed"
         row.stage = "s2_failed"
         row.error_code = "WORKER_TIMEOUT"
-        row.error_message = "题目识别任务多次超时；已完成页段已保留，可重试"
+        row.error_message = "题目识别任务中断；已完成页段已保留，请点击重试"
         row.worker_token = None
         row.lease_until = None
         return None
@@ -241,9 +241,12 @@ def _artifact_slot(unit: dict) -> int | str:
 
 
 def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
-    """On an explicit retry, reduce the failed core and keep one context page."""
+    """On an explicit retry, shrink only incomplete or oversized page units."""
     failed = s2.get("failed_unit") or {}
-    if failed.get("code") not in {"INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED"} or failed.get("recovery_applied"):
+    code = failed.get("code")
+    shrink = code in {"INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"}
+    shrink = shrink or (code == "MODEL_RESPONSE_TIMEOUT" and failed.get("response_timeout_count", 0) >= 2)
+    if not shrink or failed.get("recovery_applied"):
         return False
     units = s2["units"]
     for row in units:
@@ -258,18 +261,22 @@ def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
     core_count = unit["core_last_page"] - unit["core_first_page"] + 1
     if core_count > 1:
         midpoint = unit["core_first_page"] + (core_count - 1) // 2
+        context = 1 if code == "INCOMPLETE_MODEL_OUTPUT" else 0
         first = {**unit, "core_last_page": midpoint,
-                 "last_page": min(page_count, midpoint + 1)}
+                 "last_page": min(page_count, midpoint + context)}
         second_slot = f"{_artifact_slot(unit)}-split-{len(s2.get('recovery_history') or []) + 1}"
         second = {**unit, "index": index + 1, "artifact_slot": second_slot,
                   "first_page": midpoint + 1, "core_first_page": midpoint + 1,
-                  "last_page": min(page_count, unit["core_last_page"] + 1)}
+                  "last_page": min(page_count, unit["core_last_page"] + context)}
         units[index:index + 1] = [first, second]
         for position in range(index + 2, len(units)):
             units[position]["index"] = position
         action = "split_core"
-    elif failed["code"] == "MODEL_OUTPUT_TRUNCATED":
-        raise ImportProblem("S2_REVIEW_REQUIRED", f"第 {unit['first_page']} 页题答输出过长；请拆分原文件或联系管理员调整回答上限")
+    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE", "MODEL_RESPONSE_TIMEOUT"} and unit["last_page"] > unit["core_last_page"]:
+        unit["last_page"] = unit["core_last_page"]
+        action = "remove_context"
+    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE", "MODEL_RESPONSE_TIMEOUT"}:
+        raise ImportProblem("S2_REVIEW_REQUIRED", f"第 {unit['first_page']} 页无法继续缩小识别页段；请拆分原文件或联系管理员调整模型配置")
     else:
         raise ImportProblem("S2_REVIEW_REQUIRED", f"第 {unit['first_page']} 页起始的题在单页主体下仍无法完整提取；请检查原页并重新上传清晰文件，或联系管理员核对")
     s2.setdefault("recovery_history", []).append({"failed_index": index,
@@ -743,25 +750,22 @@ def process_s2_one() -> bool:
                                                 "usage": usage, "estimated_cny": cost})
                     except (OSError, ValueError, TypeError, KeyError):
                         pass
-                    retryable = (isinstance(exc, ImportProblem) and exc.code == "MODEL_REQUEST_FAILED"
-                                 and not artifact.is_file())
-                    prior_retries = (s2.get("failed_unit") or {}).get("request_retry_count", 0)
-                    if retryable:
-                        failed_unit["request_retry_count"] = int(prior_retries) + 1
+                    previous_failed = s2.get("failed_unit") or {}
+                    if isinstance(exc, ImportProblem) and exc.code == "MODEL_RESPONSE_TIMEOUT":
+                        same_unit = (previous_failed.get("code") == exc.code
+                                     and previous_failed.get("index") == unit.index
+                                     and previous_failed.get("first_page") == unit.first_page
+                                     and previous_failed.get("last_page") == unit.last_page)
+                        failed_unit["response_timeout_count"] = (
+                            int(previous_failed.get("response_timeout_count") or 0) + 1 if same_unit else 1)
                     s2["failed_unit"] = failed_unit
                     checkpoint["s2"] = s2
                     row.checkpoint = checkpoint
-                auto_retry = (unit is not None and retryable and
-                              failed_unit["request_retry_count"] < get_settings().question_import_max_attempts)
-                row.status = "uploaded" if auto_retry else "failed"
-                row.stage = "s2_queued" if auto_retry else "s2_failed"
-                row.error_code = None if auto_retry else (
-                    exc.code if isinstance(exc, ImportProblem) else "S2_INTERNAL_ERROR")
-                if auto_retry:
-                    row.error_message = None
-                else:
-                    message = str(exc) if isinstance(exc, ImportProblem) else "题目识别失败；请检查服务日志"
-                    row.error_message = (f"第 {unit.first_page}–{unit.last_page} 页：" if unit is not None else "") + message[:180]
+                row.status = "failed"
+                row.stage = "s2_failed"
+                row.error_code = exc.code if isinstance(exc, ImportProblem) else "S2_INTERNAL_ERROR"
+                message = str(exc) if isinstance(exc, ImportProblem) else "题目识别失败；请检查服务日志"
+                row.error_message = (f"第 {unit.first_page}–{unit.last_page} 页：" if unit is not None else "") + message[:180]
                 row.worker_token = None
                 row.lease_until = None
                 db.commit()

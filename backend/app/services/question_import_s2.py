@@ -654,6 +654,14 @@ class QwenPdfProvider:
                                        json=payload)
                 response.raise_for_status()
                 body = response.json()
+        except httpx.ConnectTimeout as exc:
+            raise ImportProblem("MODEL_CONNECT_TIMEOUT", "连接题目识别模型超时；重试时沿用原页段") from exc
+        except httpx.ReadTimeout as exc:
+            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "等待题目识别模型响应超时；同一页段连续两次超时后重试会缩小页段") from exc
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 413:
+                raise ImportProblem("MODEL_INPUT_TOO_LARGE", "题目识别页段超过模型请求大小限制；重试时将缩小页段") from exc
+            raise ImportProblem("MODEL_REQUEST_FAILED", "百炼请求失败；请检查模型、地域、配额及网络") from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise ImportProblem("MODEL_REQUEST_FAILED", "百炼请求失败；请检查模型、地域、配额及网络") from exc
         elapsed = time.monotonic() - start

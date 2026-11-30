@@ -323,6 +323,42 @@ def test_incomplete_retry_splits_core_with_one_context_page_then_requires_review
     assert checkpoint["units"][0]["last_page"] == 4
 
 
+@pytest.mark.parametrize("code,count,expected_pages", [
+    ("MODEL_REQUEST_FAILED", 0, [4]),
+    ("MODEL_RESPONSE_TIMEOUT", 1, [4]),
+    ("MODEL_RESPONSE_TIMEOUT", 2, [2, 2]),
+    ("MODEL_INPUT_TOO_LARGE", 0, [2, 2]),
+])
+def test_s2_manual_retry_shrinks_only_for_content_failure(code, count, expected_pages):
+    state = {"page_count": 4, "units": [{**plan_units(4, pages_per_unit=4, overlap=0)[0].__dict__,
+                                          "status": "pending"}],
+             "failed_unit": {"index": 0, "code": code, "response_timeout_count": count}}
+    adapted = s2_worker._adapt_incomplete_unit(state, uuid4(), str(uuid4()))
+    assert adapted == (len(expected_pages) == 2)
+    assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == expected_pages
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("connect", "MODEL_CONNECT_TIMEOUT"),
+    ("read", "MODEL_RESPONSE_TIMEOUT"),
+    ("large", "MODEL_INPUT_TOO_LARGE"),
+])
+def test_s2_provider_classifies_request_failures(failure, expected):
+    def respond(request: httpx.Request):
+        if failure == "connect":
+            raise httpx.ConnectTimeout("connect timed out", request=request)
+        if failure == "read":
+            raise httpx.ReadTimeout("response timed out", request=request)
+        return httpx.Response(413)
+
+    settings = Settings(question_import_s2_api_key="test-only",
+                        question_import_s2_base_url="https://example.invalid/compatible-mode/v1")
+    provider = QwenPdfProvider(settings=settings, transport=httpx.MockTransport(respond))
+    with pytest.raises(ImportProblem) as error:
+        provider.extract(_pdf(), page_count=1)
+    assert error.value.code == expected
+
+
 def test_s2_retry_keeps_prefetched_later_unit_artifact_slot(tmp_path, monkeypatch):
     monkeypatch.setattr(s2_worker, "_result_path", lambda _batch, _file, slot: tmp_path / f"{slot}.json")
     (tmp_path / "1.json").write_text("{}", encoding="utf-8")
@@ -851,7 +887,7 @@ def test_two_s2_page_units_call_model_concurrently_and_commit_in_page_order(db, 
     assert [item.payload["source"]["page_start"] for item in items] == [1, 3]
 
 
-def test_expired_s2_inflight_unit_retries_missing_response_and_accounts_saved_one(db, tmp_path, monkeypatch):
+def test_expired_s2_inflight_unit_waits_for_teacher_and_accounts_saved_response(db, tmp_path, monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
     batch = create_batch(db, source_mode="questions_only", files=[("questions", "one.pdf", _pdf())])
@@ -869,17 +905,19 @@ def test_expired_s2_inflight_unit_retries_missing_response_and_accounts_saved_on
     s2_worker._result_path(batch.id, batch.files[0]["file_id"], 1).write_text(json.dumps({
         "output": {}, "meta": {"usage": usage, "response_id": "saved-second"}}), encoding="utf-8")
     db.commit()
-    assert claim_s2(db) is not None
+    assert claim_s2(db) is None
     db.commit()
     db.refresh(batch)
-    assert batch.stage == "s2_processing" and batch.status == "parsing"
+    assert batch.stage == "s2_failed" and batch.status == "failed"
+    assert batch.error_code == "WORKER_TIMEOUT"
     assert batch.checkpoint["s2"].get("cost_unknown") is not True
     assert batch.checkpoint["s2"]["calls"] == 1
     assert batch.checkpoint["s2"]["estimated_cny"] == estimate_cost(usage, pdf_pages=1)
 
 
 @pytest.mark.parametrize("always_fail", [False, True])
-def test_s2_request_failure_without_response_retries_automatically(db, tmp_path, monkeypatch, always_fail):
+@pytest.mark.parametrize("failure_code", ["MODEL_REQUEST_FAILED", "MODEL_RESPONSE_TIMEOUT"])
+def test_s2_request_failure_waits_for_teacher_retry(db, tmp_path, monkeypatch, always_fail, failure_code):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_s2_parallel_units", 1)
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
@@ -903,7 +941,7 @@ def test_s2_request_failure_without_response_retries_automatically(db, tmp_path,
         def extract(self, _data, **_kwargs):
             calls.append(1)
             if always_fail or len(calls) == 1:
-                raise ImportProblem("MODEL_REQUEST_FAILED", "request timed out")
+                raise ImportProblem(failure_code, "request timed out")
             output = parse_model_output({"complete": True, "questions": [_model_question()],
                                          "unresolved_fragments": []}, plan_units(1, pages_per_unit=1, overlap=0)[0])
             return output, {"usage": {"prompt_tokens": 100, "completion_tokens": 50},
@@ -912,15 +950,23 @@ def test_s2_request_failure_without_response_retries_automatically(db, tmp_path,
     monkeypatch.setattr(s2_worker, "QwenPdfProvider", Provider)
     assert s2_worker.process_s2_one()
     db.refresh(batch)
-    assert batch.stage == "s2_queued" and batch.checkpoint["s2"].get("cost_unknown") is not True
+    assert batch.stage == "s2_failed" and batch.checkpoint["s2"].get("cost_unknown") is not True
+    assert batch.error_code == failure_code
+    if failure_code == "MODEL_RESPONSE_TIMEOUT":
+        assert batch.checkpoint["s2"]["failed_unit"]["response_timeout_count"] == 1
+    assert batch.checkpoint["s2"]["units"][0]["first_page"] == 1
+    assert batch.checkpoint["s2"]["units"][0]["last_page"] == 1
+    assert not s2_worker.process_s2_one()
+    assert len(calls) == 1
+    retry_batch(db, batch.id, operator_token="operator-test")
+    db.commit()
     assert s2_worker.process_s2_one()
     db.refresh(batch)
     if always_fail:
-        assert batch.stage == "s2_queued"
-        assert s2_worker.process_s2_one()
-        db.refresh(batch)
-        assert batch.stage == "s2_failed" and len(calls) == 3
+        assert batch.stage == "s2_failed" and len(calls) == 2
         assert batch.checkpoint["s2"]["calls"] == 0
+        if failure_code == "MODEL_RESPONSE_TIMEOUT":
+            assert batch.checkpoint["s2"]["failed_unit"]["response_timeout_count"] == 2
     else:
         assert batch.stage == "s2_completed" and len(calls) == 2
         assert batch.checkpoint["s2"]["calls"] == 1

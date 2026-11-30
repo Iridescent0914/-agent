@@ -209,7 +209,7 @@ def test_two_answer_page_units_call_model_concurrently_and_reuse_second_response
     assert [row["source_answers"][0]["page_start"] for row in state["units"]] == [1, 5]
 
 
-def test_expired_answer_inflight_unit_retries_missing_response_and_accounts_saved_one(db, tmp_path, monkeypatch):
+def test_expired_answer_inflight_unit_waits_for_teacher_and_accounts_saved_response(db, tmp_path, monkeypatch):
     _configure(monkeypatch, tmp_path)
     batch = create_batch(db, source_mode="separate", files=[
         ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf())])
@@ -230,18 +230,20 @@ def test_expired_answer_inflight_unit_retries_missing_response_and_accounts_save
         encoding="utf-8")
     batch.checkpoint = {**batch.checkpoint, "s3": {**batch.checkpoint["s3"], "separate_answers": state}}
     db.commit()
-    assert separate_service._claim(db) is not None
+    assert separate_service._claim(db) is None
     db.commit()
     db.refresh(batch)
     state = batch.checkpoint["s3"]["separate_answers"]
-    assert state["status"] == "processing" and state.get("cost_unknown") is not True
+    assert state["status"] == "failed" and state.get("cost_unknown") is not True
+    assert state["error_code"] == "WORKER_TIMEOUT"
     assert "0" not in state.get("prefetched_errors", {})
     assert state["calls"] == 1
     assert state["estimated_cny"] == separate_service.estimate_cost(usage, pdf_pages=1)
 
 
 @pytest.mark.parametrize("always_fail", [False, True])
-def test_answer_request_failure_without_response_retries_automatically(db, tmp_path, monkeypatch, always_fail):
+@pytest.mark.parametrize("failure_code", ["MODEL_REQUEST_FAILED", "MODEL_RESPONSE_TIMEOUT"])
+def test_answer_request_failure_waits_for_teacher_retry(db, tmp_path, monkeypatch, always_fail, failure_code):
     _configure(monkeypatch, tmp_path)
     batch = create_batch(db, source_mode="separate", files=[
         ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf())])
@@ -260,7 +262,7 @@ def test_answer_request_failure_without_response_retries_automatically(db, tmp_p
         def extract(self, _data, **_kwargs):
             calls.append(1)
             if always_fail or len(calls) == 1:
-                raise ImportProblem("MODEL_REQUEST_FAILED", "request timed out")
+                raise ImportProblem(failure_code, "request timed out")
             return validate_answer_output({"complete": True, "source_answers": []}, 1), {
                 "usage": {"prompt_tokens": 100, "completion_tokens": 30},
                 "response_id": "answer-retry-success", "elapsed_seconds": 1.0}
@@ -269,17 +271,23 @@ def test_answer_request_failure_without_response_retries_automatically(db, tmp_p
     assert process_separate_answers_one()
     db.refresh(batch)
     state = batch.checkpoint["s3"]["separate_answers"]
-    assert state["status"] == "queued" and state.get("cost_unknown") is not True
+    assert state["status"] == "failed" and state.get("cost_unknown") is not True
+    assert state["error_code"] == failure_code
+    if failure_code == "MODEL_RESPONSE_TIMEOUT":
+        assert state["response_timeout_streak"]["count"] == 1
+    assert state["units"][0]["first_page"] == 1 and state["units"][0]["last_page"] == 1
+    assert not process_separate_answers_one()
+    assert len(calls) == 1
+    start_separate_answers(db, batch.id, budget_cny=2, operator_token="operator-test")
+    db.commit()
     assert process_separate_answers_one()
     db.refresh(batch)
     state = batch.checkpoint["s3"]["separate_answers"]
     if always_fail:
-        assert state["status"] == "queued"
-        assert process_separate_answers_one()
-        db.refresh(batch)
-        state = batch.checkpoint["s3"]["separate_answers"]
-        assert state["status"] == "failed" and len(calls) == 3
+        assert state["status"] == "failed" and len(calls) == 2
         assert state["calls"] == 0
+        if failure_code == "MODEL_RESPONSE_TIMEOUT":
+            assert state["response_timeout_streak"]["count"] == 2
     else:
         assert state["status"] == "completed" and len(calls) == 2
         assert state["calls"] == 1
@@ -337,7 +345,7 @@ def test_answer_parallel_failure_keeps_paid_later_result_for_retry(db, tmp_path,
     db.refresh(batch)
     state = batch.checkpoint["s3"]["separate_answers"]
     assert state["status"] == "completed" and state["calls"] == 4
-    assert sorted(calls) == [2, 4, 4, 5]
+    assert sorted(calls) == [2, 2, 2, 5]
 
 
 def _candidate(batch, db, number: str, text: str):
@@ -604,7 +612,10 @@ def test_incomplete_answer_retry_splits_failed_core_and_keeps_completed_unit(
     assert process_separate_answers_one() is True
     db.refresh(batch)
     state = batch.checkpoint["s3"]["separate_answers"]
-    assert Provider.calls == [(5, 4), (2, 2), (2, 1), (1, 1)]
+    expected_calls = ([(5, 4), (2, 2), (2, 1), (1, 1)]
+                      if failure_code == "INCOMPLETE_MODEL_OUTPUT"
+                      else [(5, 4), (2, 2), (1, 1), (1, 1)])
+    assert Provider.calls == expected_calls
     assert state["status"] == "completed" and state["calls"] == 4
     assert batch.checkpoint["s3"]["source_answer_reconciliation"]["source_answer_count"] == 0
 
@@ -710,13 +721,48 @@ def test_single_page_answer_retry_extends_context_or_requires_review(tmp_path, m
     assert state["recovery_history"][-1]["action"] == "extend_context"
 
     state["error_code"] = "MODEL_OUTPUT_TRUNCATED"
-    with pytest.raises(ImportProblem) as truncated:
-        _adapt_incomplete_answer_unit(state, batch_id, file_id)
-    assert truncated.value.code == "S3_ANSWER_REVIEW_REQUIRED"
-    assert state["units"][0]["last_page"] == 4
+    _adapt_incomplete_answer_unit(state, batch_id, file_id)
+    assert state["units"][0]["last_page"] == 1
+    assert state["recovery_history"][-1]["action"] == "remove_context"
 
     state["error_code"] = "INCOMPLETE_MODEL_OUTPUT"
     state["units"][0]["last_page"] = 5
     with pytest.raises(ImportProblem) as no_more_pages:
         _adapt_incomplete_answer_unit(state, batch_id, file_id)
     assert no_more_pages.value.code == "S3_ANSWER_REVIEW_REQUIRED"
+
+
+@pytest.mark.parametrize("code,count,expected_pages", [
+    ("MODEL_REQUEST_FAILED", 0, [4]),
+    ("MODEL_RESPONSE_TIMEOUT", 1, [4]),
+    ("MODEL_RESPONSE_TIMEOUT", 2, [2, 2]),
+    ("MODEL_INPUT_TOO_LARGE", 0, [2, 2]),
+])
+def test_answer_manual_retry_shrinks_only_for_content_failure(tmp_path, monkeypatch, code, count, expected_pages):
+    _configure(monkeypatch, tmp_path)
+    state = {"error_code": code, "failed_unit_index": 0, "page_count": 4,
+             "response_timeout_streak": {"count": count},
+             "units": [{**PageUnit(0, 1, 4, 1, 4).__dict__, "status": "pending"}]}
+    _adapt_incomplete_answer_unit(state, uuid.uuid4(), str(uuid.uuid4()))
+    assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == expected_pages
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("connect", "MODEL_CONNECT_TIMEOUT"),
+    ("read", "MODEL_RESPONSE_TIMEOUT"),
+    ("large", "MODEL_INPUT_TOO_LARGE"),
+])
+def test_answer_provider_classifies_request_failures(tmp_path, monkeypatch, failure, expected):
+    _configure(monkeypatch, tmp_path)
+
+    def respond(request: httpx.Request):
+        if failure == "connect":
+            raise httpx.ConnectTimeout("connect timed out", request=request)
+        if failure == "read":
+            raise httpx.ReadTimeout("response timed out", request=request)
+        return httpx.Response(413)
+
+    provider = QwenSeparateAnswerProvider(transport=httpx.MockTransport(respond))
+    with pytest.raises(ImportProblem) as error:
+        provider.extract(_pdf(), page_count=1, core_page_count=1)
+    assert error.value.code == expected

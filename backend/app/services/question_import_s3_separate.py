@@ -123,6 +123,14 @@ class QwenSeparateAnswerProvider:
                                        json=payload)
                 response.raise_for_status()
                 body = response.json()
+        except httpx.ConnectTimeout as exc:
+            raise ImportProblem("MODEL_CONNECT_TIMEOUT", "连接答案识别模型超时；重试时沿用原页段") from exc
+        except httpx.ReadTimeout as exc:
+            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "等待答案识别模型响应超时；同一页段连续两次超时后重试会缩小页段") from exc
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 413:
+                raise ImportProblem("MODEL_INPUT_TOO_LARGE", "答案识别页段超过模型请求大小限制；重试时将缩小页段") from exc
+            raise ImportProblem("MODEL_REQUEST_FAILED", "答案文件模型请求失败") from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise ImportProblem("MODEL_REQUEST_FAILED", "答案文件模型请求失败") from exc
         elapsed = time.monotonic() - start
@@ -215,7 +223,11 @@ def _recover_answer_prefix(state: dict, unit: dict, artifact: Path) -> bool:
 
 
 def _adapt_incomplete_answer_unit(state: dict, batch_id: uuid.UUID, file_id: str) -> None:
-    if state.get("error_code") not in {"INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED"}:
+    code = state.get("error_code")
+    shrink = code in {"INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"}
+    shrink = shrink or (code == "MODEL_RESPONSE_TIMEOUT"
+                        and (state.get("response_timeout_streak") or {}).get("count", 0) >= 2)
+    if not shrink:
         return
     index = state.get("failed_unit_index")
     units = state.get("units") or []
@@ -234,7 +246,8 @@ def _adapt_incomplete_answer_unit(state: dict, batch_id: uuid.UUID, file_id: str
     core_count = unit["core_last_page"] - unit["core_first_page"] + 1
     if core_count > 1:
         midpoint = unit["core_first_page"] + (core_count - 1) // 2
-        context = max(2, unit["last_page"] - unit["core_last_page"])
+        context = (max(2, unit["last_page"] - unit["core_last_page"])
+                   if code == "INCOMPLETE_MODEL_OUTPUT" else 0)
         first = {**unit, "core_last_page": midpoint,
                  "last_page": min(page_count, midpoint + context)}
         second_slot = f"{_artifact_slot(unit)}-split-{len(state.get('recovery_history') or []) + 1}"
@@ -245,9 +258,13 @@ def _adapt_incomplete_answer_unit(state: dict, batch_id: uuid.UUID, file_id: str
         for position in range(index + 2, len(units)):
             units[position]["index"] = position
         action = "split_core"
-    elif state["error_code"] == "MODEL_OUTPUT_TRUNCATED":
-        raise ImportProblem("S3_ANSWER_REVIEW_REQUIRED",
-                            f"答案文件第 {unit['first_page']} 页输出过长；请拆分原文件或联系管理员调整回答上限")
+    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE", "MODEL_RESPONSE_TIMEOUT"}:
+        if unit["last_page"] > unit["core_last_page"]:
+            unit["last_page"] = unit["core_last_page"]
+            action = "remove_context"
+        else:
+            raise ImportProblem("S3_ANSWER_REVIEW_REQUIRED",
+                                f"答案文件第 {unit['first_page']} 页内容过多，无法继续缩小页段；请拆分原文件")
     elif unit["last_page"] < page_count:
         unit["last_page"] = min(page_count, unit["last_page"] + 2)
         action = "extend_context"
@@ -396,27 +413,21 @@ def _claim(db: Session) -> tuple[uuid.UUID, str] | None:
         if state.get("status") == "processing" and state.get("inflight_units"):
             units = state.get("units") or []
             file_id = state.get("source_file_id")
-            retry_counts = dict(state.get("request_retry_counts") or {})
-            exhausted = False
             for index in state["inflight_units"]:
                 if index < len(units) and units[index]["status"] != "completed":
                     saved = file_id and _account_saved_inflight_answer(
                         state, batch.id, file_id, units[index])
                     if not saved:
-                        key = str(index)
-                        retry_counts[key] = int(retry_counts.get(key) or 0) + 1
-                        exhausted = exhausted or retry_counts[key] >= get_settings().question_import_max_attempts
                         (state.get("prefetched_errors") or {}).pop(str(_artifact_slot(units[index])), None)
-            state["request_retry_counts"] = retry_counts
-            if exhausted:
-                state.update({"status": "failed", "error_code": "WORKER_TIMEOUT",
-                              "error_message": "答案页段识别多次中断，已保留完成的页段；可重试"})
-                state.pop("worker_token", None)
-                state.pop("lease_until", None)
-                s3["separate_answers"] = state
-                checkpoint["s3"] = s3
-                batch.checkpoint = checkpoint
-                continue
+        if state.get("status") == "processing":
+            state.update({"status": "failed", "error_code": "WORKER_TIMEOUT",
+                          "error_message": "答案页段识别任务中断，已保留完成的页段；请点击重试"})
+            state.pop("worker_token", None)
+            state.pop("lease_until", None)
+            s3["separate_answers"] = state
+            checkpoint["s3"] = s3
+            batch.checkpoint = checkpoint
+            continue
         token = str(uuid.uuid4())
         state.update({"status": "processing", "worker_token": token,
                       "lease_until": (current + timedelta(seconds=max(600, int(get_settings().question_import_s2_timeout_seconds) + 120))).isoformat()})
@@ -636,7 +647,7 @@ def process_separate_answers_one() -> bool:
                           "elapsed_seconds": meta.get("elapsed_seconds")})
         state["inflight_units"] = [index for index in state.get("inflight_units") or []
                                    if index != current_index]
-        state.setdefault("request_retry_counts", {}).pop(str(current_index), None)
+        state.pop("response_timeout_streak", None)
         response_key = str(meta.get("response_id") or hashlib.sha256(artifact.read_bytes()).hexdigest())
         if not prefetched and response_key not in (state.get("accounted_response_keys") or []):
             state["calls"] = int(state["calls"]) + 1
@@ -685,23 +696,25 @@ def process_separate_answers_one() -> bool:
                                         state["estimated_cny"] = round(float(state.get("estimated_cny") or 0) + cost, 6)
                         except (OSError, KeyError, TypeError, ValueError):
                             pass
-                        retryable = (isinstance(exc, ImportProblem) and exc.code == "MODEL_REQUEST_FAILED"
-                                     and not artifact.is_file())
-                        if retryable:
-                            counts = state.setdefault("request_retry_counts", {})
-                            key = str(current_index)
-                            counts[key] = int(counts.get(key) or 0) + 1
-                            (state.get("prefetched_errors") or {}).pop(str(_artifact_slot(state["units"][current_index])), None)
-                            retryable = counts[key] < get_settings().question_import_max_attempts
+                    if isinstance(exc, ImportProblem) and exc.code == "MODEL_RESPONSE_TIMEOUT" and current_index is not None:
+                        failed_unit = state["units"][current_index]
+                        prior = state.get("response_timeout_streak") or {}
+                        same_unit = (prior.get("artifact_slot") == _artifact_slot(failed_unit)
+                                     and prior.get("first_page") == failed_unit["first_page"]
+                                     and prior.get("last_page") == failed_unit["last_page"])
+                        state["response_timeout_streak"] = {
+                            "artifact_slot": _artifact_slot(failed_unit),
+                            "first_page": failed_unit["first_page"],
+                            "last_page": failed_unit["last_page"],
+                            "count": int(prior.get("count") or 0) + 1 if same_unit else 1,
+                        }
                     else:
-                        retryable = False
-                    state["status"] = "queued" if retryable else (
+                        state.pop("response_timeout_streak", None)
+                    state["status"] = (
                         "paused" if isinstance(exc, ImportProblem) and exc.code in {
                             "S3_ANSWER_BUDGET", "S3_ANSWER_CALL_LIMIT"} else "failed")
-                    state["error_code"] = None if retryable else (
-                        exc.code if isinstance(exc, ImportProblem) else "S3_ANSWER_FAILED")
-                    state["error_message"] = None if retryable else (
-                        str(exc) if isinstance(exc, ImportProblem) else "答案识别失败；请检查日志")
+                    state["error_code"] = exc.code if isinstance(exc, ImportProblem) else "S3_ANSWER_FAILED"
+                    state["error_message"] = str(exc) if isinstance(exc, ImportProblem) else "答案识别失败；请检查日志"
                     state["failed_unit_index"] = current_index
                     state.pop("worker_token", None)
                     state.pop("lease_until", None)
