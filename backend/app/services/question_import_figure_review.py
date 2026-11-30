@@ -12,7 +12,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import QuestionImportBatch, QuestionImportItem
-from app.services.question_import import OWNER_SCOPE, ImportProblem, active_candidate
+from app.services.question_import import (
+    OWNER_SCOPE, ImportProblem, active_candidate, require_unexpired_import_batch,
+)
 
 
 def figure_text_signature(payload: dict[str, Any]) -> str:
@@ -41,6 +43,7 @@ def set_figure_text_confirmation(db: Session, batch_id: uuid.UUID, item_id: uuid
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    require_unexpired_import_batch(batch)
     if batch.status != "review_pending" or batch.stage != "s2_completed":
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不可确认题图", 409)
     item = db.scalar(select(QuestionImportItem).where(

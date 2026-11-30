@@ -22,7 +22,10 @@ from app.models import (
 from app.schemas.question_import_s6 import S6CommitRequest, S6PreflightRequest
 from app.schemas.questions import QuestionReviewRequest
 from app.services.knowledge_catalog import formal_question_literacy
-from app.services.question_import import ImportProblem, OWNER_SCOPE, content_fingerprint
+from app.services.question_import import (
+    ImportProblem, OWNER_SCOPE, content_fingerprint, import_batch_expired,
+    require_unexpired_import_batch,
+)
 from app.services.question_import import _purge_files
 from app.services.question_import_s3_images import discard_unmatched_images, image_bytes
 from app.services.question_import_s3_review import list_review_issues
@@ -174,6 +177,7 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
         return {**prior.result, "replayed": True,
                 **try_auto_complete_import_batch(db, batch_id)}
 
+    require_unexpired_import_batch(batch)
     ids = [row.item_id for row in request.items]
     locked = {item.id: item for item in db.scalars(select(QuestionImportItem).where(
         QuestionImportItem.batch_id == batch_id, QuestionImportItem.id.in_(ids),
@@ -253,6 +257,7 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
                   "count": len(saved), "items": saved, "replayed": False}
         db.add(QuestionImportCommit(batch_id=batch_id, operation_id=request.operation_id,
                                     request_signature=signature, result=result))
+        require_unexpired_import_batch(batch)
         db.commit()
     except Exception:
         db.rollback()
@@ -277,6 +282,10 @@ def complete_import_batch(db: Session, batch_id: uuid.UUID, *, automatic: bool =
             return None
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不能完成", 409)
     if batch.status == "review_pending":
+        if import_batch_expired(batch):
+            if automatic:
+                return None
+            require_unexpired_import_batch(batch)
         if automatic and not _has_formal_question(db, batch_id):
             return None
         s3 = (batch.checkpoint or {}).get("s3") or {}

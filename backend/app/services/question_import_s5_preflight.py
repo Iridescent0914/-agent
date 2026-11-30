@@ -13,7 +13,7 @@ from app.schemas.question_import_s5 import S5PreflightRequest, S5PreflightSelect
 from app.services.answer_units import _expected_coordinates, _prefix_subquestion_markers
 from app.services.knowledge_catalog import CATALOG_PATH
 from app.services.profile_evidence import PROFILE_QUESTION_TYPES
-from app.services.question_import import active_candidate, get_batch
+from app.services.question_import import active_candidate, get_batch, import_batch_expired
 from app.services.question_import_s3_images import _asset_path, list_images
 from app.services.question_import_s3_labels import _allowed_kps
 from app.services.question_import_figure_review import figure_text_confirmed
@@ -229,6 +229,8 @@ def _evaluate(ctx: dict[str, Any], selection: S5PreflightSelection) -> dict[str,
     warnings: list[dict[str, str]] = []
     batch = ctx["batch"]
     s3 = (batch.checkpoint or {}).get("s3") or {}
+    if import_batch_expired(batch):
+        blockers.append(_problem("FILE_EXPIRED", "批次临时文件已过期，请重新上传"))
     if (batch.status != "review_pending" or batch.stage != "s2_completed"
             or (s3.get("global_dedupe") or {}).get("status") != "completed"
             or (batch.source_mode == "separate" and

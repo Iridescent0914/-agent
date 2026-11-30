@@ -122,6 +122,20 @@ def test_library_only_allows_missing_answer_and_preflight_is_read_only(db):
     assert summary["ready_for_pool_confirmation"] == 0
 
 
+def test_expired_batch_without_images_cannot_pass_s5_review(db):
+    batch, item, _ = _case(db)
+    batch.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db.flush()
+
+    result = preflight_import(db, batch.id, _request(item))
+    assert "FILE_EXPIRED" in _codes(result)
+    with pytest.raises(ImportProblem) as error:
+        decide_item(db, batch.id, item.id, S5ItemDecisionRequest(
+            expected_revision=item.revision, decision="approved", route="library_only"))
+    assert error.value.code == "FILE_EXPIRED"
+    assert item.revision == 1
+
+
 def test_direct_pool_reuses_answer_review_rules_without_confirming(db):
     batch, item, _ = _case(db)
     item.payload = {**item.payload, "selected_answer_id": "a1", "answer_match_status": "matched",

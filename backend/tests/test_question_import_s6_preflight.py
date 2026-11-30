@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,7 +16,7 @@ from app.services.question_fingerprint_v2 import catalog_content_key, fingerprin
 from app.services.question_import_s4_exact import _candidate_key
 from app.services.question_import_s4_review import decide_catalog_match, run_catalog_review
 from app.services.question_import_s5_review import decide_item, read_item_reviews
-from app.services.question_import_s6_commit import commit_import
+from app.services.question_import_s6_commit import commit_import, complete_import_batch
 from app.services.question_import import ImportProblem
 from app.services.question_import_s6_preflight import preflight_commit
 from tests.test_question_import_s5_preflight import _case, _second_item, db
@@ -74,6 +75,27 @@ def test_new_catalog_exact_match_blocks_after_s5_approval(db):
         _selection(item, saved["question_event_id"])]))
     assert "EXACT_DUPLICATE" in _codes(result["items"][0])
     assert result["summary"]["blocked"] == 1
+
+
+def test_expired_batch_without_images_cannot_commit_or_complete(db):
+    batch, item, _ = _case(db)
+    approval = decide_item(db, batch.id, item.id, S5ItemDecisionRequest(
+        expected_revision=item.revision, decision="approved", route="library_only"))
+    selection = _selection(item, approval["question_event_id"])
+    batch.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db.flush()
+
+    result = preflight_commit(db, batch.id, S6PreflightRequest(items=[selection]))
+    assert "FILE_EXPIRED" in _codes(result["items"][0])
+    with pytest.raises(ImportProblem) as error:
+        commit_import(db, batch.id, S6CommitRequest(
+            operation_id=uuid.uuid4(), items=[selection]))
+    assert error.value.code == "FILE_EXPIRED"
+    assert not db.scalar(select(Question).where(Question.import_item_id == item.id))
+    with pytest.raises(ImportProblem) as error:
+        complete_import_batch(db, batch.id)
+    assert error.value.code == "FILE_EXPIRED"
+    assert complete_import_batch(db, batch.id, automatic=True) is None
 
 
 def test_new_near_match_blocks_commit_until_s4_decision_and_s5_reapproval(db):

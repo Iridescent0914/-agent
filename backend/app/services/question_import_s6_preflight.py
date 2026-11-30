@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Question
 from app.schemas.question_import_s6 import S6PreflightRequest
+from app.services.question_import import import_batch_expired
 from app.services.question_import_s4_near import catalog_near_matches
 from app.services.question_import_s5_preflight import _context
 from app.services.question_import_s5_review import read_item_reviews
@@ -36,12 +37,15 @@ def preflight_commit(db: Session, batch_id: uuid.UUID,
             fingerprints.setdefault(match["fingerprint"], []).append(str(selection.item_id))
 
     rows: list[dict[str, Any]] = []
+    expired = import_batch_expired(ctx["batch"])
     for selection in request.items:
         item = ctx["item_by_id"].get(selection.item_id)
         review = reviews.get(str(selection.item_id))
         match = exact.get(str(selection.item_id))
         blockers: list[dict[str, str]] = []
         warnings: list[dict[str, str]] = []
+        if expired:
+            blockers.append(_problem("FILE_EXPIRED", "批次临时文件已过期，请重新上传"))
         if item is None or match is None:
             blockers.append(_problem("CANDIDATE_UNAVAILABLE", "候选题不存在或不可提交"))
         elif item.revision != selection.expected_revision:

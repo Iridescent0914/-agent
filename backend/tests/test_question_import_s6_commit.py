@@ -124,6 +124,25 @@ def test_one_blocked_selection_prevents_every_question_write(db):
     assert not db.scalar(select(QuestionImportCommit).where(QuestionImportCommit.batch_id == batch.id))
 
 
+def test_expiry_during_commit_rolls_back_formal_question(db, monkeypatch):
+    batch, item, _ = _case(db)
+    approval = _approve(db, batch, item)
+    request = _request([(item, approval)])
+    db.commit()
+
+    def expire_before_write(_db, _batch_id, _item, _created):
+        batch.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        return []
+
+    monkeypatch.setattr("app.services.question_import_s6_commit._copy_assets", expire_before_write)
+    with pytest.raises(ImportProblem) as error:
+        commit_import(db, batch.id, request)
+    assert error.value.code == "FILE_EXPIRED"
+    assert not db.scalar(select(Question).where(Question.import_item_id == item.id))
+    assert not db.scalar(select(QuestionImportCommit).where(
+        QuestionImportCommit.batch_id == batch.id))
+
+
 def test_formal_image_is_copied_out_of_temporary_import_dir(db, tmp_path, monkeypatch):
     batch, item, check = _case(db)
     image = _attach_image(db, batch, item, check, tmp_path, monkeypatch)

@@ -298,6 +298,15 @@ def get_batch(db: Session, batch_id: uuid.UUID) -> QuestionImportBatch:
     return batch
 
 
+def import_batch_expired(batch: QuestionImportBatch) -> bool:
+    return batch.files_purged_at is not None or batch.expires_at <= datetime.now(timezone.utc)
+
+
+def require_unexpired_import_batch(batch: QuestionImportBatch) -> None:
+    if import_batch_expired(batch):
+        raise ImportProblem("FILE_EXPIRED", "临时文件已过期，请重新上传", 409)
+
+
 def cancel_batch(db: Session, batch_id: uuid.UUID) -> QuestionImportBatch:
     batch = db.scalar(select(QuestionImportBatch).where(
         QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE,

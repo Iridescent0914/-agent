@@ -20,7 +20,9 @@ from app.schemas.question_import_s5 import (
     S5IssueDecisionRequest, S5ItemDecisionRequest,
     S5PreflightSelection,
 )
-from app.services.question_import import ImportProblem, OWNER_SCOPE, active_candidate
+from app.services.question_import import (
+    ImportProblem, OWNER_SCOPE, active_candidate, require_unexpired_import_batch,
+)
 from app.services.question_import_s3 import linked_source_answer_item, source_answer_identity
 from app.services.question_import_s3_review import list_review_issues
 from app.services.question_import_s5_preflight import _context, _evaluate
@@ -87,6 +89,7 @@ def _locked_batch_item(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    require_unexpired_import_batch(batch)
     if batch.status != "review_pending" or batch.stage != "s2_completed":
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不可审核", 409)
     item = db.scalar(select(QuestionImportItem).where(
@@ -171,6 +174,7 @@ def decide_items_bulk(db: Session, batch_id: uuid.UUID,
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    require_unexpired_import_batch(batch)
     if batch.status != "review_pending" or batch.stage != "s2_completed":
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不可审核", 409)
     selected_ids = {row.item_id for row in request.items}
@@ -226,6 +230,7 @@ def revoke_bulk_decision(db: Session, batch_id: uuid.UUID,
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    require_unexpired_import_batch(batch)
     if batch.status != "review_pending" or batch.stage != "s2_completed":
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不可撤回审核", 409)
     selected_ids = {row.item_id for row in request.items}
@@ -341,6 +346,7 @@ def decide_issue(db: Session, batch_id: uuid.UUID,
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    require_unexpired_import_batch(batch)
     if batch.status != "review_pending":
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不可处理问题", 409)
     issue = next((row for row in list_review_issues(db, batch_id)

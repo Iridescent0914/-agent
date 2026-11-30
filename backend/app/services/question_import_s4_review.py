@@ -16,7 +16,9 @@ from app.models import (
     QuestionImportCatalogMatch, QuestionImportItem,
 )
 from app.services.question_fingerprint_v2 import catalog_content_key, fingerprint, normalized_text
-from app.services.question_import import OWNER_SCOPE, ImportProblem, active_candidate, get_batch
+from app.services.question_import import (
+    OWNER_SCOPE, ImportProblem, active_candidate, get_batch, require_unexpired_import_batch,
+)
 from app.services.question_import_s4_exact import _candidate_key
 from app.services.question_import_s4_near import (
     NEAR_REVIEW_MIN_SIMILARITY,
@@ -82,6 +84,7 @@ def run_catalog_review(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    require_unexpired_import_batch(batch)
     if batch.status != "review_pending" or batch.stage != "s2_completed":
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不可检查题库重复", 409)
     result = catalog_near_matches(db, batch_id)
@@ -266,6 +269,7 @@ def decide_catalog_match(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    require_unexpired_import_batch(batch)
     if batch.status != "review_pending":
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不可作查重决定", 409)
     item = db.scalar(select(QuestionImportItem).where(

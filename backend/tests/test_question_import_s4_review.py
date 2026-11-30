@@ -103,6 +103,26 @@ def test_numeric_variant_remains_near_when_old_stem_embeds_choices(db):
                for match in result["results"][0]["near_matches"])
 
 
+def test_expired_batch_cannot_save_catalog_review_or_decision(db):
+    batch_id, item, question = _scenario(
+        db, candidate_text="计算 1+2 米，结果是多少？",
+        catalog_text="计算 1+2 米，结果是多少？")
+    review = run_catalog_review(db, batch_id)
+    match = next(row for row in review["items"][0]["matches"]
+                 if row["question_id"] == str(question.id))
+    batch = db.get(QuestionImportBatch, batch_id)
+    batch.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db.flush()
+
+    with pytest.raises(ImportProblem) as check_error:
+        run_catalog_review(db, batch_id)
+    assert check_error.value.code == "FILE_EXPIRED"
+    with pytest.raises(ImportProblem) as decision_error:
+        decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
+                             expected_revision=item.revision, decision="skip_existing", reason=None)
+    assert decision_error.value.code == "FILE_EXPIRED"
+
+
 def test_exact_decision_is_saved_and_content_change_invalidates_it(db):
     batch_id, item, question = _scenario(db, candidate_text="计算 1+2 米，结果是多少？",
                                          catalog_text="计算 1+2 米，结果是多少？")
