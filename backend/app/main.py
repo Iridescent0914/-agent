@@ -19,7 +19,8 @@ from app.services.maintenance import (
     seconds_until_next_business_midnight,
 )
 from app.services.question_import import ImportProblem
-from app.services.question_import_worker import process_post_s2_one, process_pre_dedupe_one
+from app.services.question_import_worker import process_file_validation_one, process_post_s2_one
+from app.services.question_import_s2_worker import process_s2_one
 from app.services.assessment import AssessmentProblem
 from app.services.assessment_worker import process_one as process_assessment
 from app.services.vision_page_worker import process_one as process_vision_page
@@ -88,7 +89,8 @@ async def _vision_page_loop(stop: asyncio.Event) -> None:
 async def lifespan(_: FastAPI):
     stop = asyncio.Event()
     task = asyncio.create_task(_maintenance_loop(stop))
-    import_pre_task = asyncio.create_task(_question_import_loop(stop, process_pre_dedupe_one, "S1/S2"))
+    import_file_task = asyncio.create_task(_question_import_loop(stop, process_file_validation_one, "S1"))
+    import_s2_task = asyncio.create_task(_question_import_loop(stop, process_s2_one, "S2"))
     import_post_task = asyncio.create_task(_question_import_loop(stop, process_post_s2_one, "S3"))
     assessment_task = asyncio.create_task(_assessment_loop(stop))
     vision_task = asyncio.create_task(_vision_page_loop(stop))
@@ -97,7 +99,8 @@ async def lifespan(_: FastAPI):
     finally:
         stop.set()
         await task
-        await import_pre_task
+        await import_file_task
+        await import_s2_task
         await import_post_task
         await assessment_task
         await vision_task

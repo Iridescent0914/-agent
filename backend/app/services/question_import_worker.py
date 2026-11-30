@@ -113,14 +113,13 @@ def _validate_saved_file(batch_id: uuid.UUID, item: dict) -> dict:
     return {"file_id": item["file_id"], "sha256": digest.hexdigest()}
 
 
-def process_pre_dedupe_one() -> bool:
-    """Run file validation or S2 extraction in the S1/S2 lane."""
+def process_file_validation_one() -> bool:
+    """Validate one saved file batch without waiting for S2 model calls."""
     with SessionLocal() as db:
         claimed = claim_one(db)
         db.commit()
     if claimed is None:
-        from app.services.question_import_s2_worker import process_s2_one
-        return process_s2_one()
+        return False
     batch_id, token = claimed
     try:
         with SessionLocal() as db:
