@@ -1,4 +1,4 @@
-"""Restart-safe import worker for S1 validation and explicit S2 extraction."""
+"""Restart-safe import workers for validation, extraction, and review stages."""
 
 from __future__ import annotations
 
@@ -113,28 +113,14 @@ def _validate_saved_file(batch_id: uuid.UUID, item: dict) -> dict:
     return {"file_id": item["file_id"], "sha256": digest.hexdigest()}
 
 
-def process_one() -> bool:
+def process_pre_dedupe_one() -> bool:
+    """Run file validation or S2 extraction in the S1/S2 lane."""
     with SessionLocal() as db:
         claimed = claim_one(db)
         db.commit()
     if claimed is None:
         from app.services.question_import_s2_worker import process_s2_one
-        if process_s2_one():
-            return True
-        from app.services.question_import_s3_global import process_global_dedupe_one
-        if process_global_dedupe_one():
-            return True
-        from app.services.question_import_s3_separate import process_separate_answers_one
-        if process_separate_answers_one():
-            return True
-        from app.services.question_import_s3_answer_match import process_answer_matching_one
-        if process_answer_matching_one():
-            return True
-        from app.services.question_import_s3_answer_generation import process_answer_generation_one
-        if process_answer_generation_one():
-            return True
-        from app.services.question_import_s3_labels import process_labels_one
-        return process_labels_one()
+        return process_s2_one()
     batch_id, token = claimed
     try:
         with SessionLocal() as db:
@@ -189,3 +175,21 @@ def process_one() -> bool:
                 row.lease_until = None
                 db.commit()
     return True
+
+
+def process_post_s2_one() -> bool:
+    """Run one S3 task independently of an in-flight S2 extraction."""
+    from app.services.question_import_s3_global import process_global_dedupe_one
+    if process_global_dedupe_one():
+        return True
+    from app.services.question_import_s3_separate import process_separate_answers_one
+    if process_separate_answers_one():
+        return True
+    from app.services.question_import_s3_answer_match import process_answer_matching_one
+    if process_answer_matching_one():
+        return True
+    from app.services.question_import_s3_answer_generation import process_answer_generation_one
+    if process_answer_generation_one():
+        return True
+    from app.services.question_import_s3_labels import process_labels_one
+    return process_labels_one()

@@ -180,18 +180,9 @@ def test_completed_s2_queues_automatic_whole_batch_dedup(db, tmp_path, monkeypat
     assert s3_global.process_global_dedupe_one() is False
 
 
-def test_import_worker_runs_automatic_dedup_after_s2(db, monkeypatch):
-    connection = db.get_bind()
-
-    def session_factory():
-        return Session(bind=connection, expire_on_commit=False,
-                       join_transaction_mode="create_savepoint")
-
-    monkeypatch.setattr(import_worker, "SessionLocal", session_factory)
-    monkeypatch.setattr(import_worker, "claim_one", lambda _db: None)
-    monkeypatch.setattr(s2_worker, "process_s2_one", lambda: False)
+def test_post_s2_worker_runs_automatic_dedup(monkeypatch):
     monkeypatch.setattr(s3_global, "process_global_dedupe_one", lambda: True)
-    assert import_worker.process_one() is True
+    assert import_worker.process_post_s2_one() is True
 
 
 def test_combined_pdf_one_pass_returns_separate_source_answers():

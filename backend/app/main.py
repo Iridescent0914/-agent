@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager, suppress
+from typing import Callable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -18,7 +19,7 @@ from app.services.maintenance import (
     seconds_until_next_business_midnight,
 )
 from app.services.question_import import ImportProblem
-from app.services.question_import_worker import process_one as process_question_import
+from app.services.question_import_worker import process_post_s2_one, process_pre_dedupe_one
 from app.services.assessment import AssessmentProblem
 from app.services.assessment_worker import process_one as process_assessment
 from app.services.vision_page_worker import process_one as process_vision_page
@@ -49,13 +50,13 @@ async def _maintenance_loop(stop: asyncio.Event) -> None:
             )
 
 
-async def _question_import_loop(stop: asyncio.Event) -> None:
+async def _question_import_loop(stop: asyncio.Event, process: Callable[[], bool], lane: str) -> None:
     while not stop.is_set():
         try:
-            while not stop.is_set() and await asyncio.to_thread(process_question_import):
+            while not stop.is_set() and await asyncio.to_thread(process):
                 pass
         except Exception:
-            logger.exception("question import worker failed")
+            logger.exception("question import %s worker failed", lane)
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=max(settings.question_import_worker_interval_seconds, 5))
 
@@ -87,7 +88,8 @@ async def _vision_page_loop(stop: asyncio.Event) -> None:
 async def lifespan(_: FastAPI):
     stop = asyncio.Event()
     task = asyncio.create_task(_maintenance_loop(stop))
-    import_task = asyncio.create_task(_question_import_loop(stop))
+    import_pre_task = asyncio.create_task(_question_import_loop(stop, process_pre_dedupe_one, "S1/S2"))
+    import_post_task = asyncio.create_task(_question_import_loop(stop, process_post_s2_one, "S3"))
     assessment_task = asyncio.create_task(_assessment_loop(stop))
     vision_task = asyncio.create_task(_vision_page_loop(stop))
     try:
@@ -95,7 +97,8 @@ async def lifespan(_: FastAPI):
     finally:
         stop.set()
         await task
-        await import_task
+        await import_pre_task
+        await import_post_task
         await assessment_task
         await vision_task
 
