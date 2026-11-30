@@ -13,7 +13,7 @@ export function QuestionImportHelp() {
       <Typography.Title level={5}>操作说明</Typography.Title>
       <ol style={{ paddingLeft: 22, lineHeight: 1.8 }}>
         <li>选择“只有题目”“题答同文件”或“题答分文件”，上传 PDF 或 DOCX。分文件时分别选择题目文件和答案文件。</li>
-        <li>点击“开始题目识别”。系统按页段识别、整批去重，并在有答案资料时提取和关联答案。出现“继续”或“重试”按钮时，按页面提示操作。</li>
+        <li>填写页面上方的模型任务操作口令和单批估算费用停机阈值，再点击“开始题目识别”。系统按页段识别、整批去重，并在有答案资料时提取和关联答案。出现“继续”或“重试”按钮时，按页面提示操作。</li>
         <li>打开“查看候选与页段”，对照原文件核对题目、题图和答案。无答案题可手填答案，也可在资料答案关联完成后生成参考答案；模型生成的内容须由教师核对。按需生成标签建议。</li>
         <li>检查题库重复项，处理未关联的答案或题图，再逐题或整批确认审核意向。通过正式提交预检后，点击“正式提交已审核题”入库。</li>
         <li>所有应入库题目提交且其余处理条件满足后，任务自动变为“已完成”。若只入库了一部分，决定不再继续时点击“结束（部分入库）”。</li>
@@ -43,6 +43,34 @@ export function QuestionImportHelp() {
         {
           key: 'answers', label: '有资料答案的文件，还能为无答案题生成答案吗？',
           children: <Typography.Paragraph>可以。题答同文件和题答分文件在资料答案提取、关联完成后，也能为仍无答案的题目生成参考答案。请先核对尚未关联的资料答案，避免重复生成；生成结果仍须教师核对。</Typography.Paragraph>,
+        },
+        {
+          key: 'duplicate-upload', label: '上传后没有新任务，而是跳回原任务？',
+          children: <Typography.Paragraph>如果文件场景和内容与一个仍有效的批次相同，系统会直接定位原批次，避免重复识别。上传成功提示中会写明“未重复创建”。</Typography.Paragraph>,
+        },
+        {
+          key: 'retry', label: '识别、配对、答案生成或标签建议失败了怎么办？',
+          children: <Typography.Paragraph>在对应任务行点击“重试”或“继续”，无需查询模型费用账单。已经完成的页段或分组通常会保留；如果页面提示内容过大，请按提示缩小页段或拆分文件。临时文件到期后无法继续使用原任务，须重新上传。</Typography.Paragraph>,
+        },
+        {
+          key: 'budget', label: '提示预算不足，应该怎么继续？',
+          children: <Typography.Paragraph>在页面上方提高“单批估算费用停机阈值”，再点击当前步骤的“继续”或“增加预算”按钮。已经完成的处理结果会保留；继续调用模型仍可能产生费用。</Typography.Paragraph>,
+        },
+        {
+          key: 'unassigned', label: '有待认领答案或未匹配题图，怎么处理？',
+          children: <Typography.Paragraph>在“查看候选与页段”中打开“问题处理清单”，对照原页将答案认领给对应题目，并记录其他问题的处理决定。未匹配的题图可在“无法匹配到题目的图片”中关联到题目；确认无须保留后可删除剩余临时图片。</Typography.Paragraph>,
+        },
+        {
+          key: 'catalog', label: '题库查重发现相同题，或提示查重结果已失效？',
+          children: <Typography.Paragraph>精确重复题只能跳过已有题；相似题需核对题目、答案与题图，再决定跳过、保留独立变式或判为无关。修改候选题、题图或题库内容变化后，旧查重决定可能失效，请重新点击“检查题库重复”。</Typography.Paragraph>,
+        },
+        {
+          key: 'route', label: '“仅题目入库”和“题目与答案直接入池”有什么区别？',
+          children: <Typography.Paragraph>“仅题目入库”先把题目加入正式题库，答案可以后续再审核；“题目与答案直接入池”还要求教师逐项核对可用于判分的答案。两种路径都须先通过预检，再点击“正式提交已审核题”；直接入池的题目在正式提交后才进入自动组卷池。</Typography.Paragraph>,
+        },
+        {
+          key: 'completion', label: '已经正式提交题目，为什么任务还未显示“已完成”？',
+          children: <Typography.Paragraph>正式提交可以分批进行。若还有待审题、已审核但未提交的题，或问题清单和题图尚待处理，任务会继续保留。全部处理完成且满足条件后会自动显示“已完成”；若只入库一部分且决定停止，请点击“结束（部分入库）”。</Typography.Paragraph>,
         },
       ]} />
     </Drawer>
