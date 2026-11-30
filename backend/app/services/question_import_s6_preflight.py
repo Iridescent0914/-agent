@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Question
 from app.schemas.question_import_s6 import S6PreflightRequest
-from app.services.question_import_s4_exact import exact_catalog_matches
+from app.services.question_import_s4_near import catalog_near_matches
 from app.services.question_import_s5_preflight import _context
 from app.services.question_import_s5_review import read_item_reviews
 
@@ -22,8 +22,9 @@ def preflight_commit(db: Session, batch_id: uuid.UUID,
     """Read-only S6 input check; the eventual write must repeat it under locks."""
     ctx = _context(db, batch_id)
     reviews = {row["item_id"]: row for row in read_item_reviews(db, batch_id)["items"]}
-    exact_result = exact_catalog_matches(db, batch_id)
-    exact = {row["item_id"]: row for row in exact_result["results"]}
+    catalog_result = catalog_near_matches(db, batch_id)
+    exact = {row["item_id"]: row for row in catalog_result["exact_results"]}
+    near = {row["item_id"]: row for row in catalog_result["results"]}
     selected_ids = {row.item_id for row in request.items}
     already_imported = set(db.scalars(select(Question.import_item_id).where(
         Question.import_item_id.in_(selected_ids)
@@ -58,8 +59,17 @@ def preflight_commit(db: Session, batch_id: uuid.UUID,
                 blockers.append(_problem("EXACT_DUPLICATE_IN_SELECTION", "本次选择中有精确重复题"))
             if match["status"] == "unverifiable":
                 warnings.append(_problem("DUPLICATE_CHECK_UNVERIFIABLE", "此题内容无法计算精确指纹，提交前需人工核对"))
-            if exact_result["unindexed_catalog_count"]:
+            if catalog_result["unindexed_catalog_count"]:
                 warnings.append(_problem("UNINDEXED_CATALOG", "正式题库仍有未建立精确指纹的题，当前检索不能证明没有重复"))
+        reviewed = (ctx["review_by_id"].get(str(selection.item_id)) or {}).get("matches") or []
+        reviewed_by_question = {row["question_id"]: row for row in reviewed}
+        fresh_near = (near.get(str(selection.item_id)) or {}).get("near_matches") or []
+        if any((record := reviewed_by_question.get(row["question_id"])) is None
+               or record["kind"] != "nearby"
+               or record["decision"] not in {"keep_variant", "unrelated"}
+               or record["catalog_stale"] for row in fresh_near):
+            blockers.append(_problem("NEW_NEAR_MATCH_REVIEW_REQUIRED",
+                                     "正式题库出现尚未判断的相近题，请返回题库查重重新检查并判断，然后重新确认入库审核"))
         rows.append({
             "item_id": str(selection.item_id),
             "ordinal": item.ordinal if item else None,
