@@ -23,6 +23,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.services.question_import_claim import iter_locked_batches
 from app.models import KnowledgePoint, QuestionImportBatch, QuestionImportItem
 from app.services.knowledge_catalog import CATALOG_PATH, formal_kps_by_code, formal_literacy_dimensions
 from app.services.question_import import OWNER_SCOPE, ImportProblem, active_candidate, require_s2_operator_token
@@ -456,11 +457,10 @@ def _apply_suggestions(db: Session, batch: QuestionImportBatch, group: dict,
 
 def _process_parallel_labels_one() -> bool:
     with SessionLocal() as db:
-        rows = list(db.scalars(select(QuestionImportBatch).where(
+        rows = iter_locked_batches(db,
             QuestionImportBatch.owner_scope == OWNER_SCOPE,
             QuestionImportBatch.status == "review_pending",
-            QuestionImportBatch.stage == "s2_completed").order_by(QuestionImportBatch.created_at)
-            .with_for_update(skip_locked=True)))
+            QuestionImportBatch.stage == "s2_completed")
         batch = None
         resuming = False
         for row in rows:
@@ -646,11 +646,10 @@ def process_labels_one() -> bool:
     if _process_parallel_labels_one():
         return True
     with SessionLocal() as db:
-        rows = list(db.scalars(select(QuestionImportBatch).where(
+        rows = iter_locked_batches(db,
             QuestionImportBatch.owner_scope == OWNER_SCOPE,
             QuestionImportBatch.status == "review_pending",
-            QuestionImportBatch.stage == "s2_completed").order_by(QuestionImportBatch.created_at)
-            .with_for_update(skip_locked=True)))
+            QuestionImportBatch.stage == "s2_completed")
         now = datetime.now(timezone.utc)
         timeout = timedelta(seconds=get_settings().question_import_s2_timeout_seconds + 120)
 

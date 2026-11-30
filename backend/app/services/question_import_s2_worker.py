@@ -174,7 +174,7 @@ def claim_s2(db: Session, *, now: datetime | None = None) -> tuple[uuid.UUID, uu
             (QuestionImportBatch.status == "parsing") & (QuestionImportBatch.stage == "s2_processing")
             & (QuestionImportBatch.lease_until < current),
         ),
-    ).order_by(QuestionImportBatch.created_at, QuestionImportBatch.id).with_for_update(skip_locked=True))
+    ).order_by(QuestionImportBatch.created_at, QuestionImportBatch.id).limit(1).with_for_update(skip_locked=True))
     if row is None:
         return None
     if row.stage == "s2_processing":

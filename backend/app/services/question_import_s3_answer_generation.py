@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.services.question_import_claim import iter_locked_batches
 from app.models import QuestionImportBatch, QuestionImportItem
 from app.services.question_import import OWNER_SCOPE, ImportProblem, active_candidate, require_s2_operator_token
 from app.services.question_import_s2 import FLASH_MODEL
@@ -387,11 +388,10 @@ def _apply_answers(db: Session, batch: QuestionImportBatch, group: dict[str, Any
 
 def process_answer_generation_one() -> bool:
     with SessionLocal() as db:
-        rows = list(db.scalars(select(QuestionImportBatch).where(
+        rows = iter_locked_batches(db,
             QuestionImportBatch.owner_scope == OWNER_SCOPE,
             QuestionImportBatch.status == "review_pending",
-            QuestionImportBatch.stage == "s2_completed").order_by(QuestionImportBatch.created_at)
-            .with_for_update(skip_locked=True)))
+            QuestionImportBatch.stage == "s2_completed")
         now = datetime.now(timezone.utc)
         timeout = timedelta(seconds=get_settings().question_import_s2_timeout_seconds + 120)
 

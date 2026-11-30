@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.services.question_import_claim import iter_locked_batches
 from app.models import QuestionImportBatch, QuestionImportItem
 from app.services.question_import import OWNER_SCOPE, ImportProblem, _path_for, active_candidate, require_s2_operator_token
 from app.services.question_import_s2 import FLASH_MODEL
@@ -426,13 +427,13 @@ def _save_artifact(path: Path, value: dict[str, Any]) -> None:
 
 def _claim(db: Session) -> tuple[uuid.UUID, str] | None:
     now = datetime.now(timezone.utc)
-    rows = db.scalars(select(QuestionImportBatch).where(
+    rows = iter_locked_batches(db,
         QuestionImportBatch.owner_scope == OWNER_SCOPE,
         QuestionImportBatch.status == "review_pending",
         QuestionImportBatch.stage == "s2_completed",
         QuestionImportBatch.files_purged_at.is_(None),
         QuestionImportBatch.expires_at > now,
-    ).order_by(QuestionImportBatch.created_at).with_for_update(skip_locked=True))
+    )
     for batch in rows:
         if not _ready(batch):
             continue

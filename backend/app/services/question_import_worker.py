@@ -54,7 +54,7 @@ def claim_one(db: Session, *, now: datetime | None = None) -> tuple[uuid.UUID, u
         QuestionImportBatch.stage == "validating_files",
         QuestionImportBatch.lease_until < current,
         QuestionImportBatch.attempt_count >= get_settings().question_import_max_attempts,
-    ).order_by(QuestionImportBatch.created_at).with_for_update(skip_locked=True))
+    ).order_by(QuestionImportBatch.created_at).limit(1).with_for_update(skip_locked=True))
     if exhausted is not None:
         exhausted.status = "failed"
         exhausted.stage = "file_validation_failed"
@@ -73,7 +73,7 @@ def claim_one(db: Session, *, now: datetime | None = None) -> tuple[uuid.UUID, u
             (QuestionImportBatch.lease_until < current) &
             (QuestionImportBatch.attempt_count < get_settings().question_import_max_attempts),
         ),
-    ).order_by(QuestionImportBatch.created_at, QuestionImportBatch.id).with_for_update(skip_locked=True))
+    ).order_by(QuestionImportBatch.created_at, QuestionImportBatch.id).limit(1).with_for_update(skip_locked=True))
     if row is None:
         return None
     token = uuid.uuid4()
@@ -174,21 +174,3 @@ def process_file_validation_one() -> bool:
                 row.lease_until = None
                 db.commit()
     return True
-
-
-def process_post_s2_one() -> bool:
-    """Run one S3 task independently of an in-flight S2 extraction."""
-    from app.services.question_import_s3_global import process_global_dedupe_one
-    if process_global_dedupe_one():
-        return True
-    from app.services.question_import_s3_separate import process_separate_answers_one
-    if process_separate_answers_one():
-        return True
-    from app.services.question_import_s3_answer_match import process_answer_matching_one
-    if process_answer_matching_one():
-        return True
-    from app.services.question_import_s3_answer_generation import process_answer_generation_one
-    if process_answer_generation_one():
-        return True
-    from app.services.question_import_s3_labels import process_labels_one
-    return process_labels_one()

@@ -19,8 +19,14 @@ from app.services.maintenance import (
     seconds_until_next_business_midnight,
 )
 from app.services.question_import import ImportProblem
-from app.services.question_import_worker import process_file_validation_one, process_post_s2_one
+from app.services.question_import_capacity import model_task_slots
+from app.services.question_import_worker import process_file_validation_one
 from app.services.question_import_s2_worker import process_s2_one
+from app.services.question_import_s3_global import process_global_dedupe_one
+from app.services.question_import_s3_separate import process_separate_answers_one
+from app.services.question_import_s3_answer_match import process_answer_matching_one
+from app.services.question_import_s3_answer_generation import process_answer_generation_one
+from app.services.question_import_s3_labels import process_labels_one
 from app.services.assessment import AssessmentProblem
 from app.services.assessment_worker import process_one as process_assessment
 from app.services.vision_page_worker import process_one as process_vision_page
@@ -51,10 +57,33 @@ async def _maintenance_loop(stop: asyncio.Event) -> None:
             )
 
 
-async def _question_import_loop(stop: asyncio.Event, process: Callable[[], bool], lane: str) -> None:
+async def _run_import_one(stop: asyncio.Event, process: Callable[[], bool], *, paid_model: bool) -> bool:
+    if not paid_model:
+        return await asyncio.to_thread(process)
+    ticket = object()
+    acquired = False
+    try:
+        while not stop.is_set():
+            if model_task_slots.try_acquire(ticket):
+                acquired = True
+                if stop.is_set():
+                    return False
+                return await asyncio.to_thread(process)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=0.1)
+        return False
+    finally:
+        if acquired:
+            model_task_slots.release()
+        else:
+            model_task_slots.cancel(ticket)
+
+
+async def _question_import_loop(stop: asyncio.Event, process: Callable[[], bool], lane: str,
+                                *, paid_model: bool = False) -> None:
     while not stop.is_set():
         try:
-            while not stop.is_set() and await asyncio.to_thread(process):
+            while not stop.is_set() and await _run_import_one(stop, process, paid_model=paid_model):
                 pass
         except Exception:
             logger.exception("question import %s worker failed", lane)
@@ -89,9 +118,20 @@ async def _vision_page_loop(stop: asyncio.Event) -> None:
 async def lifespan(_: FastAPI):
     stop = asyncio.Event()
     task = asyncio.create_task(_maintenance_loop(stop))
-    import_file_task = asyncio.create_task(_question_import_loop(stop, process_file_validation_one, "S1"))
-    import_s2_task = asyncio.create_task(_question_import_loop(stop, process_s2_one, "S2"))
-    import_post_task = asyncio.create_task(_question_import_loop(stop, process_post_s2_one, "S3"))
+    import_lanes = (
+        ("S1", process_file_validation_one, settings.question_import_s1_workers, False),
+        ("S2", process_s2_one, settings.question_import_s2_workers, True),
+        ("S3/dedupe", process_global_dedupe_one, settings.question_import_s3_dedupe_workers, True),
+        ("S3/separate", process_separate_answers_one, settings.question_import_s3_separate_workers, True),
+        ("S3/match", process_answer_matching_one, settings.question_import_s3_match_workers, True),
+        ("S3/generation", process_answer_generation_one, settings.question_import_s3_generation_workers, True),
+        ("S3/labels", process_labels_one, settings.question_import_s3_label_workers, True),
+    )
+    import_tasks = [
+        asyncio.create_task(_question_import_loop(stop, process, f"{lane}-{index + 1}",
+                                                  paid_model=paid_model))
+        for lane, process, count, paid_model in import_lanes for index in range(count)
+    ]
     assessment_task = asyncio.create_task(_assessment_loop(stop))
     vision_task = asyncio.create_task(_vision_page_loop(stop))
     try:
@@ -99,9 +139,7 @@ async def lifespan(_: FastAPI):
     finally:
         stop.set()
         await task
-        await import_file_task
-        await import_s2_task
-        await import_post_task
+        await asyncio.gather(*import_tasks)
         await assessment_task
         await vision_task
 

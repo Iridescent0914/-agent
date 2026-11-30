@@ -24,7 +24,6 @@ import app.services.question_import_s3 as s3_service
 import app.services.question_import_s2 as s2_service
 import app.services.question_import_s2_worker as s2_worker
 import app.services.question_import_s3_global as s3_global
-import app.services.question_import_worker as import_worker
 
 
 def test_source_sections_recognize_extension_lecture_headings(tmp_path, monkeypatch):
@@ -178,11 +177,6 @@ def test_completed_s2_queues_automatic_whole_batch_dedup(db, tmp_path, monkeypat
     db.refresh(batch)
     assert batch.checkpoint["s3"]["global_dedupe"]["status"] == "auto_claimed"
     assert s3_global.process_global_dedupe_one() is False
-
-
-def test_post_s2_worker_runs_automatic_dedup(monkeypatch):
-    monkeypatch.setattr(s3_global, "process_global_dedupe_one", lambda: True)
-    assert import_worker.process_post_s2_one() is True
 
 
 def test_combined_pdf_one_pass_returns_separate_source_answers():

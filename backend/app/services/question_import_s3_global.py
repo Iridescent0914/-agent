@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -20,6 +20,7 @@ from app.models import QuestionImportBatch, QuestionImportItem
 from app.services.question_import import OWNER_SCOPE, ImportProblem, active_candidate, require_s2_operator_token
 from app.services.question_import_s2 import FLASH_MODEL, estimate_cost
 from app.services.question_import_s3 import reconcile_source_answers
+from app.services.question_import_claim import iter_locked_batches
 
 GLOBAL_DEDUPE_VERSION = "s3-global-dedupe-v2"
 GLOBAL_DEDUPE_MAX_OUTPUT_TOKENS = 8192
@@ -337,13 +338,16 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
 def process_global_dedupe_one() -> bool:
     """Finish a newly started S2 batch without requiring a second button click."""
     with SessionLocal() as db:
-        candidates = list(db.scalars(select(QuestionImportBatch).where(
+        stage_status = QuestionImportBatch.checkpoint["s3"]["global_dedupe"]["status"].astext
+        base_conditions = (
             QuestionImportBatch.owner_scope == OWNER_SCOPE,
             QuestionImportBatch.status == "review_pending",
             QuestionImportBatch.stage == "s2_completed",
-        ).order_by(QuestionImportBatch.created_at).with_for_update(skip_locked=True)))
-        stale = next((row for row in candidates if _stale_global_dedupe(
-            ((row.checkpoint or {}).get("s3") or {}).get("global_dedupe") or {})), None)
+        )
+        stale = next((row for row in iter_locked_batches(db, *base_conditions, stage_status == "running")
+                      if _stale_global_dedupe(
+                          ((row.checkpoint or {}).get("s3") or {}).get("global_dedupe") or {}
+                      )), None)
         if stale is not None:
             checkpoint = dict(stale.checkpoint or {})
             s3 = dict(checkpoint.get("s3") or {})
@@ -357,6 +361,7 @@ def process_global_dedupe_one() -> bool:
             stale.checkpoint = checkpoint
             db.commit()
             return True
+        db.rollback()  # Release locks on active calls before scanning queued batches.
 
         def eligible(row: QuestionImportBatch) -> bool:
             if not ((row.checkpoint or {}).get("s2") or {}).get("auto_global_dedupe"):
@@ -372,7 +377,9 @@ def process_global_dedupe_one() -> bool:
             except (KeyError, TypeError, ValueError):
                 return True
 
-        batch = next((row for row in candidates if eligible(row)), None)
+        batch = next((row for row in iter_locked_batches(
+            db, *base_conditions, or_(stage_status.is_(None), stage_status == "auto_claimed")
+        ) if eligible(row)), None)
         if batch is None:
             return False
         batch_id = batch.id

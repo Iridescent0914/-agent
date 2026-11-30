@@ -29,6 +29,7 @@ from app.services.question_import_s2 import (
 )
 from app.services.question_import_s3 import reconcile_source_answers
 from app.services.question_import_s3_pages import plan_answer_units
+from app.services.question_import_claim import iter_locked_batches
 
 logger = logging.getLogger(__name__)
 SEPARATE_ANSWER_VERSION = "s3-separate-answers-v3"
@@ -392,13 +393,13 @@ def _account_saved_inflight_answer(state: dict, batch_id: uuid.UUID, file_id: st
 
 def _claim(db: Session) -> tuple[uuid.UUID, str] | None:
     current = datetime.now(timezone.utc)
-    rows = db.scalars(select(QuestionImportBatch).where(
+    rows = iter_locked_batches(db,
         QuestionImportBatch.owner_scope == OWNER_SCOPE,
         QuestionImportBatch.status == "review_pending",
         QuestionImportBatch.stage == "s2_completed",
         QuestionImportBatch.files_purged_at.is_(None),
         QuestionImportBatch.expires_at > current,
-    ).order_by(QuestionImportBatch.created_at).with_for_update(skip_locked=True))
+    )
     for batch in rows:
         checkpoint = dict(batch.checkpoint or {})
         s3 = dict(checkpoint.get("s3") or {})

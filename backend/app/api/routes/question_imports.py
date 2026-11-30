@@ -511,7 +511,9 @@ def rerun_label_suggestions(batch_id: UUID, request: S3ReviewRequest,
 @router.post("/{batch_id}/s3/dedupe-batch")
 def run_batch_dedup(batch_id: UUID, request: S3ReviewRequest, db: Session = Depends(get_db),
                     operator_token: str | None = Header(None, alias="X-Import-S2-Token")):
-    return dedupe_batch(db, batch_id, budget_cny=request.budget_cny, operator_token=operator_token)
+    from app.services.question_import_capacity import model_task_slot
+    with model_task_slot():
+        return dedupe_batch(db, batch_id, budget_cny=request.budget_cny, operator_token=operator_token)
 
 
 @router.get("/{batch_id}/s3/review-issues")

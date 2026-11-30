@@ -1,9 +1,46 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import threading
 
-from app.main import _question_import_loop
+from app.main import _question_import_loop, _run_import_one
+import app.services.question_import_capacity as import_capacity
+from app.services.question_import_capacity import ModelTaskCapacity
+
+import_main = importlib.import_module("app.main")
+
+
+def test_lifespan_starts_separate_worker_pools(monkeypatch):
+    seen = []
+
+    async def fake_import_loop(stop, process, lane, *, paid_model=False):
+        seen.append((lane.split("-")[0], process, paid_model))
+        await stop.wait()
+
+    async def fake_other_loop(stop):
+        await stop.wait()
+
+    monkeypatch.setattr(import_main, "_question_import_loop", fake_import_loop)
+    for name in ("_maintenance_loop", "_assessment_loop", "_vision_page_loop"):
+        monkeypatch.setattr(import_main, name, fake_other_loop)
+
+    async def scenario():
+        async with import_main.lifespan(import_main.app):
+            await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    expected = {
+        "S1": (import_main.process_file_validation_one, import_main.settings.question_import_s1_workers, False),
+        "S2": (import_main.process_s2_one, import_main.settings.question_import_s2_workers, True),
+        "S3/dedupe": (import_main.process_global_dedupe_one, import_main.settings.question_import_s3_dedupe_workers, True),
+        "S3/separate": (import_main.process_separate_answers_one, import_main.settings.question_import_s3_separate_workers, True),
+        "S3/match": (import_main.process_answer_matching_one, import_main.settings.question_import_s3_match_workers, True),
+        "S3/generation": (import_main.process_answer_generation_one, import_main.settings.question_import_s3_generation_workers, True),
+        "S3/labels": (import_main.process_labels_one, import_main.settings.question_import_s3_label_workers, True),
+    }
+    for lane, (process, count, paid_model) in expected.items():
+        assert seen.count((lane, process, paid_model)) == count
 
 
 def test_file_validation_and_s3_can_run_while_s2_model_call_is_blocked():
@@ -45,3 +82,120 @@ def test_file_validation_and_s3_can_run_while_s2_model_call_is_blocked():
             await asyncio.gather(*(task for task in (s1_task, s2_task, s3_task) if task is not None))
 
     asyncio.run(scenario())
+
+
+def test_two_batches_in_one_lane_can_run_concurrently():
+    started = threading.Barrier(3)
+    release = threading.Event()
+
+    def blocked_work():
+        started.wait(timeout=3)
+        release.wait(timeout=3)
+        return False
+
+    async def scenario():
+        stop = asyncio.Event()
+        tasks = [asyncio.create_task(_question_import_loop(stop, blocked_work, f"S2-{i}")) for i in range(2)]
+        try:
+            await asyncio.wait_for(asyncio.to_thread(started.wait, 3), timeout=4)
+        finally:
+            stop.set()
+            release.set()
+            await asyncio.gather(*tasks)
+
+    asyncio.run(scenario())
+
+
+def test_model_capacity_waits_before_claiming_batch(monkeypatch):
+    monkeypatch.setattr(import_main, "model_task_slots", ModelTaskCapacity(1))
+    first_started = threading.Event()
+    release = threading.Event()
+    second_started = threading.Event()
+
+    def slow_model():
+        first_started.set()
+        release.wait(timeout=3)
+        return False
+
+    def next_model():
+        second_started.set()
+        return False
+
+    async def scenario():
+        stop = asyncio.Event()
+        first = asyncio.create_task(_run_import_one(stop, slow_model, paid_model=True))
+        second = None
+        try:
+            assert await asyncio.to_thread(first_started.wait, 2)
+            second = asyncio.create_task(_run_import_one(stop, next_model, paid_model=True))
+            await asyncio.sleep(0.1)
+            assert not second_started.is_set()
+            release.set()
+            assert await asyncio.wait_for(second, timeout=2) is False
+        finally:
+            release.set()
+            stop.set()
+            await asyncio.gather(*(task for task in (first, second) if task is not None))
+
+    asyncio.run(scenario())
+
+
+def test_model_capacity_serves_waiting_stages_in_order(monkeypatch):
+    capacity = ModelTaskCapacity(1)
+    monkeypatch.setattr(import_main, "model_task_slots", capacity)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    order = []
+
+    def first_model():
+        order.append("first")
+        first_started.set()
+        release_first.wait(timeout=3)
+        return False
+
+    def model(name):
+        order.append(name)
+        return False
+
+    async def wait_for_waiters(count):
+        while capacity.waiting_count < count:
+            await asyncio.sleep(0.01)
+
+    async def scenario():
+        stop = asyncio.Event()
+        first = asyncio.create_task(_run_import_one(stop, first_model, paid_model=True))
+        second = third = None
+        try:
+            assert await asyncio.to_thread(first_started.wait, 2)
+            second = asyncio.create_task(_run_import_one(stop, lambda: model("second"), paid_model=True))
+            await asyncio.wait_for(wait_for_waiters(1), timeout=2)
+            third = asyncio.create_task(_run_import_one(stop, lambda: model("third"), paid_model=True))
+            await asyncio.wait_for(wait_for_waiters(2), timeout=2)
+            release_first.set()
+            await asyncio.wait_for(asyncio.gather(first, second, third), timeout=3)
+        finally:
+            release_first.set()
+            stop.set()
+            await asyncio.gather(*(task for task in (first, second, third) if task is not None))
+
+    asyncio.run(scenario())
+    assert order == ["first", "second", "third"]
+
+
+def test_manual_model_slot_shares_capacity_with_background(monkeypatch):
+    capacity = ModelTaskCapacity(1)
+    monkeypatch.setattr(import_main, "model_task_slots", capacity)
+    monkeypatch.setattr(import_capacity, "model_task_slots", capacity)
+    started = threading.Event()
+
+    async def scenario():
+        stop = asyncio.Event()
+        with import_capacity.model_task_slot():
+            task = asyncio.create_task(_run_import_one(
+                stop, lambda: started.set() or False, paid_model=True))
+            await asyncio.sleep(0.1)
+            assert not started.is_set()
+        assert await asyncio.wait_for(task, timeout=2) is False
+
+    asyncio.run(scenario())
+    assert started.is_set()
