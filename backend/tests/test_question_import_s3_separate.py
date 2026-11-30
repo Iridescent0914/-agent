@@ -273,8 +273,7 @@ def test_answer_request_failure_waits_for_teacher_retry(db, tmp_path, monkeypatc
     state = batch.checkpoint["s3"]["separate_answers"]
     assert state["status"] == "failed" and state.get("cost_unknown") is not True
     assert state["error_code"] == failure_code
-    if failure_code == "MODEL_RESPONSE_TIMEOUT":
-        assert state["response_timeout_streak"]["count"] == 1
+    assert "response_timeout_streak" not in state
     assert state["units"][0]["first_page"] == 1 and state["units"][0]["last_page"] == 1
     assert not process_separate_answers_one()
     assert len(calls) == 1
@@ -286,8 +285,7 @@ def test_answer_request_failure_waits_for_teacher_retry(db, tmp_path, monkeypatc
     if always_fail:
         assert state["status"] == "failed" and len(calls) == 2
         assert state["calls"] == 0
-        if failure_code == "MODEL_RESPONSE_TIMEOUT":
-            assert state["response_timeout_streak"]["count"] == 2
+        assert "response_timeout_streak" not in state
     else:
         assert state["status"] == "completed" and len(calls) == 2
         assert state["calls"] == 1
@@ -732,19 +730,21 @@ def test_single_page_answer_retry_extends_context_or_requires_review(tmp_path, m
     assert no_more_pages.value.code == "S3_ANSWER_REVIEW_REQUIRED"
 
 
-@pytest.mark.parametrize("code,count,expected_pages", [
-    ("MODEL_REQUEST_FAILED", 0, [4]),
-    ("MODEL_RESPONSE_TIMEOUT", 1, [4]),
-    ("MODEL_RESPONSE_TIMEOUT", 2, [2, 2]),
-    ("MODEL_INPUT_TOO_LARGE", 0, [2, 2]),
+@pytest.mark.parametrize("code,expected_pages", [
+    ("MODEL_REQUEST_FAILED", [4]),
+    ("MODEL_RESPONSE_TIMEOUT", [4]),
+    ("MODEL_CONNECT_TIMEOUT", [4]),
+    ("MODEL_INPUT_TOO_LARGE", [2, 2]),
 ])
-def test_answer_manual_retry_shrinks_only_for_content_failure(tmp_path, monkeypatch, code, count, expected_pages):
+def test_answer_manual_retry_shrinks_only_for_content_failure(tmp_path, monkeypatch, code, expected_pages):
     _configure(monkeypatch, tmp_path)
     state = {"error_code": code, "failed_unit_index": 0, "page_count": 4,
-             "response_timeout_streak": {"count": count},
              "units": [{**PageUnit(0, 1, 4, 1, 4).__dict__, "status": "pending"}]}
     _adapt_incomplete_answer_unit(state, uuid.uuid4(), str(uuid.uuid4()))
     assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == expected_pages
+    if code == "MODEL_RESPONSE_TIMEOUT":
+        _adapt_incomplete_answer_unit(state, uuid.uuid4(), str(uuid.uuid4()))
+        assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == [4]
 
 
 @pytest.mark.parametrize("failure,expected", [

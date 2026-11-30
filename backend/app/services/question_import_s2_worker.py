@@ -245,7 +245,6 @@ def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
     failed = s2.get("failed_unit") or {}
     code = failed.get("code")
     shrink = code in {"INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"}
-    shrink = shrink or (code == "MODEL_RESPONSE_TIMEOUT" and failed.get("response_timeout_count", 0) >= 2)
     if not shrink or failed.get("recovery_applied"):
         return False
     units = s2["units"]
@@ -272,10 +271,10 @@ def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
         for position in range(index + 2, len(units)):
             units[position]["index"] = position
         action = "split_core"
-    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE", "MODEL_RESPONSE_TIMEOUT"} and unit["last_page"] > unit["core_last_page"]:
+    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"} and unit["last_page"] > unit["core_last_page"]:
         unit["last_page"] = unit["core_last_page"]
         action = "remove_context"
-    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE", "MODEL_RESPONSE_TIMEOUT"}:
+    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"}:
         raise ImportProblem("S2_REVIEW_REQUIRED", f"第 {unit['first_page']} 页无法继续缩小识别页段；请拆分原文件或联系管理员调整模型配置")
     else:
         raise ImportProblem("S2_REVIEW_REQUIRED", f"第 {unit['first_page']} 页起始的题在单页主体下仍无法完整提取；请检查原页并重新上传清晰文件，或联系管理员核对")
@@ -750,14 +749,6 @@ def process_s2_one() -> bool:
                                                 "usage": usage, "estimated_cny": cost})
                     except (OSError, ValueError, TypeError, KeyError):
                         pass
-                    previous_failed = s2.get("failed_unit") or {}
-                    if isinstance(exc, ImportProblem) and exc.code == "MODEL_RESPONSE_TIMEOUT":
-                        same_unit = (previous_failed.get("code") == exc.code
-                                     and previous_failed.get("index") == unit.index
-                                     and previous_failed.get("first_page") == unit.first_page
-                                     and previous_failed.get("last_page") == unit.last_page)
-                        failed_unit["response_timeout_count"] = (
-                            int(previous_failed.get("response_timeout_count") or 0) + 1 if same_unit else 1)
                     s2["failed_unit"] = failed_unit
                     checkpoint["s2"] = s2
                     row.checkpoint = checkpoint

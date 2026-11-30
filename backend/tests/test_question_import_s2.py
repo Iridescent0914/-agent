@@ -323,19 +323,22 @@ def test_incomplete_retry_splits_core_with_one_context_page_then_requires_review
     assert checkpoint["units"][0]["last_page"] == 4
 
 
-@pytest.mark.parametrize("code,count,expected_pages", [
-    ("MODEL_REQUEST_FAILED", 0, [4]),
-    ("MODEL_RESPONSE_TIMEOUT", 1, [4]),
-    ("MODEL_RESPONSE_TIMEOUT", 2, [2, 2]),
-    ("MODEL_INPUT_TOO_LARGE", 0, [2, 2]),
+@pytest.mark.parametrize("code,expected_pages", [
+    ("MODEL_REQUEST_FAILED", [4]),
+    ("MODEL_RESPONSE_TIMEOUT", [4]),
+    ("MODEL_CONNECT_TIMEOUT", [4]),
+    ("MODEL_INPUT_TOO_LARGE", [2, 2]),
 ])
-def test_s2_manual_retry_shrinks_only_for_content_failure(code, count, expected_pages):
+def test_s2_manual_retry_shrinks_only_for_content_failure(code, expected_pages):
     state = {"page_count": 4, "units": [{**plan_units(4, pages_per_unit=4, overlap=0)[0].__dict__,
                                           "status": "pending"}],
-             "failed_unit": {"index": 0, "code": code, "response_timeout_count": count}}
+             "failed_unit": {"index": 0, "code": code}}
     adapted = s2_worker._adapt_incomplete_unit(state, uuid4(), str(uuid4()))
     assert adapted == (len(expected_pages) == 2)
     assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == expected_pages
+    if code == "MODEL_RESPONSE_TIMEOUT":
+        assert not s2_worker._adapt_incomplete_unit(state, uuid4(), str(uuid4()))
+        assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == [4]
 
 
 @pytest.mark.parametrize("failure,expected", [
@@ -952,8 +955,7 @@ def test_s2_request_failure_waits_for_teacher_retry(db, tmp_path, monkeypatch, a
     db.refresh(batch)
     assert batch.stage == "s2_failed" and batch.checkpoint["s2"].get("cost_unknown") is not True
     assert batch.error_code == failure_code
-    if failure_code == "MODEL_RESPONSE_TIMEOUT":
-        assert batch.checkpoint["s2"]["failed_unit"]["response_timeout_count"] == 1
+    assert "response_timeout_count" not in batch.checkpoint["s2"]["failed_unit"]
     assert batch.checkpoint["s2"]["units"][0]["first_page"] == 1
     assert batch.checkpoint["s2"]["units"][0]["last_page"] == 1
     assert not s2_worker.process_s2_one()
@@ -965,8 +967,7 @@ def test_s2_request_failure_waits_for_teacher_retry(db, tmp_path, monkeypatch, a
     if always_fail:
         assert batch.stage == "s2_failed" and len(calls) == 2
         assert batch.checkpoint["s2"]["calls"] == 0
-        if failure_code == "MODEL_RESPONSE_TIMEOUT":
-            assert batch.checkpoint["s2"]["failed_unit"]["response_timeout_count"] == 2
+        assert "response_timeout_count" not in batch.checkpoint["s2"]["failed_unit"]
     else:
         assert batch.stage == "s2_completed" and len(calls) == 2
         assert batch.checkpoint["s2"]["calls"] == 1

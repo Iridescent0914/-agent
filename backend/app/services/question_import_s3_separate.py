@@ -126,7 +126,7 @@ class QwenSeparateAnswerProvider:
         except httpx.ConnectTimeout as exc:
             raise ImportProblem("MODEL_CONNECT_TIMEOUT", "连接答案识别模型超时；重试时沿用原页段") from exc
         except httpx.ReadTimeout as exc:
-            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "等待答案识别模型响应超时；同一页段连续两次超时后重试会缩小页段") from exc
+            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "等待答案识别模型响应超时；重试时沿用原页段") from exc
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 413:
                 raise ImportProblem("MODEL_INPUT_TOO_LARGE", "答案识别页段超过模型请求大小限制；重试时将缩小页段") from exc
@@ -225,8 +225,6 @@ def _recover_answer_prefix(state: dict, unit: dict, artifact: Path) -> bool:
 def _adapt_incomplete_answer_unit(state: dict, batch_id: uuid.UUID, file_id: str) -> None:
     code = state.get("error_code")
     shrink = code in {"INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"}
-    shrink = shrink or (code == "MODEL_RESPONSE_TIMEOUT"
-                        and (state.get("response_timeout_streak") or {}).get("count", 0) >= 2)
     if not shrink:
         return
     index = state.get("failed_unit_index")
@@ -258,7 +256,7 @@ def _adapt_incomplete_answer_unit(state: dict, batch_id: uuid.UUID, file_id: str
         for position in range(index + 2, len(units)):
             units[position]["index"] = position
         action = "split_core"
-    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE", "MODEL_RESPONSE_TIMEOUT"}:
+    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"}:
         if unit["last_page"] > unit["core_last_page"]:
             unit["last_page"] = unit["core_last_page"]
             action = "remove_context"
@@ -647,7 +645,6 @@ def process_separate_answers_one() -> bool:
                           "elapsed_seconds": meta.get("elapsed_seconds")})
         state["inflight_units"] = [index for index in state.get("inflight_units") or []
                                    if index != current_index]
-        state.pop("response_timeout_streak", None)
         response_key = str(meta.get("response_id") or hashlib.sha256(artifact.read_bytes()).hexdigest())
         if not prefetched and response_key not in (state.get("accounted_response_keys") or []):
             state["calls"] = int(state["calls"]) + 1
@@ -696,20 +693,6 @@ def process_separate_answers_one() -> bool:
                                         state["estimated_cny"] = round(float(state.get("estimated_cny") or 0) + cost, 6)
                         except (OSError, KeyError, TypeError, ValueError):
                             pass
-                    if isinstance(exc, ImportProblem) and exc.code == "MODEL_RESPONSE_TIMEOUT" and current_index is not None:
-                        failed_unit = state["units"][current_index]
-                        prior = state.get("response_timeout_streak") or {}
-                        same_unit = (prior.get("artifact_slot") == _artifact_slot(failed_unit)
-                                     and prior.get("first_page") == failed_unit["first_page"]
-                                     and prior.get("last_page") == failed_unit["last_page"])
-                        state["response_timeout_streak"] = {
-                            "artifact_slot": _artifact_slot(failed_unit),
-                            "first_page": failed_unit["first_page"],
-                            "last_page": failed_unit["last_page"],
-                            "count": int(prior.get("count") or 0) + 1 if same_unit else 1,
-                        }
-                    else:
-                        state.pop("response_timeout_streak", None)
                     state["status"] = (
                         "paused" if isinstance(exc, ImportProblem) and exc.code in {
                             "S3_ANSWER_BUDGET", "S3_ANSWER_CALL_LIMIT"} else "failed")
