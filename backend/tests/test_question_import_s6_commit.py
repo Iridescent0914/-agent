@@ -92,6 +92,55 @@ def test_library_commit_creates_formal_question_and_replays_once(db):
     assert error.value.code == "OPERATION_CONFLICT"
 
 
+def test_source_question_number_uses_batch_ordinal_when_original_numbers_repeat(db):
+    batch, first, _ = _case(db)
+    second = _second_item(db, batch, first)
+    for item in (first, second):
+        item.payload = {**item.payload, "source": {"original_number": "第 1 题"}}
+    db.flush()
+
+    approvals = [(item, _approve(db, batch, item)) for item in (first, second)]
+    result = commit_import(db, batch.id, _request(approvals))
+    assert result["count"] == 2
+    formal = list(db.scalars(select(Question).where(Question.import_batch_id == batch.id)))
+    assert {question.import_item_id: question.source_question_number for question in formal} == {
+        first.id: 1, second.id: 2,
+    }
+    assert first.payload["source"]["original_number"] == "第 1 题"
+    assert second.payload["source"]["original_number"] == "第 1 题"
+
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        client = TestClient(app)
+        details = [client.get(f"/api/v1/questions/{question.id}") for question in formal]
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert all(response.status_code == 200 for response in details)
+    assert {response.json()["source_question_number"] for response in details} == {1, 2}
+    assert all(response.json()["source_number_kind"] == "batch_ordinal" for response in details)
+    assert all(response.json()["source_original_number"] == "第 1 题" for response in details)
+
+
+def test_old_import_number_is_not_labeled_as_batch_ordinal(db):
+    batch, item, _ = _case(db)
+    item.payload = {**item.payload, "source": {"original_number": "第 17 题"}}
+    db.flush()
+    approval = _approve(db, batch, item)
+    result = commit_import(db, batch.id, _request([(item, approval)]))
+    question = db.get(Question, uuid.UUID(result["items"][0]["question_id"]))
+    question.source_question_number = 17  # Simulate a formal question written by the old import rule.
+    db.flush()
+
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).get(f"/api/v1/questions/{question.id}")
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert response.status_code == 200
+    assert response.json()["source_number_kind"] == "legacy_import_number"
+    assert response.json()["source_original_number"] == "第 17 题"
+
+
 def test_direct_pool_commit_promotes_s5_approved_answer(db):
     batch, item, check = _case(db)
     item.payload = {**item.payload, "selected_answer_id": "a1", "answer_match_status": "matched",

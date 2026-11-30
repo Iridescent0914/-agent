@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models import KnowledgePoint, Question
+from app.models import KnowledgePoint, Question, QuestionImportItem
 from app.schemas.common import Page
 from app.schemas.questions import (
     QuestionArchiveRequest,
@@ -109,6 +109,18 @@ def _detail(db: Session, question_id: uuid.UUID) -> QuestionDetail:
     question = db.scalar(_base_query().where(Question.id == question_id))
     if question is None:
         raise HTTPException(status_code=404, detail="question not found")
+    import_item = db.get(QuestionImportItem, question.import_item_id) if question.import_item_id else None
+    source = (import_item.payload or {}).get("source") if import_item else None
+    source_original_number = source.get("original_number") if isinstance(source, dict) else None
+    if not isinstance(source_original_number, str):
+        source_original_number = None
+    if question.import_batch_id or question.import_item_id:
+        source_number_kind = (
+            "batch_ordinal" if import_item and question.source_question_number == import_item.ordinal
+            else "legacy_import_number"
+        )
+    else:
+        source_number_kind = "original_number"
     summary = _summary(question)
     return QuestionDetail(
         **summary.model_dump(),
@@ -124,6 +136,8 @@ def _detail(db: Session, question_id: uuid.UUID) -> QuestionDetail:
         assets=resolve_assets(question.assets or []),
         source_file=question.source_file,
         source_question_number=question.source_question_number,
+        source_number_kind=source_number_kind,
+        source_original_number=source_original_number,
         source_review_status=question.source_review_status,
         import_issues=actionable_import_issues(
             question.import_issues or [],

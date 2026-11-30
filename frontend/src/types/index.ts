@@ -88,6 +88,8 @@ export interface QuestionDetail extends QuestionSummary {
   assets: AssetInfo[]
   source_file: string
   source_question_number: number
+  source_number_kind: 'original_number' | 'batch_ordinal' | 'legacy_import_number'
+  source_original_number: string | null
   source_review_status: string
   import_issues: string[]
   review_revision: number

@@ -82,6 +82,8 @@ def test_teacher_can_review_edit_and_archive_existing_question(client, db, catal
     question_id = body['id']
     assert body['original_qid'] == qid
     assert body['grading_readiness'] == 'raw_answer_only'
+    assert body['source_number_kind'] == 'original_number'
+    assert body['source_original_number'] is None
 
     promoted = client.post(f'/api/v1/questions/{question_id}/promote', json={
         'expected_review_revision': body['review_revision'],

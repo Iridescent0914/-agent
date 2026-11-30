@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,12 +58,6 @@ def _source_file(batch: QuestionImportBatch, payload: dict[str, Any]) -> str:
         if row.get("file_id") == file_id:
             return str(row.get("original_name") or f"bulk-import:{batch.id}")
     return f"bulk-import:{batch.id}"
-
-
-def _source_number(item: QuestionImportItem) -> int:
-    raw = ((item.payload or {}).get("source") or {}).get("original_number")
-    found = re.search(r"\d+", str(raw)) if raw is not None else None
-    return int(found.group()) if found else item.ordinal
 
 
 def _copy_assets(db: Session, batch_id: uuid.UUID, item: QuestionImportItem,
@@ -220,7 +213,7 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
                 is_required=tags["is_required"], has_image=bool(assets),
                 has_equation=any(mark in content["question_text"] for mark in ("$", "\\(", "\\[")),
                 assets=assets, source_file=_source_file(batch, payload),
-                source_question_number=_source_number(item),
+                source_question_number=item.ordinal,
                 content_fingerprint=content_fingerprint(content["question_text"], content["options"], assets),
                 exact_fingerprint_v2=rows_by_id[str(item.id)]["fingerprint"],
                 import_batch_id=batch_id, import_item_id=item.id,

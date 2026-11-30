@@ -235,6 +235,8 @@ class QuestionDetail(QuestionListItem):
     assets: list[AssetOut]
     source_file: str
     source_question_number: int
+    source_number_kind: Literal["original_number", "batch_ordinal", "legacy_import_number"]
+    source_original_number: str | None
     source_review_status: str
     grading_readiness: str
     import_status: str

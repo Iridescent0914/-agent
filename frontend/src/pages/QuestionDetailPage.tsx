@@ -20,6 +20,12 @@ const typeLabel: Record<string, string> = {
   unknown: '待确认题型',
 }
 
+const sourceNumberLabel: Record<QuestionDetail['source_number_kind'], string> = {
+  original_number: '原始题号',
+  batch_ordinal: '批内序号',
+  legacy_import_number: '历史来源编号',
+}
+
 const importIssueLabel: Record<string, string> = {
   missing_question_text: '题干缺失',
   missing_reference_answer: '参考答案缺失',
@@ -123,7 +129,10 @@ export function QuestionDetailPage() {
             <Descriptions.Item label="节内主属 KP">{question.main_knowledge_point.name}</Descriptions.Item>
             <Descriptions.Item label="核心素养">{question.core_literacy}</Descriptions.Item>
             <Descriptions.Item label="是否为必做题">{question.is_required ? '是' : '否'}</Descriptions.Item>
-            <Descriptions.Item label="原始题号">{question.source_question_number}</Descriptions.Item>
+            <Descriptions.Item label={sourceNumberLabel[question.source_number_kind]}>{question.source_question_number}</Descriptions.Item>
+            {question.source_number_kind !== 'original_number' && (
+              <Descriptions.Item label="原文件题号">{question.source_original_number || '未识别'}</Descriptions.Item>
+            )}
             <Descriptions.Item label="来源文件" span={2}>{question.source_file}</Descriptions.Item>
           </Descriptions>
           {question.import_issues.length > 0 && (
