@@ -19,6 +19,7 @@ export default defineConfig({
   },
   server: {
     host: '0.0.0.0',
+    allowedHosts: ['frontend'], // Docker's internal PDF renderer uses this host.
     port: 5173,
   },
 })

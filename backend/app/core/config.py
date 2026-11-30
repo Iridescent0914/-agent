@@ -15,6 +15,9 @@ class Settings(BaseSettings):
         "postgresql+psycopg://math_agent:math_agent_dev@localhost:5432/math_agent"
     )
     cors_origins: str = "http://localhost:5173"
+    print_frontend_url: str = "http://localhost:5173"
+    print_chromium_executable: str = ""
+    print_export_timeout_seconds: int = Field(default=600, ge=30, le=1800)
     public_asset_base_url: str = "http://localhost:8000/assets"
     web_asset_dir: Path = Path(__file__).resolve().parents[3] / "data" / "web"
     public_teacher_asset_base_url: str = "http://localhost:8000/assets/teacher"

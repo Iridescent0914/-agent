@@ -20,10 +20,12 @@ export function ReadOnlyMath({ latex, block = false }: { latex: string; block?: 
       mathfield.setAttribute('tabindex', '-1')
       mathfield.setAttribute('aria-label', `数学公式：${latex}`)
       host.replaceChildren(mathfield)
+      host.dataset.mathReady = 'true'
     })
 
     return () => {
       cancelled = true
+      delete host.dataset.mathReady
       mathfield?.remove()
     }
   }, [latex])

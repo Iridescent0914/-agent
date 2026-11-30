@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
+import math
 from io import BytesIO
 from pathlib import Path
 import re
@@ -42,19 +43,35 @@ def normalize_image(data: bytes) -> tuple[bytes, str, int, int]:
         raise GradingValidation("图片超过大小限制")
     try:
         with Image.open(BytesIO(data)) as source:
+            if source.format not in {"JPEG", "PNG", "WEBP"}:
+                raise GradingValidation("只支持 JPEG、PNG、WebP 图片，请重新导出")
+            width, height = source.size
+            # A document PNG can be tiny on disk but huge when decoded. Bound
+            # input memory independently from the stored image's pixel budget.
+            input_limit = min(80_000_000, max(settings.recognition_max_pixels * 4, settings.recognition_max_pixels))
+            if width <= 0 or height <= 0 or width * height > input_limit:
+                raise GradingValidation(f"图片分辨率 {width}×{height} 超过安全上限（{input_limit:,} 像素），请降低导出分辨率")
             source.verify()
         with Image.open(BytesIO(data)) as source:
-            if source.format not in {"JPEG", "PNG", "WEBP"}:
-                raise GradingValidation("只支持 JPEG、PNG、WebP")
             image = ImageOps.exif_transpose(source)
             width, height = image.size
-            if width <= 0 or height <= 0 or width * height > settings.recognition_max_pixels:
-                raise GradingValidation("图片像素超过限制")
+            if width * height > settings.recognition_max_pixels:
+                scale = math.sqrt(settings.recognition_max_pixels / (width * height))
+                image.thumbnail((max(1, int(width * scale)), max(1, int(height * scale))), Image.Resampling.LANCZOS)
+            # WPS may export a transparent page. Flatten it onto white before
+            # JPEG encoding; direct RGB conversion can turn the page black.
+            if image.mode in {"RGBA", "LA"} or "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                image = Image.new("RGB", rgba.size, "white")
+                image.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                image = image.convert("RGB")
+            width, height = image.size
             output = BytesIO()
-            image.convert("RGB").save(output, format="JPEG", quality=92, optimize=True)
+            image.save(output, format="JPEG", quality=92, optimize=True)
             return output.getvalue(), "image/jpeg", width, height
     except (UnidentifiedImageError, OSError) as exc:
-        raise GradingValidation("图片无法读取") from exc
+        raise GradingValidation("图片内容无法解码，请用图片查看器打开后重新另存为 PNG 或 JPEG") from exc
 
 
 def _run_out(db: Session, run: RecognitionRun) -> RecognitionRunOut:

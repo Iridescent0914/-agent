@@ -50,6 +50,22 @@ export function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   return apiRequest<T>(path, { signal })
 }
 
+export async function downloadAssignment(assignmentId: string, filename: string, signal?: AbortSignal): Promise<void> {
+  const response = await fetch(apiUrl(`/assignments/${assignmentId}/export`), { method: 'POST', signal })
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({})) as ApiErrorShape
+    throw new Error(body.message || body.detail || `导出失败（${response.status}）`)
+  }
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
 export function apiPost<T>(path: string, body: unknown, signal?: AbortSignal, headers?: Record<string, string>): Promise<T> {
   return apiRequest<T>(path, { method: 'POST', body: JSON.stringify(body), signal, headers: { 'Content-Type': 'application/json', ...headers } })
 }

@@ -7,6 +7,13 @@ import { RichQuestionText } from '../components/RichQuestionText'
 import { QuestionOptions } from '../components/QuestionOptions'
 import { PrintableFrozenAnswerCard, type AnswerCardPrintHandle } from '../components/PrintableFrozenAnswerCard'
 import type { PrintView } from '../types/recognition'
+import { printFilename } from '../utils/printFilename'
+import { preparePrint } from '../utils/preparePrint'
+
+// Set only by the server's isolated PDF renderer, never read from URL parameters.
+declare global {
+  interface Window { __PAPER_EXPORT__?: { view: PrintView; answerPages: string[] } }
+}
 
 export function PaperPrintPage() {
   const { paperInstanceId } = useParams()
@@ -17,6 +24,13 @@ export function PaperPrintPage() {
   const answerCard = useRef<AnswerCardPrintHandle>(null)
   const paperScope = useRef(paperInstanceId)
   paperScope.current = paperInstanceId
+  const exportData = window.__PAPER_EXPORT__?.view.paper_instance_id === paperInstanceId ? window.__PAPER_EXPORT__ : undefined
+  useEffect(() => {
+    if (!data) return
+    const previous = document.title
+    document.title = printFilename(data.assignment_title, data.student_code)
+    return () => { document.title = previous }
+  }, [data])
   useEffect(() => {
     if (!paperInstanceId) return
     const controller = new AbortController()
@@ -24,11 +38,20 @@ export function PaperPrintPage() {
     setError(null)
     setPrintError(null)
     setPrinting(false)
+    if (exportData) { setData(exportData.view); return () => controller.abort() }
     apiGet<PrintView>(`/paper-instances/${paperInstanceId}/print-view`, controller.signal)
       .then(value => { if (!controller.signal.aborted) setData(value) })
       .catch((reason: Error) => { if (!controller.signal.aborted) setError(reason.message) })
     return () => controller.abort()
   }, [paperInstanceId])
+  useEffect(() => {
+    if (!data || !exportData) return
+    let cancelled = false
+    preparePrint()
+      .then(() => { if (!cancelled) document.documentElement.dataset.pdfReady = 'true' })
+      .catch(() => { if (!cancelled) document.documentElement.dataset.pdfReady = 'error' })
+    return () => { cancelled = true; delete document.documentElement.dataset.pdfReady }
+  }, [data, exportData])
   async function printPaper() {
     const scope = paperScope.current
     setPrinting(true)
@@ -36,7 +59,7 @@ export function PaperPrintPage() {
     try {
       await answerCard.current?.prepare()
       if (scope !== paperScope.current) return
-      await Promise.all(Array.from(document.querySelectorAll<HTMLImageElement>('.print-question img')).map(image => image.decode()))
+      await preparePrint()
       if (scope !== paperScope.current) return
       window.print()
     } catch (reason) {
@@ -53,6 +76,10 @@ export function PaperPrintPage() {
     {!data.is_active && <Alert className="print-history-alert" type="warning" showIcon message="这是历史版本，请按本页短码收取答案" />}
     <header className="print-header"><Typography.Title level={2}>{data.assignment_title}</Typography.Title><Descriptions size="small" column={3}><Descriptions.Item label="学生编号">{data.student_code}</Descriptions.Item><Descriptions.Item label="版本">v{data.version_no}</Descriptions.Item><Descriptions.Item label="试卷短码">{data.instance_code}</Descriptions.Item></Descriptions></header>
     <main>{data.items.map((item) => <section className="print-question" key={item.id}><Typography.Title level={5}>第 {item.order_no} 题</Typography.Title><RichQuestionText text={String(item.question_snapshot.question_text ?? '')} assets={item.assets} />{item.options_snapshot != null && <QuestionOptions options={item.options_snapshot} assets={item.assets} />}</section>)}</main>
-    <PrintableFrozenAnswerCard data={data} ref={answerCard} key={`${data.paper_instance_id}:${data.version_no}`} />
+    {exportData?.answerPages.length ? <section className="print-answer-zone print-frozen-answer-zone" aria-label="答题卡">
+      {exportData.answerPages.map((url, index) => <div className="frozen-answer-page" key={index} data-answer-page-no={index + 1}>
+        <img src={url} alt={`答题卡 · 答题区域 · 第${index + 1}/${exportData.answerPages.length}页`} />
+      </div>)}
+    </section> : <PrintableFrozenAnswerCard data={data} ref={answerCard} key={`${data.paper_instance_id}:${data.version_no}`} />}
   </div>
 }
