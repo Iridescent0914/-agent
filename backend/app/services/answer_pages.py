@@ -12,6 +12,7 @@ from app.services.answer_card_artifacts import get_artifact
 from app.services.assessment import AssessmentProblem, now
 from app.services.assessment_protocol import input_hash
 from app.services.recognition_workflow import normalize_image
+from app.services.submission_workflow import GradingValidation
 
 MAX_IMAGES = 500
 MAX_STORED_BYTES = 128 * 1024 * 1024
@@ -147,8 +148,10 @@ def upload_image(db, paper_id, artifact_id, page_no, request, data):
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             image_data, _, width, height = normalize_image(data)
-    except (ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-        raise AssessmentProblem("INVALID_IMAGE", "图片无法读取、格式不支持或超过大小/像素限制", 422) from exc
+    except GradingValidation as exc:
+        raise AssessmentProblem("INVALID_IMAGE", str(exc), 422) from exc
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise AssessmentProblem("INVALID_IMAGE", "图片解码后的分辨率过大，请降低 WPS 导出分辨率后重试", 422) from exc
     if len(image_data) > get_settings().recognition_max_upload_bytes:
         raise AssessmentProblem("INVALID_IMAGE", "图片转码后超过大小限制", 413)
     _, collection = _write_scope(db, paper_id, artifact_id, page_no)

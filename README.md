@@ -128,6 +128,17 @@ docker compose ps
 
 #### 代码或依赖发生变化时
 
+学生打印页保存 PDF 时，默认文件名为“作业名-学生编号.pdf”。作业详情页在全部学生试卷均已发布、没有未确认草稿或撤回试卷时，可以点击“一键导出作业”：下载“作业名-全部学生.zip”，其中每位学生一份完整 PDF，题目在前、答题卡另页在后；导出范围覆盖全部学生，不受表格分页影响。
+
+批量 PDF 使用后端 Chromium 打印现有学生版页面。首次更新到此功能，需要安装镜像内新增的打印依赖并重启前端：
+
+```powershell
+docker compose up -d --build backend
+docker compose restart frontend
+```
+
+Compose 默认使用内部地址 `PRINT_FRONTEND_URL=http://frontend:5173`，整批最长等待 600 秒；本机独立运行后端时改为实际前端地址，并设置 `PRINT_CHROMIUM_EXECUTABLE` 指向已安装的 Chromium。导出期间不调用文本或视觉模型。作答照片支持 JPEG、PNG、WebP；较高分辨率图片会在安全上限内按比例缩至存储像素限制，透明背景铺白，避免 WPS 小体积大尺寸 PNG 被直接拒绝。
+
 当前源码通过目录挂载进入容器，普通 Python / TypeScript 源码修改会由后端 reload 和 Vite 自动加载，通常不需要重新构建镜像。
 
 获取新代码后应按实际改动类型执行，不需要每次重新构建镜像或安装 npm 包。**每一行命令执行完成后再执行下一行，不要粘连成一行。**

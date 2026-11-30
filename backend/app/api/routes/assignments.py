@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -25,9 +27,37 @@ from app.services.paper_workflow import (
     publish_paper,
 )
 from app.services.weekly_summary import create_weekly_summary, preview_weekly_summary
+from app.services import assignment_export
 
 
 router = APIRouter(prefix="/assignments", tags=["assignments"])
+
+
+@router.post("/{assignment_id}/export")
+def export_assignment(assignment_id: UUID, db: Session = Depends(get_db)):
+    if not assignment_export.EXPORT_SLOT.acquire(blocking=False):
+        raise HTTPException(503, "正在生成另一份作业，请稍后再试")
+    path = None
+    delivered = False
+    try:
+        filename, bundles = assignment_export.prepare_export(db, assignment_id)
+        # Persist/reuse answer-card identities before rendering; never keep row
+        # locks or a DB connection busy while Chromium loads the print page.
+        db.commit()
+        path = assignment_export.render_zip(bundles)
+        assignment_export.check_export_current(db, assignment_id, bundles)
+        delivered = True
+        return FileResponse(path, media_type="application/zip", filename=filename,
+                            headers={"Cache-Control": "no-store"},
+                            background=BackgroundTask(path.unlink, missing_ok=True))
+    except assignment_export.ExportUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except (LookupError, ValueError, RuntimeError) as exc:
+        raise _error(exc) from exc
+    finally:
+        if not delivered and path is not None:
+            path.unlink(missing_ok=True)
+        assignment_export.EXPORT_SLOT.release()
 
 
 def _error(exc: Exception) -> HTTPException:
