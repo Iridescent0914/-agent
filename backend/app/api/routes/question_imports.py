@@ -3,14 +3,14 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, Header, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models import QuestionImportBatch, QuestionImportItem
+from app.models import Question, QuestionImportBatch, QuestionImportItem
 from app.schemas.question_import_s5 import (
     S5AnswerClaimRequest, S5AnswerSourceRequest, S5IssueDecisionRequest,
     S5BulkDecisionRequest, S5BulkRevokeRequest, S5ItemDecisionRequest, S5PreflightRequest,
@@ -43,7 +43,9 @@ from app.services.question_import_s5_review import (
     read_item_reviews, revoke_bulk_decision,
 )
 from app.services.question_import_s6_preflight import preflight_commit
-from app.services.question_import_s6_commit import commit_import, complete_import_batch
+from app.services.question_import_s6_commit import (
+    commit_import, complete_import_batch, end_partial_import_batch, try_auto_complete_import_batch,
+)
 
 
 router = APIRouter(prefix="/question-imports", tags=["question-imports"])
@@ -64,6 +66,14 @@ class BatchOut(BaseModel):
     expires_at: datetime
     files_purged_at: datetime | None
     created_at: datetime
+
+
+class BatchPage(BaseModel):
+    items: list[BatchOut]
+    total: int
+    page: int
+    imported_counts: dict[str, int]
+    remaining_counts: dict[str, int]
 
 
 class CandidateOut(BaseModel):
@@ -155,6 +165,50 @@ def list_batches(db: Session = Depends(get_db)):
     return list(db.scalars(select(QuestionImportBatch).where(
         QuestionImportBatch.owner_scope == OWNER_SCOPE
     ).order_by(QuestionImportBatch.created_at.desc(), QuestionImportBatch.id.desc()).limit(100)))
+
+
+@router.get("/page", response_model=BatchPage)
+def page_batches(status_filter: str = Query("all", pattern="^(all|active|completed|ended_partial|cancelled|failed)$"),
+                 page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=50),
+                 db: Session = Depends(get_db)):
+    query = select(QuestionImportBatch).where(QuestionImportBatch.owner_scope == OWNER_SCOPE)
+    if status_filter == "active":
+        query = query.where(QuestionImportBatch.status.not_in((
+            "completed", "completed_with_unassigned", "ended_partial", "cancelled", "failed")))
+    elif status_filter == "completed":
+        query = query.where(QuestionImportBatch.status.in_(("completed", "completed_with_unassigned")))
+    elif status_filter != "all":
+        query = query.where(QuestionImportBatch.status == status_filter)
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = list(db.scalars(query.order_by(
+        QuestionImportBatch.created_at.desc(), QuestionImportBatch.id.desc(),
+    ).offset((page - 1) * page_size).limit(page_size)))
+    batch_ids = [row.id for row in rows]
+    remaining_counts: dict[str, int] = {}
+    imported_counts: dict[str, int] = {}
+    if batch_ids:
+        items = list(db.scalars(select(QuestionImportItem).where(
+            QuestionImportItem.batch_id.in_(batch_ids),
+        )))
+        item_batches = {item.id: item.batch_id for item in items}
+        for item in items:
+            payload = item.payload or {}
+            if not item.is_fake and not payload.get("teacher_deleted_at") and not payload.get("imported_question_id"):
+                key = str(item.batch_id)
+                remaining_counts[key] = remaining_counts.get(key, 0) + 1
+        question_filter = Question.import_batch_id.in_(batch_ids)
+        if item_batches:
+            question_filter = or_(question_filter, Question.import_item_id.in_(item_batches))
+        for direct_batch_id, item_id in db.execute(select(
+            Question.import_batch_id, Question.import_item_id,
+        ).where(question_filter)):
+            batch_id = direct_batch_id if direct_batch_id in batch_ids else item_batches.get(item_id)
+            if batch_id is not None:
+                key = str(batch_id)
+                imported_counts[key] = imported_counts.get(key, 0) + 1
+    return {"items": rows, "total": total, "page": page,
+            "imported_counts": imported_counts,
+            "remaining_counts": remaining_counts}
 
 
 @router.get("/s2-config")
@@ -268,6 +322,11 @@ def complete_s6_import(batch_id: UUID, db: Session = Depends(get_db)):
     return complete_import_batch(db, batch_id)
 
 
+@router.post("/{batch_id}/s6/end-partial")
+def end_partial_s6_import(batch_id: UUID, db: Session = Depends(get_db)):
+    return end_partial_import_batch(db, batch_id)
+
+
 @router.get("/{batch_id}/s5/summary")
 def read_s5_summary(batch_id: UUID, db: Session = Depends(get_db)):
     return import_review_summary(db, batch_id)
@@ -281,13 +340,19 @@ def read_s5_reviews(batch_id: UUID, db: Session = Depends(get_db)):
 @router.post("/{batch_id}/s5/items/{item_id}/decision")
 def save_s5_item_decision(batch_id: UUID, item_id: UUID, request: S5ItemDecisionRequest,
                           db: Session = Depends(get_db)):
-    return decide_item(db, batch_id, item_id, request)
+    result = decide_item(db, batch_id, item_id, request)
+    db.commit()
+    try_auto_complete_import_batch(db, batch_id)
+    return result
 
 
 @router.post("/{batch_id}/s5/items/bulk-decision")
 def save_s5_bulk_decision(batch_id: UUID, request: S5BulkDecisionRequest,
                           db: Session = Depends(get_db)):
-    return decide_items_bulk(db, batch_id, request)
+    result = decide_items_bulk(db, batch_id, request)
+    db.commit()
+    try_auto_complete_import_batch(db, batch_id)
+    return result
 
 
 @router.post("/{batch_id}/s5/items/bulk-revoke")
@@ -299,7 +364,10 @@ def revoke_s5_bulk_decision(batch_id: UUID, request: S5BulkRevokeRequest,
 @router.post("/{batch_id}/s5/issues/decision")
 def save_s5_issue_decision(batch_id: UUID, request: S5IssueDecisionRequest,
                            db: Session = Depends(get_db)):
-    return decide_issue(db, batch_id, request)
+    result = decide_issue(db, batch_id, request)
+    db.commit()
+    try_auto_complete_import_batch(db, batch_id)
+    return result
 
 
 @router.post("/{batch_id}/s5/issues/claim-answer")
@@ -318,9 +386,12 @@ def save_s5_answer_source(batch_id: UUID, item_id: UUID, request: S5AnswerSource
 def save_catalog_match_decision(batch_id: UUID, item_id: UUID, match_id: UUID,
                                 request: CatalogDecisionRequest,
                                 db: Session = Depends(get_db)):
-    return decide_catalog_match(db, batch_id, item_id, match_id,
-                                expected_revision=request.expected_revision,
-                                decision=request.decision, reason=request.reason)
+    result = decide_catalog_match(db, batch_id, item_id, match_id,
+                                  expected_revision=request.expected_revision,
+                                  decision=request.decision, reason=request.reason)
+    db.commit()
+    try_auto_complete_import_batch(db, batch_id)
+    return result
 
 
 @router.post("/{batch_id}/s5/items/{item_id}/figure-text-confirmation", response_model=CandidateOut)
@@ -354,7 +425,10 @@ def collect_images(batch_id: UUID, db: Session = Depends(get_db)):
 
 @router.post("/{batch_id}/s5/images/discard-unmatched")
 def discard_unmatched_question_images(batch_id: UUID, db: Session = Depends(get_db)):
-    return discard_unmatched_images(db, batch_id)
+    result = discard_unmatched_images(db, batch_id)
+    db.commit()
+    try_auto_complete_import_batch(db, batch_id)
+    return result
 
 
 @router.get("/{batch_id}/s3/images/{asset_id}/content")
@@ -457,4 +531,6 @@ def patch_item(batch_id: UUID, item_id: UUID, request: CandidateUpdate,
 def delete_item(batch_id: UUID, item_id: UUID, request: CandidateDelete,
                 db: Session = Depends(get_db)):
     delete_teacher_candidate(db, batch_id, item_id, expected_revision=request.expected_revision)
+    db.commit()
+    try_auto_complete_import_batch(db, batch_id)
     return {"deleted": True}

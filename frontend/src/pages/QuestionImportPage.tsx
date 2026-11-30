@@ -5,6 +5,8 @@ import { RichQuestionText } from '../components/RichQuestionText'
 
 type Batch = {
   id: string
+  imported_count?: number
+  remaining_count?: number
   source_mode: string
   status: string
   stage: string
@@ -20,6 +22,9 @@ type Batch = {
   expires_at: string
   files_purged_at: string | null
 }
+
+type BatchPage = { items: Batch[]; total: number; page: number;
+  imported_counts: Record<string, number>; remaining_counts: Record<string, number> }
 
 function isDedupeInputTooLarge(batch: Batch): boolean {
   return batch.checkpoint?.s3?.global_dedupe?.error_code === 'S3_GLOBAL_TOO_LARGE'
@@ -159,7 +164,7 @@ type S6PreflightRow = { item_id: string; ordinal: number | null; current_revisio
 type S6Preflight = { items: S6PreflightRow[]; summary: { selected: number; eligible: number; blocked: number;
   library_only: number; direct_pool: number } }
 type S6Result = { count: number; replayed: boolean; items: Array<{ item_id: string; question_id: string;
-  route: 'library_only' | 'direct_pool'; grading_readiness: string }> }
+  route: 'library_only' | 'direct_pool'; grading_readiness: string }>; batch_status?: string; cleanup_pending?: boolean }
 type S6Draft = { selectedIds: string[]; preflight: S6Preflight | null; requestItems: S6Selection[] | null;
   pendingRequest: S6Request | null; result: S6Result | null; serverBlockers: S6PreflightRow[] | null }
 
@@ -271,7 +276,8 @@ function teacherFacingBatch(batch: Batch): Batch {
 }
 
 function stageLabel(batch: Batch): string {
-  if (batch.stage === 's6_completed') return batch.status === 'completed_with_unassigned'
+  if (batch.status === 'ended_partial') return '已结束（部分入库）'
+  if (batch.status === 'completed' || batch.status === 'completed_with_unassigned') return batch.status === 'completed_with_unassigned'
     ? '批次已完成，部分来源材料未分配' : '批次已完成'
   if (batch.stage === 'awaiting_s2') return '文件已校验，等待题目识别'
   if (batch.stage === 's2_queued') return '等待识别题目文件'
@@ -345,6 +351,8 @@ export function QuestionImportPage() {
   const [questionFile, setQuestionFile] = useState<File | null>(null)
   const [answerFile, setAnswerFile] = useState<File | null>(null)
   const [batches, setBatches] = useState<Batch[]>([])
+  const [batchFilter, setBatchFilter] = useState('all')
+  const [batchTotal, setBatchTotal] = useState(0)
   const reloadSequence = useRef(0)
   const [batchPage, setBatchPage] = useState(1)
   const [focusedBatchId, setFocusedBatchId] = useState<string | null>(null)
@@ -425,12 +433,25 @@ export function QuestionImportPage() {
   async function reload(focusBatchId?: string) {
     const sequence = ++reloadSequence.current
     try {
-      const rows = (await apiGet<Batch[]>('/question-imports')).map(teacherFacingBatch)
+      const locateNewBatch = !!focusBatchId && !batches.some((batch) => batch.id === focusBatchId)
+      const filter = locateNewBatch ? 'all' : batchFilter
+      const page = locateNewBatch ? 1 : batchPage
+      const response = await apiGet<BatchPage>(`/question-imports/page?status_filter=${filter}&page=${page}&page_size=10`)
+      const rows = response.items.map((batch) => teacherFacingBatch({
+        ...batch, imported_count: response.imported_counts[batch.id] || 0,
+        remaining_count: response.remaining_counts[batch.id] || 0,
+      }))
       if (sequence !== reloadSequence.current) return
       setBatches(rows)
+      setBatchTotal(response.total)
       if (focusBatchId) {
-        const index = rows.findIndex((batch) => batch.id === focusBatchId)
-        if (index >= 0) setBatchPage(Math.floor(index / 10) + 1)
+        if (locateNewBatch) {
+          setBatchFilter('all')
+          setBatchPage(1)
+        }
+        setFocusedBatchId(focusBatchId)
+      } else if (page > 1 && rows.length === 0 && response.total > 0) {
+        setBatchPage(Math.ceil(response.total / 10))
       }
     }
     catch (error) {
@@ -442,10 +463,13 @@ export function QuestionImportPage() {
 
   useEffect(() => {
     void reload()
-    void apiGet<S2Config>('/question-imports/s2-config').then(setS2Config).catch(() => undefined)
-    void apiGet<LabelCatalogPoint[]>('/question-imports/label-catalog').then(setLabelCatalog).catch(() => undefined)
     const timer = window.setInterval(() => { void reload() }, 10000)
     return () => window.clearInterval(timer)
+  }, [batchFilter, batchPage])
+
+  useEffect(() => {
+    void apiGet<S2Config>('/question-imports/s2-config').then(setS2Config).catch(() => undefined)
+    void apiGet<LabelCatalogPoint[]>('/question-imports/label-catalog').then(setLabelCatalog).catch(() => undefined)
   }, [])
 
   useEffect(() => {
@@ -521,6 +545,28 @@ export function QuestionImportPage() {
       content: '取消后任务将停止处理，当前没有恢复操作；如需继续导入，须重新上传文件。已暂存的题目、答案和文件不会立即删除。',
       okText: '确认取消任务', okType: 'danger', cancelText: '继续保留任务',
       onOk: () => act(batch.id, 'cancel'),
+    })
+  }
+
+  function confirmEndPartial(batch: Batch) {
+    const allSubmitted = batch.status === 'cancelled' && !batch.remaining_count
+    Modal.confirm({
+      title: allSubmitted ? '将批次标记为已完成？' : '结束该部分入库任务？',
+      content: allSubmitted
+        ? `已有 ${batch.imported_count || 0} 题正式入库，未发现仍待入库的候选题。确认后将清理批次工作文件，正式题目和题图保留。`
+        : `已有 ${batch.imported_count || 0} 题正式入库。结束后其余候选题不再处理，批次工作文件将清理；已入库题目及正式题图保留。`,
+      okText: allSubmitted ? '标记为已完成' : '结束（部分入库）', okType: 'danger', cancelText: '继续保留',
+      onOk: async () => {
+        setLoading(true)
+        try {
+          const result = await apiPost<{ status: string; cleanup_pending: boolean }>(`/question-imports/${batch.id}/s6/end-partial`, {})
+          if (selectedBatchId === batch.id) closeCandidateModal()
+          await reload(batch.id)
+          const statusLabel = result.status === 'ended_partial' ? '任务已结束（部分入库）' : '批次已完成'
+          message.success(result.cleanup_pending ? `${statusLabel}，临时文件将在后续清理` : `${statusLabel}，临时文件已清理`)
+        } catch (error) { message.error(error instanceof Error ? error.message : '结束任务失败') }
+        finally { setLoading(false) }
+      },
     })
   }
 
@@ -940,6 +986,10 @@ export function QuestionImportPage() {
       setS6Draft((current) => current ? { ...current, pendingRequest: null, result,
         preflight: null, requestItems: null, serverBlockers: null } : current)
       message.success(result.replayed ? `已找回上次提交结果，共 ${result.count} 题` : `已正式入库 ${result.count} 题`)
+      if (['completed', 'completed_with_unassigned'].includes(result.batch_status || '')) {
+        closeCandidateModal()
+        message.success(result.cleanup_pending ? '批次已自动完成，临时文件将在后续清理' : '批次已自动完成，临时文件已清理')
+      }
       const refreshed = await Promise.allSettled([
         apiGet<Candidate[]>(`/question-imports/${batchId}/items`).then(setCandidates),
         refreshS5(batchId), reload(batchId),
@@ -1861,9 +1911,14 @@ export function QuestionImportPage() {
         {uploading && <Progress percent={progress} />}
       </Space>
     </Card>
-    <Card title="导入批次">
+    <Card title="导入批次" extra={<Select aria-label="筛选导入任务" value={batchFilter} style={{ width: 190 }}
+      onChange={(value) => { setBatchFilter(value); setBatchPage(1) }} options={[
+        { value: 'all', label: '全部任务' }, { value: 'active', label: '进行中' },
+        { value: 'completed', label: '已完成' }, { value: 'ended_partial', label: '已结束（部分入库）' },
+        { value: 'cancelled', label: '已取消' }, { value: 'failed', label: '失败' },
+      ]} />}>
       <Table rowKey="id" dataSource={batches} locale={{ emptyText: <Empty description="暂无导入批次" /> }}
-        pagination={{ current: batchPage, pageSize: 10, onChange: setBatchPage }}
+        pagination={{ current: batchPage, pageSize: 10, total: batchTotal, onChange: setBatchPage }}
         columns={[
           { title: '上传时间', dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString('zh-CN') },
           { title: '场景', dataIndex: 'source_mode', render: (value: string) => modeLabels[value] || value },
@@ -1884,8 +1939,9 @@ export function QuestionImportPage() {
              {batch.stage === 's2_completed' && batch.checkpoint?.s3?.labels?.status === 'completed' && <Button disabled={!s2Config?.ready || !!batch.files_purged_at} onClick={() => confirmLabels(batch, true)}>全部重新打标签</Button>}
              {batch.status === 'failed' && batch.error_code !== 'S2_REVIEW_REQUIRED' && skippableS2Page(batch) === null && !batch.files_purged_at && <Button disabled={loading} onClick={() => confirmRetry(batch)}>{batch.error_code === 'INCOMPLETE_MODEL_OUTPUT' ? '自动调整页段并重试' : '重试'}</Button>}
              {skippableS2Page(batch) !== null && <Button danger disabled={loading} onClick={() => confirmSkipS2Page(batch, skippableS2Page(batch)!)}>跳过第 {skippableS2Page(batch)} 页并继续</Button>}
-             {!['cancelled', 'completed', 'completed_with_unassigned'].includes(batch.status) && <Button disabled={loading} onClick={() => confirmCancel(batch)}>取消</Button>}
-             {batch.status === 'cancelled' && <Button danger disabled={loading} onClick={() => confirmDeleteBatch(batch)}>永久删除</Button>}
+             {['review_pending', 'failed', 'cancelled'].includes(batch.status) && !!batch.imported_count && (batch.status === 'cancelled' || !!batch.remaining_count) && <Button disabled={loading} onClick={() => confirmEndPartial(batch)}>{batch.status === 'cancelled' ? batch.remaining_count ? '改为已结束（部分入库）' : '标记为已完成' : '结束（部分入库）'}</Button>}
+             {!['cancelled', 'completed', 'completed_with_unassigned', 'ended_partial'].includes(batch.status) && !batch.imported_count && <Button disabled={loading} onClick={() => confirmCancel(batch)}>取消</Button>}
+             {batch.status === 'cancelled' && !batch.imported_count && <Button danger disabled={loading} onClick={() => confirmDeleteBatch(batch)}>永久删除</Button>}
            </Space> },
         ]} />
     </Card>

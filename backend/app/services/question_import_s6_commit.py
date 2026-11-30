@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import exists, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -29,6 +30,17 @@ from app.services.question_import_s4_review import read_catalog_review
 from app.services.question_import_s5_review import read_item_reviews
 from app.services.question_import_s6_preflight import preflight_commit
 from app.services.question_review import promote_question
+
+
+logger = logging.getLogger(__name__)
+
+
+def _has_formal_question(db: Session, batch_id: uuid.UUID) -> bool:
+    return db.scalar(select(Question.id).where(or_(
+        Question.import_batch_id == batch_id,
+        Question.import_item_id.in_(select(QuestionImportItem.id).where(
+            QuestionImportItem.batch_id == batch_id)),
+    )).limit(1)) is not None
 
 
 def _request_signature(request: S6CommitRequest) -> str:
@@ -103,6 +115,45 @@ def _discard_after_last_commit(db: Session, batch_id: uuid.UUID) -> None:
             raise
 
 
+def try_auto_complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
+    completion = None
+    try:
+        completion = complete_import_batch(db, batch_id, automatic=True)
+    except Exception:
+        # Formal questions have already been committed; report their success.
+        db.rollback()
+        logger.exception("Automatic completion failed for import batch %s", batch_id)
+    batch = db.get(QuestionImportBatch, batch_id)
+    return {"batch_status": batch.status,
+            "cleanup_pending": completion["cleanup_pending"] if completion else
+            batch.status in {"completed", "completed_with_unassigned"} and batch.files_purged_at is None}
+
+
+def reconcile_ready_import_batches(db: Session) -> int:
+    """Finish already committed batches left open before automatic completion existed."""
+    batch_ids = list(db.scalars(select(QuestionImportBatch.id).where(
+        QuestionImportBatch.owner_scope == OWNER_SCOPE,
+        QuestionImportBatch.status.in_(("review_pending", "completed", "completed_with_unassigned")),
+        QuestionImportBatch.files_purged_at.is_(None),
+        or_(
+            exists(select(Question.id).where(Question.import_batch_id == QuestionImportBatch.id)),
+            exists(select(Question.id).join(
+                QuestionImportItem, Question.import_item_id == QuestionImportItem.id,
+            ).where(QuestionImportItem.batch_id == QuestionImportBatch.id)),
+        ),
+    ).order_by(QuestionImportBatch.created_at, QuestionImportBatch.id).limit(100)))
+    completed = 0
+    for batch_id in batch_ids:
+        try:
+            result = try_auto_complete_import_batch(db, batch_id)
+            completed += result["batch_status"] in {"completed", "completed_with_unassigned"}
+        except Exception:
+            logger.exception("Could not reconcile import batch %s", batch_id)
+        finally:
+            db.rollback()
+    return completed
+
+
 def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) -> dict[str, Any]:
     """Commit the selected set once, with fresh checks under catalog and candidate locks."""
     signature = _request_signature(request)
@@ -120,7 +171,8 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
             raise ImportProblem("OPERATION_CONFLICT", "同一操作编号对应不同题目清单", 409)
         if batch.status == "review_pending" and batch.files_purged_at is None:
             _discard_after_last_commit(db, batch_id)
-        return {**prior.result, "replayed": True}
+        return {**prior.result, "replayed": True,
+                **try_auto_complete_import_batch(db, batch_id)}
 
     ids = [row.item_id for row in request.items]
     locked = {item.id: item for item in db.scalars(select(QuestionImportItem).where(
@@ -210,19 +262,23 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
     # The commit is durable before temporary files are removed. A retry of the
     # same operation safely resumes this cleanup if it was interrupted.
     _discard_after_last_commit(db, batch_id)
-    return result
+    return {**result, **try_auto_complete_import_batch(db, batch_id)}
 
 
-def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
-    """Close a reviewed batch explicitly, then release temporary source files."""
+def complete_import_batch(db: Session, batch_id: uuid.UUID, *, automatic: bool = False) -> dict[str, Any] | None:
+    """Close a reviewed batch and release temporary files when its work is resolved."""
     batch = db.scalar(select(QuestionImportBatch).where(
         QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE,
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
     if batch.status not in {"review_pending", "completed", "completed_with_unassigned"}:
+        if automatic:
+            return None
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不能完成", 409)
     if batch.status == "review_pending":
+        if automatic and not _has_formal_question(db, batch_id):
+            return None
         s3 = (batch.checkpoint or {}).get("s3") or {}
         if (batch.stage != "s2_completed"
                 or (s3.get("global_dedupe") or {}).get("status") != "completed"
@@ -230,6 +286,8 @@ def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
                     and (s3.get("separate_answers") or {}).get("status") != "completed")
                 or any((s3.get(task) or {}).get("status") in {"queued", "processing"}
                        for task in ("answer_model_matching", "answer_generation", "labels"))):
+            if automatic:
+                return None
             raise ImportProblem("COMMIT_CONFLICT", "识别、去重或标签任务尚未结束，不能完成批次", 409)
         items = list(db.scalars(select(QuestionImportItem).where(
             QuestionImportItem.batch_id == batch_id,
@@ -253,6 +311,8 @@ def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
             unresolved.append({"item_id": str(item.id), "ordinal": item.ordinal,
                                "reason": "题目仍待审核或已审核但未正式提交"})
         if unresolved:
+            if automatic:
+                return None
             raise ImportProblem("S6_BATCH_INCOMPLETE", "还有候选题未处理，本批次不能完成", 409,
                                 details=unresolved)
         issues = list_review_issues(db, batch_id)
@@ -262,6 +322,8 @@ def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
         image_assets = ((((batch.checkpoint or {}).get("s3") or {}).get("images") or {}).get("assets") or [])
         unassigned_images = sum(str(asset.get("asset_id")) not in linked_assets
                                 and not asset.get("duplicate_of_kept_image") for asset in image_assets)
+        if automatic and (open_issues or unassigned_images):
+            return None
         batch.status = "completed_with_unassigned" if open_issues or unassigned_images else "completed"
         batch.stage = "s6_completed"
         db.add(QuestionImportAuditEvent(
@@ -271,6 +333,10 @@ def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
         ))
         db.commit()
 
+    return _cleanup_terminal_batch(db, batch)
+
+
+def _cleanup_terminal_batch(db: Session, batch: QuestionImportBatch) -> dict[str, Any]:
     cleanup_pending = False
     if batch.files_purged_at is None:
         folder = get_settings().question_import_dir.resolve() / str(batch.id)
@@ -285,6 +351,69 @@ def complete_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
             except OSError:
                 db.rollback()
                 cleanup_pending = True
-    return {"batch_id": str(batch_id), "status": batch.status, "stage": batch.stage,
+    return {"batch_id": str(batch.id), "status": batch.status, "stage": batch.stage,
             "files_purged_at": batch.files_purged_at.isoformat() if batch.files_purged_at else None,
             "cleanup_pending": cleanup_pending}
+
+
+def end_partial_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
+    """Stop a partially committed batch while keeping formal question provenance."""
+    batch = db.scalar(select(QuestionImportBatch).where(
+        QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE,
+    ).with_for_update())
+    if batch is None:
+        raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    if batch.status == "ended_partial":
+        return _cleanup_terminal_batch(db, batch)
+    if batch.status not in {"review_pending", "failed", "cancelled"}:
+        raise ImportProblem("COMMIT_CONFLICT", "当前批次不能结束为部分入库", 409)
+    if not _has_formal_question(db, batch_id):
+        raise ImportProblem("COMMIT_CONFLICT", "尚无正式入库题目，请使用取消任务", 409)
+    items = list(db.scalars(select(QuestionImportItem).where(
+        QuestionImportItem.batch_id == batch_id,
+    )))
+    remaining = sum(not item.is_fake and not (item.payload or {}).get("teacher_deleted_at")
+                    and not (item.payload or {}).get("imported_question_id") for item in items)
+    if not remaining:
+        if batch.status != "cancelled":
+            raise ImportProblem("COMMIT_CONFLICT", "候选题已全部处理，请完成批次", 409)
+        issues = list_review_issues(db, batch_id)
+        open_issues = sum(not (row.get("handling") or {}).get("valid") for row in issues)
+        linked_assets = {str(asset_id) for item in items if not (item.payload or {}).get("teacher_deleted_at")
+                         for asset_id in (((item.payload or {}).get("content") or {}).get("asset_ids") or [])}
+        image_assets = ((((batch.checkpoint or {}).get("s3") or {}).get("images") or {}).get("assets") or [])
+        unassigned_images = sum(str(asset.get("asset_id")) not in linked_assets
+                                and not asset.get("duplicate_of_kept_image") for asset in image_assets)
+        batch.status = "completed_with_unassigned" if open_issues or unassigned_images else "completed"
+        batch.stage = "s6_completed"
+        db.add(QuestionImportAuditEvent(
+            batch_id=batch_id, item_id=None, kind="complete", decision=batch.status,
+            detail={"reconciled_from": "cancelled", "unresolved_issues": open_issues,
+                    "unassigned_images": unassigned_images}, actor_scope=OWNER_SCOPE,
+        ))
+        db.commit()
+        return _cleanup_terminal_batch(db, batch)
+    checkpoint = dict(batch.checkpoint or {})
+    s3 = dict(checkpoint.get("s3") or {})
+    for name in ("global_dedupe", "separate_answers", "answer_model_matching",
+                 "answer_generation", "labels"):
+        task = s3.get(name)
+        if isinstance(task, dict) and task.get("status") in {
+            "queued", "processing", "running", "auto_claimed",
+        }:
+            s3[name] = {**task, "status": "cancelled"}
+            s3[name].pop("worker_token", None)
+            s3[name].pop("lease_until", None)
+    if s3:
+        checkpoint["s3"] = s3
+        batch.checkpoint = checkpoint
+    batch.status = "ended_partial"
+    batch.stage = "s6_ended_partial"
+    batch.worker_token = None
+    batch.lease_until = None
+    db.add(QuestionImportAuditEvent(
+        batch_id=batch_id, item_id=None, kind="complete", decision="ended_partial",
+        detail={"remaining_candidates": remaining}, actor_scope=OWNER_SCOPE,
+    ))
+    db.commit()
+    return _cleanup_terminal_batch(db, batch)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 import pytest
@@ -11,14 +12,16 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.main import app
-from app.models import Question, QuestionImportAuditEvent, QuestionImportCommit
+from app.models import Question, QuestionImportAuditEvent, QuestionImportBatch, QuestionImportCommit
 from app.schemas.question_import_s5 import S5ItemDecisionRequest
 from app.schemas.question_import_s6 import S6CommitRequest
-from app.services.question_import import ImportProblem
+from app.services.question_import import ImportProblem, cancel_batch
 from app.services.question_import_s4_review import _candidate_signature
 from app.services.question_import_s3_images import list_images
 from app.services.question_import_s5_review import decide_item
-from app.services.question_import_s6_commit import commit_import, complete_import_batch
+from app.services.question_import_s6_commit import (
+    commit_import, complete_import_batch, end_partial_import_batch, reconcile_ready_import_batches,
+)
 from app.services.question_policy import automatic_pool_ready
 from tests.test_question_import_s5_preflight import _case, _second_item, db  # noqa: F401
 
@@ -72,11 +75,15 @@ def test_library_commit_creates_formal_question_and_replays_once(db):
     assert question.correct_answer is None
     assert item.payload["imported_question_id"] == str(question.id)
     assert first["count"] == 1 and first["replayed"] is False
+    assert first["batch_status"] == batch.status == "completed"
+    assert batch.files_purged_at is not None
 
     replay = commit_import(db, batch.id, request)
     assert replay["items"] == first["items"] and replay["replayed"] is True
     assert db.scalar(select(QuestionImportCommit).where(
-        QuestionImportCommit.batch_id == batch.id)).result == first
+        QuestionImportCommit.batch_id == batch.id)).result == {
+            key: value for key, value in first.items() if key not in {"batch_status", "cleanup_pending"}
+        }
 
     conflict = _request([(item, approval)], operation_id=request.operation_id)
     conflict.items[0].expected_revision += 1
@@ -157,8 +164,9 @@ def test_last_commit_auto_deletes_only_unmatched_temporary_images(db, tmp_path, 
     commit_import(db, batch.id, _request([(second, second_approval)]))
     assert not orphan.exists()
     linked = get_settings().question_import_dir / str(batch.id) / f"s3-image-{uuid.UUID(linked_id).hex}.png"
-    assert linked.exists()
-    assert [row["asset_id"] for row in list_images(db, batch.id)["assets"]] == [linked_id]
+    assert not linked.exists()
+    assert batch.status == "completed"
+    assert (get_settings().teacher_asset_dir / f"{uuid.uuid5(batch.id, linked_id).hex}.png").exists()
     cleanup = db.scalar(select(QuestionImportAuditEvent).where(
         QuestionImportAuditEvent.batch_id == batch.id,
         QuestionImportAuditEvent.kind == "image_cleanup"))
@@ -219,6 +227,7 @@ def test_complete_requires_all_candidates_resolved_and_is_repeatable(db):
     assert uncommitted.value.code == "S6_BATCH_INCOMPLETE"
     request = _request([(item, approval)])
     commit_import(db, batch.id, request)
+    assert batch.status == "completed"
     completed = complete_import_batch(db, batch.id)
     assert completed["status"] == "completed"
     assert completed["stage"] == "s6_completed"
@@ -238,10 +247,168 @@ def test_complete_purges_temporary_source_after_formal_commit(db, tmp_path, monk
     approval = _approve(db, batch, item)
     result = commit_import(db, batch.id, _request([(item, approval)]))
     question_id = uuid.UUID(result["items"][0]["question_id"])
+    assert batch.status == "completed"
+    assert not source.exists()
     closed = complete_import_batch(db, batch.id)
     assert closed["files_purged_at"] is not None
     assert not source.exists()
     assert db.get(Question, question_id) is not None
+
+
+@pytest.mark.parametrize("status", ["completed", "completed_with_unassigned"])
+def test_completed_batch_cannot_be_cancelled_even_with_old_stage(db, status):
+    batch, _, _ = _case(db)
+    batch.status = status
+    batch.stage = "cancelled"
+    db.flush()
+
+    with pytest.raises(ImportProblem) as error:
+        cancel_batch(db, batch.id)
+
+    assert error.value.code == "COMMIT_CONFLICT"
+    assert batch.status == status
+    assert batch.stage == "cancelled"
+
+
+def test_partial_end_keeps_formal_question_and_cleans_files(db, tmp_path, monkeypatch):
+    batch, first, _ = _case(db)
+    _second_item(db, batch, first)
+    monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    source_id = uuid.uuid4()
+    batch.files = [{"file_id": str(source_id), "original_name": "questions.pdf", "role": "questions"}]
+    source = get_settings().question_import_dir / str(batch.id) / source_id.hex
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"temporary source")
+    approval = _approve(db, batch, first)
+    result = commit_import(db, batch.id, _request([(first, approval)]))
+    assert result["batch_status"] == "review_pending"
+    assert source.exists()
+
+    with pytest.raises(ImportProblem) as error:
+        cancel_batch(db, batch.id)
+    assert error.value.code == "COMMIT_CONFLICT"
+    ended = end_partial_import_batch(db, batch.id)
+    assert ended["status"] == "ended_partial"
+    assert ended["cleanup_pending"] is False
+    assert not source.exists()
+    assert db.get(Question, uuid.UUID(result["items"][0]["question_id"])) is not None
+    assert end_partial_import_batch(db, batch.id)["status"] == "ended_partial"
+
+
+def test_last_rejected_candidate_completes_after_prior_formal_commit(db):
+    batch, first, _ = _case(db)
+    second = _second_item(db, batch, first)
+    approval = _approve(db, batch, first)
+    result = commit_import(db, batch.id, _request([(first, approval)]))
+    assert result["batch_status"] == "review_pending"
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).post(
+            f"/api/v1/question-imports/{batch.id}/s5/items/{second.id}/decision",
+            json={"expected_revision": second.revision, "decision": "rejected",
+                  "reason": "题目不适合本批次"},
+        )
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert response.status_code == 200
+    assert batch.status == "completed"
+    assert batch.files_purged_at is not None
+
+
+def test_previously_cancelled_partial_batch_can_be_ended(db):
+    batch, first, _ = _case(db)
+    _second_item(db, batch, first)
+    approval = _approve(db, batch, first)
+    commit_import(db, batch.id, _request([(first, approval)]))
+    batch.status = "cancelled"
+    batch.stage = "cancelled"
+    db.commit()
+    result = end_partial_import_batch(db, batch.id)
+    assert result["status"] == "ended_partial"
+    assert result["files_purged_at"] is not None
+
+
+def test_previously_cancelled_fully_imported_batch_can_be_completed(db):
+    batch, item, _ = _case(db)
+    approval = _approve(db, batch, item)
+    commit_import(db, batch.id, _request([(item, approval)]))
+    batch.status = "cancelled"
+    batch.stage = "cancelled"
+    batch.files_purged_at = None
+    db.commit()
+    result = end_partial_import_batch(db, batch.id)
+    assert result["status"] == "completed"
+    assert result["files_purged_at"] is not None
+
+
+def test_maintenance_finishes_previously_committed_ready_batch(db):
+    batch, item, _ = _case(db)
+    approval = _approve(db, batch, item)
+    commit_import(db, batch.id, _request([(item, approval)]))
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.files_purged_at = None
+    db.commit()
+    assert reconcile_ready_import_batches(db) >= 1
+    assert batch.status == "completed"
+    assert batch.files_purged_at is not None
+
+
+def test_batch_page_filters_partially_ended_tasks(db):
+    batch, _, _ = _case(db)
+    batch.status = "ended_partial"
+    batch.stage = "s6_ended_partial"
+    db.flush()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        client = TestClient(app)
+        response = client.get("/api/v1/question-imports/page",
+                              params={"status_filter": "ended_partial", "page": 1, "page_size": 10})
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert response.status_code == 200
+    assert any(row["id"] == str(batch.id) for row in response.json()["items"])
+    assert response.json()["total"] >= 1
+
+
+def test_batch_page_counts_formal_question_linked_through_item(db):
+    batch, item, _ = _case(db)
+    approval = _approve(db, batch, item)
+    result = commit_import(db, batch.id, _request([(item, approval)]))
+    question = db.get(Question, uuid.UUID(result["items"][0]["question_id"]))
+    question.import_batch_id = None
+    batch.status = "cancelled"
+    batch.stage = "cancelled"
+    db.commit()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).get("/api/v1/question-imports/page",
+                                       params={"status_filter": "cancelled"})
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert response.status_code == 200
+    assert response.json()["imported_counts"][str(batch.id)] == 1
+
+
+def test_batch_history_can_page_past_first_hundred(db):
+    batch, _, _ = _case(db)
+    db.add_all(QuestionImportBatch(
+        id=uuid.uuid4(), owner_scope=batch.owner_scope, request_fingerprint=uuid.uuid4().hex,
+        catalog_snapshot_sha256=batch.catalog_snapshot_sha256, source_mode=batch.source_mode,
+        status="completed", stage="s6_completed", files=[], checkpoint={},
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        files_purged_at=datetime.now(timezone.utc),
+    ) for _ in range(100))
+    db.flush()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = TestClient(app).get("/api/v1/question-imports/page",
+                                       params={"status_filter": "all", "page": 11, "page_size": 10})
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert response.status_code == 200
+    assert response.json()["total"] >= 101
+    assert response.json()["items"]
 
 
 def test_complete_http_reports_unfinished_candidates(db):

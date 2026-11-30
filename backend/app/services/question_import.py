@@ -26,8 +26,8 @@ from app.services.knowledge_catalog import CATALOG_PATH, formal_kp, formal_liter
 
 
 OWNER_SCOPE = "internal-demo"
-FINISHED = {"completed", "completed_with_unassigned", "cancelled", "failed"}
-PURGEABLE_FOR_CAP = {"completed", "completed_with_unassigned", "cancelled"}
+FINISHED = {"completed", "completed_with_unassigned", "ended_partial", "cancelled", "failed"}
+PURGEABLE_FOR_CAP = {"completed", "completed_with_unassigned", "ended_partial", "cancelled"}
 MODES = {"questions_only", "combined", "separate"}
 logger = logging.getLogger(__name__)
 _CLEANUP_AFTER_COMMIT = "question_import_cleanup_after_commit"
@@ -304,8 +304,15 @@ def cancel_batch(db: Session, batch_id: uuid.UUID) -> QuestionImportBatch:
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
-    if batch.status in {"completed", "completed_with_unassigned"}:
-        raise ImportProblem("COMMIT_CONFLICT", "已完成的批次不能取消", 409)
+    if batch.status in {"completed", "completed_with_unassigned", "ended_partial"}:
+        raise ImportProblem("COMMIT_CONFLICT", "已结束的批次不能取消", 409)
+    formal_question = db.scalar(select(Question.id).where(
+        or_(Question.import_batch_id == batch.id,
+            Question.import_item_id.in_(select(QuestionImportItem.id).where(
+                QuestionImportItem.batch_id == batch.id))),
+    ).limit(1))
+    if formal_question is not None:
+        raise ImportProblem("COMMIT_CONFLICT", "已有题目入库，请使用结束（部分入库）", 409)
     batch.status = "cancelled"
     batch.stage = "cancelled"
     batch.worker_token = None
@@ -508,7 +515,7 @@ def update_candidate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
-    if batch.status in {"cancelled", "completed", "completed_with_unassigned"}:
+    if batch.status in {"cancelled", "completed", "completed_with_unassigned", "ended_partial"}:
         raise ImportProblem("COMMIT_CONFLICT", "批次当前不可编辑", 409)
     item = db.scalar(select(QuestionImportItem).where(
         QuestionImportItem.id == item_id, QuestionImportItem.batch_id == batch.id,

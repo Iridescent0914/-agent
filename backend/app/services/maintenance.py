@@ -18,6 +18,7 @@ from app.services.literacy_scoring import (
 )
 from app.services.recognition_workflow import purge_expired_recognition_images
 from app.services.question_import import purge_expired_import_files
+from app.services.question_import_s6_commit import reconcile_ready_import_batches
 from app.services.answer_pages import purge_expired_page_images
 
 
@@ -118,8 +119,10 @@ def seconds_until_next_business_midnight(now: datetime | None = None) -> float:
 
 def run_system_maintenance() -> dict[str, dict[str, int]]:
     """Run file retention and daily literacy materialization catch-up."""
-
+    with SessionLocal() as db:
+        completed_import_batches = reconcile_ready_import_batches(db)
     return {
+        "question_import_completion": {"completed": completed_import_batches},
         "files": run_file_maintenance(),
         "literacy_scores": run_literacy_score_maintenance(),
     }
