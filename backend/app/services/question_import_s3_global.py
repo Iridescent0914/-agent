@@ -282,6 +282,8 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
                   "error_code": "S3_GLOBAL_FAILED", "error_message": "整批判重失败",
                   "cost_may_have_occurred": True}
     batch = db.scalar(select(QuestionImportBatch).where(QuestionImportBatch.id == batch_id).with_for_update())
+    if batch is None or batch.status != "review_pending" or batch.stage != "s2_completed":
+        return {"status": "cancelled", "version": GLOBAL_DEDUPE_VERSION}
     checkpoint = dict(batch.checkpoint or {})
     s3 = dict(checkpoint.get("s3") or {})
     s3["global_dedupe"] = result
@@ -358,8 +360,9 @@ def process_global_dedupe_one() -> bool:
     except ImportProblem as exc:
         status = "pending_budget" if exc.code in {"S3_REVIEW_BUDGET", "INVALID_S2_BUDGET"} else "failed"
         with SessionLocal() as db:
-            batch = db.get(QuestionImportBatch, batch_id)
-            if batch is not None:
+            batch = db.scalar(select(QuestionImportBatch).where(
+                QuestionImportBatch.id == batch_id).with_for_update())
+            if batch is not None and batch.status == "review_pending" and batch.stage == "s2_completed":
                 checkpoint = dict(batch.checkpoint or {})
                 s3 = dict(checkpoint.get("s3") or {})
                 s3["global_dedupe"] = {"status": status, "version": GLOBAL_DEDUPE_VERSION,
@@ -370,8 +373,9 @@ def process_global_dedupe_one() -> bool:
     except Exception:
         logger.exception("Automatic whole-batch deduplication failed for %s", batch_id)
         with SessionLocal() as db:
-            batch = db.get(QuestionImportBatch, batch_id)
-            if batch is not None:
+            batch = db.scalar(select(QuestionImportBatch).where(
+                QuestionImportBatch.id == batch_id).with_for_update())
+            if batch is not None and batch.status == "review_pending" and batch.stage == "s2_completed":
                 checkpoint = dict(batch.checkpoint or {})
                 s3 = dict(checkpoint.get("s3") or {})
                 s3["global_dedupe"] = {"status": "failed", "version": GLOBAL_DEDUPE_VERSION,

@@ -13,7 +13,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import engine
 from app.services import question_import as import_service
 from app.services import question_import_s3_answer_generation as generation_service
-from app.services.question_import import ImportProblem, add_candidate, create_batch, update_candidate
+from app.services.question_import import ImportProblem, add_candidate, cancel_batch, create_batch, update_candidate
 from app.services.question_import_s3_answer_generation import (
     QwenAnswerGenerationProvider, _groups, process_answer_generation_one,
     start_answer_generation, validate_answers,
@@ -268,6 +268,50 @@ def test_generation_preserves_existing_answer_and_needs_teacher_review(db, tmp_p
     assert process_answer_generation_one() is False
     start_answer_generation(db, batch.id, budget_cny=2, operator_token="operator-test")
     assert [entry["item_id"] for entry in batch.checkpoint["s3"]["answer_generation"]["groups"][-1]["items"]] == [str(third.id)]
+
+
+def test_cancel_during_answer_generation_discards_late_answer(db, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    batch = create_batch(db, source_mode="questions_only", files=[
+        ("questions", "questions.pdf", _pdf())])
+    batch.owner_scope = "s3-answer-generation-cancel-test"
+    monkeypatch.setattr(generation_service, "OWNER_SCOPE", batch.owner_scope)
+    monkeypatch.setattr(import_service, "OWNER_SCOPE", batch.owner_scope)
+    item = add_candidate(db, batch, {"content": {"question_text": "计算 1+1", "options": [],
+                                                "asset_ids": []}, "answers": [],
+                                     "teacher_decision": "pending"})
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s3": {"global_dedupe": {"status": "completed"}}}
+    start_answer_generation(db, batch.id, budget_cny=1, operator_token="operator-test",
+                            item_ids=[item.id])
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(generation_service, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+
+    class Provider:
+        last_response = None
+
+        def generate(self, group, _images):
+            with Session(bind=connection, expire_on_commit=False,
+                         join_transaction_mode="create_savepoint") as cancelling:
+                cancel_batch(cancelling, batch.id)
+                cancelling.commit()
+            return ([{"item_id": group[0]["item_id"], "status": "answered",
+                     "answer_text": "2", "uncertainty": None}],
+                    {"usage": {}, "estimated_cny": 0.01, "response_id": "late-answer"})
+
+    monkeypatch.setattr(generation_service, "QwenAnswerGenerationProvider", Provider)
+    assert process_answer_generation_one() is True
+    db.expire_all()
+    assert db.get(type(batch), batch.id).status == "cancelled"
+    assert db.get(type(item), item.id).payload["answers"] == []
 
 
 @pytest.mark.parametrize("source_mode", ["combined", "separate"])

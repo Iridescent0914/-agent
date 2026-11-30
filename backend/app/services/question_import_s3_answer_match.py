@@ -648,7 +648,7 @@ def _finish_group(batch_id: uuid.UUID, token: str, index: int,
     with SessionLocal() as db:
         batch = db.scalar(select(QuestionImportBatch).where(
             QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE).with_for_update())
-        if batch is None:
+        if batch is None or batch.status != "review_pending" or batch.stage != "s2_completed":
             return
         checkpoint = dict(batch.checkpoint or {})
         s3 = dict(checkpoint.get("s3") or {})

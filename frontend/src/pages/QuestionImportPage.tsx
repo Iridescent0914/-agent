@@ -1,5 +1,5 @@
 import { Alert, Button, Card, Checkbox, Empty, Input, InputNumber, List, Modal, Progress, Select, Space, Table, Tag, Typography, message } from 'antd'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ApiError, apiDelete, apiPost, apiPostForm, apiGet, apiPatch, apiUrl } from '../api/client'
 import { RichQuestionText } from '../components/RichQuestionText'
 
@@ -345,6 +345,7 @@ export function QuestionImportPage() {
   const [questionFile, setQuestionFile] = useState<File | null>(null)
   const [answerFile, setAnswerFile] = useState<File | null>(null)
   const [batches, setBatches] = useState<Batch[]>([])
+  const reloadSequence = useRef(0)
   const [batchPage, setBatchPage] = useState(1)
   const [focusedBatchId, setFocusedBatchId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -422,15 +423,21 @@ export function QuestionImportPage() {
   }
 
   async function reload(focusBatchId?: string) {
+    const sequence = ++reloadSequence.current
     try {
       const rows = (await apiGet<Batch[]>('/question-imports')).map(teacherFacingBatch)
+      if (sequence !== reloadSequence.current) return
       setBatches(rows)
       if (focusBatchId) {
         const index = rows.findIndex((batch) => batch.id === focusBatchId)
         if (index >= 0) setBatchPage(Math.floor(index / 10) + 1)
       }
     }
-    catch (error) { message.error(error instanceof Error ? error.message : '批次列表加载失败') }
+    catch (error) {
+      if (sequence === reloadSequence.current) {
+        message.error(error instanceof Error ? error.message : '批次列表加载失败')
+      }
+    }
   }
 
   useEffect(() => {
@@ -498,8 +505,10 @@ export function QuestionImportPage() {
         message.warning('请输入模型任务操作口令')
         return
       }
-      await apiPost(`/question-imports/${id}/${action}`, {}, undefined,
+      const updated = await apiPost<Batch>(`/question-imports/${id}/${action}`, {}, undefined,
         action === 'retry' && batch?.stage === 's2_failed' ? { 'X-Import-S2-Token': operatorToken } : undefined)
+      setBatches((current) => current.map((item) =>
+        item.id === id ? teacherFacingBatch(updated) : item))
       await reload()
     } catch (error) {
       message.error(error instanceof Error ? error.message : '操作失败')

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import engine
 from app.models import QuestionImportItem
-from app.services.question_import import ImportProblem, add_candidate, create_batch
+from app.services.question_import import ImportProblem, add_candidate, cancel_batch, create_batch
 from app.services.question_import_s3_global import _apply_overlap_advice, dedupe_batch
 from app.services.question_import_s3_separate import start_separate_answers
 from app.services.question_import_s3_images import list_images
@@ -84,6 +84,43 @@ def test_global_model_removes_distant_answer_restatement_then_links_answer(db, t
     assert len(batch.checkpoint["s3"]["source_answer_reconciliation"]["unassigned_answers"]) == 1
     assert dedupe_batch(db, batch.id, budget_cny=1, operator_token="operator-test") == result
     assert len(calls) == 1
+
+
+def test_cancel_during_global_dedupe_does_not_apply_late_decisions(db, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    pdf = BytesIO()
+    writer.write(pdf)
+    batch = create_batch(db, source_mode="questions_only", files=[
+        ("questions", "questions.pdf", pdf.getvalue())])
+    first = add_candidate(db, batch, {"content": {"question_text": "计算 1+1", "options": []}})
+    second = add_candidate(db, batch, {"content": {"question_text": "计算 1+1", "options": []}})
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    db.commit()
+
+    class Provider:
+        def review(self, _context):
+            cancel_batch(db, batch.id)
+            db.commit()
+            return [{"keep_item_id": str(first.id), "remove_item_id": str(second.id),
+                     "kind": "same_question", "evidence_quote": "计算 1+1",
+                     "reason": "同题"}], {"estimated_cny": 0.01}
+
+    monkeypatch.setattr(global_service, "QwenGlobalDedupProvider", Provider)
+    result = dedupe_batch(db, batch.id, budget_cny=1, operator_token="operator-test")
+    db.refresh(batch)
+    assert result["status"] == "cancelled"
+    assert batch.status == "cancelled"
+    assert batch.checkpoint["s3"]["global_dedupe"]["status"] == "cancelled"
+    assert len(list(db.scalars(select(QuestionImportItem).where(
+        QuestionImportItem.batch_id == batch.id)))) == 2
 
 
 @pytest.mark.parametrize("candidate_count,review_fails", [(1, False), (2, False), (2, True)])

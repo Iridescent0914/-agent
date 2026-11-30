@@ -310,6 +310,20 @@ def cancel_batch(db: Session, batch_id: uuid.UUID) -> QuestionImportBatch:
     batch.stage = "cancelled"
     batch.worker_token = None
     batch.lease_until = None
+    checkpoint = dict(batch.checkpoint or {})
+    s3 = dict(checkpoint.get("s3") or {})
+    for name in ("global_dedupe", "separate_answers", "answer_model_matching",
+                 "answer_generation", "labels"):
+        task = s3.get(name)
+        if isinstance(task, dict) and task.get("status") in {
+            "queued", "processing", "running", "auto_claimed",
+        }:
+            s3[name] = {**task, "status": "cancelled"}
+            s3[name].pop("worker_token", None)
+            s3[name].pop("lease_until", None)
+    if s3:
+        checkpoint["s3"] = s3
+        batch.checkpoint = checkpoint
     return batch
 
 

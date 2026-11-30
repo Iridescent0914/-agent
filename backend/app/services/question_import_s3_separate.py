@@ -440,7 +440,7 @@ def _update(db: Session, batch_id: uuid.UUID, token: str, state: dict) -> bool:
     batch = db.scalar(select(QuestionImportBatch).where(
         QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE,
     ).with_for_update())
-    if batch is None:
+    if batch is None or batch.status != "review_pending" or batch.stage != "s2_completed":
         return False
     checkpoint = dict(batch.checkpoint or {})
     s3 = dict(checkpoint.get("s3") or {})
@@ -667,12 +667,13 @@ def process_separate_answers_one() -> bool:
     except Exception as exc:
         logger.exception("Separate answer extraction failed for batch %s", batch_id)
         with SessionLocal() as db:
-            batch = db.get(QuestionImportBatch, batch_id)
+            batch = db.scalar(select(QuestionImportBatch).where(
+                QuestionImportBatch.id == batch_id).with_for_update())
             if batch is not None:
                 checkpoint = dict(batch.checkpoint or {})
                 s3 = dict(checkpoint.get("s3") or {})
                 state = dict(s3.get("separate_answers") or {})
-                if state.get("worker_token") == token:
+                if batch.status == "review_pending" and batch.stage == "s2_completed" and state.get("worker_token") == token:
                     if current_index is not None:
                         artifact = _artifact_path(batch_id, state["source_file_id"],
                                                   _artifact_slot(state["units"][current_index]))

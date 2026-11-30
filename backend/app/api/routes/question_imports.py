@@ -185,19 +185,24 @@ def read_batch(batch_id: UUID, db: Session = Depends(get_db)):
 
 @router.post("/{batch_id}/cancel", response_model=BatchOut)
 def cancel(batch_id: UUID, db: Session = Depends(get_db)):
-    return cancel_batch(db, batch_id)
+    batch = cancel_batch(db, batch_id)
+    db.commit()
+    return batch
 
 
 @router.delete("/{batch_id}")
 def delete_batch(batch_id: UUID, db: Session = Depends(get_db)):
     delete_cancelled_batch(db, batch_id)
+    db.commit()
     return {"deleted": True}
 
 
 @router.post("/{batch_id}/retry", response_model=BatchOut)
 def retry(batch_id: UUID, db: Session = Depends(get_db),
           operator_token: str | None = Header(None, alias="X-Import-S2-Token")):
-    return retry_batch(db, batch_id, operator_token=operator_token)
+    batch = retry_batch(db, batch_id, operator_token=operator_token)
+    db.commit()
+    return batch
 
 
 @router.post("/{batch_id}/start-s2", response_model=BatchOut)

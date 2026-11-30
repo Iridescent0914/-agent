@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 import app.services.question_import as import_service
-from app.api.routes.question_imports import router
+from app.api.routes.question_imports import cancel as cancel_route, router
 from app.core.config import get_settings
 from app.core.database import engine
 from app.models import QuestionImportBatch, QuestionImportItem
@@ -68,6 +68,33 @@ def test_delete_cancelled_batch_removes_record_items_and_every_staged_file(db, t
     assert folder.exists()
     db.commit()
     assert not folder.exists()
+
+
+def test_cancel_response_is_committed_and_stops_queued_model_tasks(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    batch = create_batch(db, source_mode="questions_only", files=[
+        ("questions", "questions.pdf", _pdf())])
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s3": {
+        "global_dedupe": {"status": "completed"},
+        "labels": {"status": "processing", "worker_token": "in-flight"},
+        "answer_generation": {"status": "queued"},
+    }}
+    db.commit()
+
+    response = cancel_route(batch.id, db=db)
+
+    assert response.status == "cancelled"
+    assert not db.in_transaction()
+    with Session(bind=db.get_bind(), expire_on_commit=False,
+                 join_transaction_mode="create_savepoint") as reader:
+        saved = reader.get(QuestionImportBatch, batch.id)
+        assert saved.status == "cancelled"
+        assert saved.checkpoint["s3"]["labels"]["status"] == "cancelled"
+        assert "worker_token" not in saved.checkpoint["s3"]["labels"]
+        assert saved.checkpoint["s3"]["answer_generation"]["status"] == "cancelled"
+        assert saved.checkpoint["s3"]["global_dedupe"]["status"] == "completed"
 
 
 def test_cancelled_batch_delete_rollback_keeps_files(db, tmp_path, monkeypatch):

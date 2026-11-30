@@ -574,7 +574,7 @@ def _process_parallel_labels_one() -> bool:
 
     with SessionLocal() as db:
         batch = db.scalar(select(QuestionImportBatch).where(QuestionImportBatch.id == batch_id).with_for_update())
-        if batch is None:
+        if batch is None or batch.status != "review_pending" or batch.stage != "s2_completed":
             return True
         checkpoint = dict(batch.checkpoint or {})
         s3 = dict(checkpoint.get("s3") or {})
@@ -756,7 +756,7 @@ def process_labels_one() -> bool:
         with SessionLocal() as db:
             batch = db.scalar(select(QuestionImportBatch).where(
                 QuestionImportBatch.id == batch_id).with_for_update())
-            if batch is not None:
+            if batch is not None and batch.status == "review_pending" and batch.stage == "s2_completed":
                 checkpoint = dict(batch.checkpoint or {})
                 s3 = dict(checkpoint.get("s3") or {})
                 state = deepcopy(s3["labels"])
@@ -780,7 +780,7 @@ def process_labels_one() -> bool:
     with SessionLocal() as db:
         batch = db.scalar(select(QuestionImportBatch).where(
             QuestionImportBatch.id == batch_id).with_for_update())
-        if batch is None:
+        if batch is None or batch.status != "review_pending" or batch.stage != "s2_completed":
             return True
         checkpoint = dict(batch.checkpoint or {})
         s3 = dict(checkpoint.get("s3") or {})
