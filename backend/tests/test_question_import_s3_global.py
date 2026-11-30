@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from uuid import uuid4
 
@@ -119,6 +120,112 @@ def test_cancel_during_global_dedupe_does_not_apply_late_decisions(db, tmp_path,
     assert result["status"] == "cancelled"
     assert batch.status == "cancelled"
     assert batch.checkpoint["s3"]["global_dedupe"]["status"] == "cancelled"
+    assert len(list(db.scalars(select(QuestionImportItem).where(
+        QuestionImportItem.batch_id == batch.id)))) == 2
+
+
+def test_stale_running_dedupe_becomes_manually_retryable(db, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    pdf = BytesIO()
+    writer.write(pdf)
+    batch = create_batch(db, source_mode="questions_only", files=[
+        ("questions", "questions.pdf", pdf.getvalue())])
+    add_candidate(db, batch, {"content": {"question_text": "计算 1+1", "options": []}})
+    add_candidate(db, batch, {"content": {"question_text": "计算 2+2", "options": []}})
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    batch.checkpoint = {"s3": {"global_dedupe": {
+        "status": "running", "attempt_id": "old-attempt",
+        "started_at": datetime.now(timezone.utc).isoformat(), "reserved_cny": 0.01,
+    }}}
+    db.commit()
+    monkeypatch.setattr(global_service, "SessionLocal", lambda: Session(
+        bind=db.connection(), expire_on_commit=False, join_transaction_mode="create_savepoint"))
+
+    assert global_service.process_global_dedupe_one() is False
+    db.refresh(batch)
+    assert batch.checkpoint["s3"]["global_dedupe"]["status"] == "running"
+
+    checkpoint = dict(batch.checkpoint)
+    s3 = dict(checkpoint["s3"])
+    s3["global_dedupe"] = {**s3["global_dedupe"],
+        "started_at": (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()}
+    checkpoint["s3"] = s3
+    batch.checkpoint = checkpoint
+    db.commit()
+    assert global_service.process_global_dedupe_one() is True
+    db.refresh(batch)
+    state = batch.checkpoint["s3"]["global_dedupe"]
+    assert state["status"] == "failed"
+    assert state["error_code"] == "S3_GLOBAL_INTERRUPTED"
+    assert state["cost_may_have_occurred"] is True
+    assert state["attempt_id"] == "old-attempt"
+    assert global_service.process_global_dedupe_one() is False
+
+    class Provider:
+        def review(self, _context):
+            return [], {"estimated_cny": 0.01}
+
+    monkeypatch.setattr(global_service, "QwenGlobalDedupProvider", Provider)
+    result = dedupe_batch(db, batch.id, budget_cny=1, operator_token="operator-test")
+    assert result["status"] == "completed"
+    assert batch.checkpoint["s3"]["global_dedupe"]["status"] == "completed"
+
+
+def test_late_global_dedupe_result_cannot_replace_retried_result(db, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    pdf = BytesIO()
+    writer.write(pdf)
+    batch = create_batch(db, source_mode="questions_only", files=[
+        ("questions", "questions.pdf", pdf.getvalue())])
+    first = add_candidate(db, batch, {"content": {"question_text": "计算 1+1", "options": []}})
+    second = add_candidate(db, batch, {"content": {"question_text": "计算 2+2", "options": []}})
+    batch.status = "review_pending"
+    batch.stage = "s2_completed"
+    db.commit()
+
+    class NewProvider:
+        def review(self, _context):
+            return [], {"estimated_cny": 0.01}
+
+    class OldProvider:
+        def review(self, _context):
+            with Session(bind=db.connection(), expire_on_commit=False,
+                         join_transaction_mode="create_savepoint") as retry_db:
+                current = retry_db.scalar(select(global_service.QuestionImportBatch).where(
+                    global_service.QuestionImportBatch.id == batch.id).with_for_update())
+                checkpoint = dict(current.checkpoint)
+                s3 = dict(checkpoint["s3"])
+                s3["global_dedupe"] = {**s3["global_dedupe"], "status": "failed"}
+                checkpoint["s3"] = s3
+                current.checkpoint = checkpoint
+                retry_db.commit()
+                monkeypatch.setattr(global_service, "QwenGlobalDedupProvider", NewProvider)
+                assert dedupe_batch(retry_db, batch.id, budget_cny=1,
+                                    operator_token="operator-test")["status"] == "completed"
+            return [{"keep_item_id": str(first.id), "remove_item_id": str(second.id),
+                     "kind": "same_question", "evidence_quote": "计算 2+2",
+                     "reason": "旧模型误判"}], {"estimated_cny": 0.01}
+
+    monkeypatch.setattr(global_service, "QwenGlobalDedupProvider", OldProvider)
+    result = dedupe_batch(db, batch.id, budget_cny=1, operator_token="operator-test")
+    db.refresh(batch)
+    assert result["status"] == "cancelled"
+    assert batch.checkpoint["s3"]["global_dedupe"]["status"] == "completed"
     assert len(list(db.scalars(select(QuestionImportItem).where(
         QuestionImportItem.batch_id == batch.id)))) == 2
 

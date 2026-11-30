@@ -26,6 +26,19 @@ GLOBAL_DEDUPE_MAX_OUTPUT_TOKENS = 8192
 logger = logging.getLogger(__name__)
 
 
+def _stale_global_dedupe(prior: dict[str, Any]) -> bool:
+    if prior.get("status") != "running":
+        return False
+    try:
+        started_at = datetime.fromisoformat(prior["started_at"])
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        return True
+    timeout = max(600, get_settings().question_import_s2_timeout_seconds + 120)
+    return started_at < datetime.now(timezone.utc) - timedelta(seconds=timeout)
+
+
 def _batch_review_spent(s3: dict[str, Any]) -> float:
     """Return the amount spent on whole-batch deduplication."""
     global_review = s3.get("global_dedupe") or {}
@@ -261,7 +274,9 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
     spent = _batch_review_spent(s3)
     if spent + minimum_cost > budget_cny:
         raise ImportProblem("S3_REVIEW_BUDGET", "整批判重预算不足", 409)
+    attempt_id = uuid.uuid4().hex
     s3["global_dedupe"] = {"status": "running", "version": GLOBAL_DEDUPE_VERSION,
+                           "attempt_id": attempt_id,
                            "started_at": datetime.now(timezone.utc).isoformat(),
                            "reserved_cny": round(minimum_cost, 6)}
     checkpoint["s3"] = s3
@@ -281,11 +296,15 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
                   "reserved_cny": round(minimum_cost, 6),
                   "error_code": "S3_GLOBAL_FAILED", "error_message": "整批判重失败",
                   "cost_may_have_occurred": True}
-    batch = db.scalar(select(QuestionImportBatch).where(QuestionImportBatch.id == batch_id).with_for_update())
+    batch = db.scalar(select(QuestionImportBatch).where(
+        QuestionImportBatch.id == batch_id).with_for_update().execution_options(populate_existing=True))
     if batch is None or batch.status != "review_pending" or batch.stage != "s2_completed":
         return {"status": "cancelled", "version": GLOBAL_DEDUPE_VERSION}
     checkpoint = dict(batch.checkpoint or {})
     s3 = dict(checkpoint.get("s3") or {})
+    current = s3.get("global_dedupe") or {}
+    if current.get("status") != "running" or current.get("attempt_id") != attempt_id:
+        return {"status": "cancelled", "version": GLOBAL_DEDUPE_VERSION}
     s3["global_dedupe"] = result
     checkpoint["s3"] = s3
     batch.checkpoint = checkpoint
@@ -323,6 +342,22 @@ def process_global_dedupe_one() -> bool:
             QuestionImportBatch.status == "review_pending",
             QuestionImportBatch.stage == "s2_completed",
         ).order_by(QuestionImportBatch.created_at).with_for_update(skip_locked=True)))
+        stale = next((row for row in candidates if _stale_global_dedupe(
+            ((row.checkpoint or {}).get("s3") or {}).get("global_dedupe") or {})), None)
+        if stale is not None:
+            checkpoint = dict(stale.checkpoint or {})
+            s3 = dict(checkpoint.get("s3") or {})
+            prior = dict(s3.get("global_dedupe") or {})
+            s3["global_dedupe"] = {
+                **prior, "status": "failed", "error_code": "S3_GLOBAL_INTERRUPTED",
+                "error_message": "整批去重调用已中断，请手动重试",
+                "cost_may_have_occurred": True,
+            }
+            checkpoint["s3"] = s3
+            stale.checkpoint = checkpoint
+            db.commit()
+            return True
+
         def eligible(row: QuestionImportBatch) -> bool:
             if not ((row.checkpoint or {}).get("s2") or {}).get("auto_global_dedupe"):
                 return False
@@ -362,7 +397,8 @@ def process_global_dedupe_one() -> bool:
         with SessionLocal() as db:
             batch = db.scalar(select(QuestionImportBatch).where(
                 QuestionImportBatch.id == batch_id).with_for_update())
-            if batch is not None and batch.status == "review_pending" and batch.stage == "s2_completed":
+            if (batch is not None and batch.status == "review_pending" and batch.stage == "s2_completed"
+                    and (((batch.checkpoint or {}).get("s3") or {}).get("global_dedupe") or {}).get("status") == "auto_claimed"):
                 checkpoint = dict(batch.checkpoint or {})
                 s3 = dict(checkpoint.get("s3") or {})
                 s3["global_dedupe"] = {"status": status, "version": GLOBAL_DEDUPE_VERSION,
@@ -375,7 +411,8 @@ def process_global_dedupe_one() -> bool:
         with SessionLocal() as db:
             batch = db.scalar(select(QuestionImportBatch).where(
                 QuestionImportBatch.id == batch_id).with_for_update())
-            if batch is not None and batch.status == "review_pending" and batch.stage == "s2_completed":
+            if (batch is not None and batch.status == "review_pending" and batch.stage == "s2_completed"
+                    and (((batch.checkpoint or {}).get("s3") or {}).get("global_dedupe") or {}).get("status") == "auto_claimed"):
                 checkpoint = dict(batch.checkpoint or {})
                 s3 = dict(checkpoint.get("s3") or {})
                 s3["global_dedupe"] = {"status": "failed", "version": GLOBAL_DEDUPE_VERSION,
