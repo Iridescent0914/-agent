@@ -86,6 +86,86 @@ def test_assets_in_unrelated_part_do_not_disable_text_only_context():
     assert "ASSET" not in binding["answer_context"]["question_text"]
 
 
+def test_school_065_fourth_blank_has_independent_complete_text_context():
+    from pathlib import Path
+    import json
+    rows = json.loads((Path(__file__).resolve().parents[2] / 'data/interim/rational_all.json').read_text(encoding='utf-8'))
+    source = next(row for row in rows if row['original_qid'] == 'q.math.g6.rational.school.065')
+    coords = {f'sub_1.blank_{n}': (1, n) for n in range(1, 5)}
+    binding = build_context(item(source['question_text']), coords, 'sub_1.blank_4')
+    context = binding['answer_context']
+    assert '有因数为零，积就为【本空】' in context['question_text']
+    assert 'ASSET' not in context['question_text'] and '7、' in context['question_text']
+    assert context['target_blank_no'] == 4
+    with pytest.raises(ContextUnavailable, match='题图或公式'):
+        build_context(item(source['question_text']), coords, 'sub_1.blank_1')
+
+
+@pytest.mark.parametrize('dependency', ['根据上题', '按此法则', '注意：所有结果保留两位小数'])
+def test_source_question_cropping_never_drops_shared_conditions_or_images(dependency):
+    text = f'6、[ASSET:assets/formula.svg]填________。\n7、{dependency}，结果________。'
+    with pytest.raises(ContextUnavailable) as error:
+        build_context(item(text), {'a': (1, 1), 'b': (1, 2)}, 'b')
+    assert error.value.code == 'context_incomplete'
+
+
+def test_zero_word_full_workflow_preserves_teacher_confirmation_until_explicit_reopen(context):
+    from pathlib import Path
+    import json
+    from uuid import uuid4
+    from app.models import Assignment, PaperInstance, PaperInstanceItem, Attempt
+    from app.schemas.submissions import ManualSubmissionRequest, ManualAnswerIn, AttemptReviewRequest
+    from app.services import submission_workflow as grading
+    from app.services.assessment import now
+
+    db, _, original, original_item, question = context
+    rows = json.loads((Path(__file__).resolve().parents[2] / 'data/interim/rational_all.json').read_text(encoding='utf-8'))
+    source = next(row for row in rows if row['original_qid'] == 'q.math.g6.rational.school.065')
+    question.correct_answer = deepcopy(source['correct_answer'])
+    question.answer_normalization_rule = deepcopy(source['answer_normalization_rule'])
+    assignment = Assignment(title='零与0离线回归', chapter_code='s1')
+    db.add(assignment); db.flush()
+    paper = PaperInstance(assignment_id=assignment.id, student_id=original.student_id,
+                          version_no=1, status='draft', instance_code='ZERO-' + uuid4().hex)
+    db.add(paper); db.flush()
+    target = PaperInstanceItem(paper_instance_id=paper.id, question_id=question.id, order_no=4,
+        question_snapshot={**deepcopy(original_item.question_snapshot), 'question_text': source['question_text']},
+        answer_snapshot=deepcopy(source['correct_answer']),
+        answer_rule_snapshot={'answer_match_type': 'group', 'answer_normalization_rule': deepcopy(source['answer_normalization_rule'])},
+        knowledge_point_snapshot=deepcopy(original_item.knowledge_point_snapshot), selection_audit={})
+    db.add(target); db.flush()
+    paper.status, paper.published_at = 'published', now(); db.flush()
+    answer = {'kind': 'group', 'items': [{'item_id': part['item_id'],
+              'answer': '零' if part['item_id'] == 'sub_1.blank_4' else part['answer']}
+              for part in source['correct_answer']['items']]}
+    grading.create_confirmed_image_submission(db, paper.id, ManualSubmissionRequest(
+        student_id=paper.student_id, idempotency_key='zero-' + uuid4().hex,
+        answers=[ManualAnswerIn(paper_instance_item_id=target.id, order_no=4, response_status='answered', answer=answer)]),
+        {'kind': 'stage6_transcription', 'reviewer': 'offline-fixture'})
+    attempt = db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == target.id))
+    grading.review_attempt(db, attempt.id, AttemptReviewRequest(expected_revision_no=attempt.revision_no,
+                           action='confirm', is_correct=False, reason='离线整题确认', actor='fixture'))
+    report = paper_equivalence.preview(db, paper.id)
+    assert report['candidate_count'] == 0
+    assert all(unit['reason_code'] == 'teacher_confirmed' for unit in report['units'])
+    grading.review_attempt(db, attempt.id, AttemptReviewRequest(expected_revision_no=attempt.revision_no,
+                           action='reopen', reason='教师主动重新核对', actor='fixture'))
+    report = paper_equivalence.preview(db, paper.id)
+    assert report['candidate_count'] == 1
+    unit = next(unit for unit in report['units'] if unit['eligible'])
+    assert unit['blank_no'] == 4 and unit['reason_code'] == 'numeric_representation_candidate'
+    paper_equivalence.schedule(db, paper.id, audit_request(report))
+    tasks = complete(db, paper)
+    assert len(tasks) == 1
+    assert tasks[0].request_payload['reference_answer'] == '0'
+    assert tasks[0].request_payload['student_answer'] == '零'
+    assert 'ASSET' not in tasks[0].request_payload['answer_context']['question_text']
+    report = paper_equivalence.preview(db, paper.id)
+    paper_equivalence.adopt(db, paper.id, adoption(report, tasks))
+    assert attempt.grade_status == 'teacher_confirmed' and attempt.is_correct is True
+    assert attempt.student_answer == answer
+
+
 def test_task_uses_published_stem_and_freezes_context_not_current_question(context):
     db, _, paper, question_item, question = context
     submit(context)

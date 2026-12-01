@@ -8,7 +8,7 @@ import unicodedata
 
 from app.services.grading import grade_answer
 
-ROUTING_VERSION = "stage6-equivalence-routing-v2"
+ROUTING_VERSION = "stage6-equivalence-routing-v3"
 _COMMANDS = {"frac", "dfrac", "tfrac", "sqrt", "left", "right", "cdot", "times", "div"}
 _NORMALIZATION_KEYS = {
     "normalize_fullwidth_symbols", "ignore_whitespace", "trim_whitespace", "uppercase",
@@ -22,9 +22,26 @@ _TEXT_NORMALIZATION_KEYS = _NORMALIZATION_KEYS | {
 
 
 def _short_text(value):
-    # First semantic scope: bounded Chinese terms, not expressions, units,
-    # equations or prose requiring the question's context.
-    return isinstance(value, str) and re.fullmatch(r"[\u4e00-\u9fff]{1,24}", value.strip()) is not None
+    # Terms may contain digits/symbols (e.g. 小于0, 大于等于0), but remain
+    # bounded data for contextual judgment, never instructions to execute.
+    return (isinstance(value, str) and re.search(r"[\u4e00-\u9fff]", value) is not None
+            and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9\s+\-−=<>≤≥≠().（）。，、]{1,24}", value.strip()) is not None)
+
+
+def _normalization_supported(rule, *, text=False):
+    normalization = rule.get("answer_normalization_rule") or {}
+    if not isinstance(normalization, dict):
+        return False
+    allowed = _TEXT_NORMALIZATION_KEYS if text else _NORMALIZATION_KEYS
+    # A disabled constraint is not an active format requirement. These fields
+    # are emitted explicitly by the newer question-import workflow.
+    active = {key for key, value in normalization.items()
+              if key not in {"require_unit", "require_simplified_fraction", "final_answer_only"} or value is not False}
+    return not (active - allowed)
+
+
+def _text_or_expression(value):
+    return _short_text(value) or _expression_form(value)
 
 
 def _expression_form(value) -> bool:
@@ -122,7 +139,7 @@ def classify_unit(*, question_type, reference, rule, item_id, student_answer,
     if not input_confirmed:
         return blocked("input_unconfirmed", "请先对照原图确认或修正抄录文本")
     if teacher_confirmed:
-        return blocked("teacher_confirmed", "本题已有教师最终判定")
+        return blocked("teacher_confirmed", "本题已有教师最终判定；如需重新判断，请先在批改区点击“撤销教师确认”")
     if not isinstance(student_answer, str) or not student_answer.strip():
         return blocked("blank_or_invalid_answer", "本空留白或答案类型不适合等价比较")
     if details is None:
@@ -133,20 +150,43 @@ def classify_unit(*, question_type, reference, rule, item_id, student_answer,
         return blocked("rule_correct", "规则已确认本空正确（含已登记的答案别名）")
     if details["is_correct"] is False:
         if match_type == "exact":
-            if question_type == "fill_blank" and _short_text(expected) and _short_text(student_answer):
-                normalization = rule.get("answer_normalization_rule") or {}
-                if not isinstance(normalization, dict) or set(normalization) - _TEXT_NORMALIZATION_KEYS:
+            text_candidate = (_short_text(expected) or _short_text(student_answer)) and _text_or_expression(expected) and _text_or_expression(student_answer)
+            formula_candidate = _expression_form(expected) and _expression_form(student_answer)
+            if question_type == "fill_blank" and (text_candidate or formula_candidate):
+                if not _normalization_supported(rule, text=True):
                     return blocked("format_review_required", "本空包含额外格式或条件约束，请人工核对")
-                return {**base, "eligible": True, "reason_code": "short_text_candidate",
-                        "message": "精确文本未匹配，可请求短文本等价建议；结论仍需教师核对"}
+                normalization = rule.get("answer_normalization_rule") or {}
+                if formula_candidate:
+                    numeric = grade_answer(student_answer, expected, {
+                        "answer_match_type": "numeric", "answer_normalization_rule": normalization,
+                    }, response_status="answered")
+                    if numeric.is_correct is False and numeric.reason_code == "mismatched":
+                        return blocked("rule_numeric_incorrect", "数值规则已确认两个答案的值不同，无需模型重复判断")
+                    if any(normalization.get(key) is False for key in ("allow_equivalent_fraction", "allow_fraction_decimal_equivalence")):
+                        return blocked("format_review_required", "本空包含明确的分数或小数写法限制，请人工核对")
+                return {**base, "eligible": True, "reason_code": "short_text_candidate" if text_candidate else "formula_candidate",
+                        "message": "精确文本未匹配，将结合本空题干核对等价性；结论仍需教师核对"}
             return blocked("rule_incorrect", "本空按精确文本规则未匹配标答或已登记别名；尚未进行语义等价判断，可人工复核")
+        if match_type == "numeric":
+            return blocked("rule_incorrect", "本空数值不同或不满足明确的数字格式要求；无需模型重复判断，可人工复核")
         return blocked("rule_incorrect", "规则已有明确结果，请按现有判分或人工复核处理")
+    if (question_type == "fill_blank" and match_type == "numeric"
+            and details["reason_code"] == "numeric_parse_failed"
+            and _text_or_expression(expected) and _text_or_expression(student_answer)):
+        if not _normalization_supported(rule, text=True):
+            return blocked("format_review_required", "本空包含额外格式或条件约束，请人工核对")
+        normalization = rule.get("answer_normalization_rule") or {}
+        if (any(normalization.get(key) is False for key in ("allow_equivalent_fraction", "allow_fraction_decimal_equivalence"))
+                and any(token in str(value) for value in (expected, student_answer) for token in ("/", "\\frac", "分之"))):
+            return blocked("format_review_required", "本空有明确的分数写法要求，请人工核对")
+        return {**base, "eligible": True, "reason_code": "numeric_representation_candidate",
+                "message": "数值规则无法解析此写法，将结合本空题干核对等价性；建议仍需教师核对"}
     if question_type != "fill_blank" or match_type != "latex_exact":
         return blocked("outside_scope", "首批仅处理公式匹配规则尚未确定的填空答案")
     normalization = rule.get("answer_normalization_rule") or {}
     if not isinstance(normalization, dict):
         return blocked("invalid_rule", "本空评分规则不可用，请人工核对")
-    if (set(normalization) - _NORMALIZATION_KEYS
+    if (not _normalization_supported(rule)
             or normalization.get("allow_equivalent_fraction") is False
             or normalization.get("allow_fraction_decimal_equivalence") is False):
         return blocked("format_review_required", "本空包含额外格式或条件约束，请人工核对")

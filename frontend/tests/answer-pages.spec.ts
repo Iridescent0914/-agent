@@ -7,7 +7,7 @@ const artifactCode = 'A123456789ABCDEF'
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHZkAAAAASUVORK5CYII=', 'base64')
 const prefix = `/api/v1/internal/stage6/paper-instances/${paperId}/answer-card-artifacts`
 
-async function mockWorkspace(page: Page, { failSecond = false, archived = false, noArtifacts = false, vision = false, realVision = false, usageUnknown = false, visionMisconfigured = false, transcription = false } = {}) {
+async function mockWorkspace(page: Page, { failSecond = false, archived = false, noArtifacts = false, vision = false, realVision = false, usageUnknown = false, visionMisconfigured = false, transcription = false, queuedVision = false, pollingFailure = false } = {}) {
   const images: Array<{ id: string; available: boolean; image_url: string }> = []
   const history: Array<{ revision_no: number; page_no: number; action: string; before_image_id: string | null; after_image_id: string | null; reviewer: string; reason: string }> = []
   const selected: Record<number, string | null> = {}
@@ -16,6 +16,7 @@ async function mockWorkspace(page: Page, { failSecond = false, archived = false,
   const unexpected: string[] = []
   const visionTasks: PageVisionTask[] = []
   let visionPosts = 0
+  let visionPolls = 0
   let draft: any = null
   let submittedCount = 0
   const transcriptionView = () => draft ? { ...draft, stale: !draft.submission_id && draft.collection_revision !== revision,
@@ -101,7 +102,17 @@ async function mockWorkspace(page: Page, { failSecond = false, archived = false,
         if (!vision && !realVision) return route.fulfill({ status: 500, json: { message: 'unexpected vision POST' } })
         if (realVision) expect(request.postDataJSON().external_images_reviewed).toBe(true)
         for (const n of [1, 2]) {
-          if (selected[n] && !visionTasks.some(t => t.page_no === n && t.image_id === selected[n])) newVisionTask(n)
+          if (selected[n] && !visionTasks.some(t => t.page_no === n && t.image_id === selected[n])) {
+            const task = newVisionTask(n)
+            if (queuedVision) { task.status = task.effective_status = 'queued'; task.attempt_count = 0 }
+          }
+        }
+      } else if (queuedVision && visionPosts > 0) {
+        visionPolls++
+        if (pollingFailure) return route.fulfill({ status: 503, json: { message: 'offline poll failure' } })
+        for (const task of visionTasks) {
+          task.status = task.effective_status = visionPolls === 1 ? 'running' : 'needs_review'
+          task.attempt_count = 1
         }
       }
       return route.fulfill({ json: visionView() })
@@ -281,14 +292,40 @@ test('real page extraction requires reviewed photos, shows costs and never enabl
   expect(mock.unexpected).toEqual([])
 })
 
-test('unknown usage blocks new paid extraction and missing config never falls back to fake', async ({ page }) => {
+test('one real extraction click automatically follows queued running and completed tasks', async ({ page }) => {
+  const mock = await mockWorkspace(page, { realVision: true, queuedVision: true })
+  await openCollection(page)
+  await queue(page, ['page-1.png', 'page-2.png'])
+  await page.getByRole('checkbox', { name: /已核对当前照片中的姓名/ }).check()
+  const start = page.getByRole('button', { name: '运行真实提取', exact: true })
+  await start.click()
+  await expect(start).toBeDisabled()
+  await expect(page.getByText('等待提取', { exact: true })).toHaveCount(2)
+  await expect(page.getByText(/提取任务已启动，进度会自动更新/)).toBeVisible()
+  await expect(page.getByText('提取处理中', { exact: true })).toHaveCount(2)
+  await expect(page.getByText('提取完成 · 待核对', { exact: true })).toHaveCount(2)
+  expect(mock.visionPosts()).toBe(1)
+})
+
+test('poll failures explain manual refresh without starting another paid extraction', async ({ page }) => {
+  const mock = await mockWorkspace(page, { realVision: true, queuedVision: true, pollingFailure: true })
+  await openCollection(page)
+  await queue(page, ['page-1.png', 'page-2.png'])
+  await page.getByRole('checkbox', { name: /已核对当前照片中的姓名/ }).check()
+  await page.getByRole('button', { name: '运行真实提取', exact: true }).click()
+  await expect(page.getByText(/自动刷新提取进度失败/)).toBeVisible()
+  expect(mock.visionPosts()).toBe(1)
+})
+
+test('unknown usage never auto-starts paid extraction and missing config never falls back to fake', async ({ page }) => {
   let mock = await mockWorkspace(page, { realVision: true, usageUnknown: true })
   await openCollection(page)
   await queue(page, ['page-1.png', 'page-2.png'])
   await page.getByRole('checkbox', { name: '已核对当前照片中的姓名、学号等个人信息已遮挡，可发送至已配置的模型' }).check()
-  await expect(page.getByText(/1 次用量待核对，已暂停后续真实调用/)).toBeVisible()
-  await expect(page.getByRole('button', { name: '运行真实提取', exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '运行真实提取', exact: true })).toBeEnabled()
   expect(mock.visionPosts()).toBe(0)
+  await page.getByRole('button', { name: '运行真实提取', exact: true }).click()
+  expect(mock.visionPosts()).toBe(1)
   expect(mock.unexpected).toEqual([])
   await page.unroute('**/api/v1/**')
   mock = await mockWorkspace(page, { realVision: true, visionMisconfigured: true })
@@ -309,14 +346,23 @@ test('merge, correct, save and explicitly submit whole-paper answers', async ({ 
   await editor.fill('-1/56')
   await expect(page.getByRole('button', { name: '确认录入并判分', exact: true })).toBeDisabled()
   for (const n of [1, 2]) await page.getByRole('checkbox', { name: `已对照照片核对答题页 ${n} 的编号和全部答案`, exact: true }).check()
+  const saved = page.waitForResponse(response => response.url().endsWith('/page-collection/transcription') && response.request().method() === 'PUT')
   await page.getByRole('button', { name: '保存核对清单', exact: true }).click()
+  expect((await saved).ok()).toBeTruthy()
   await expect(page.getByRole('button', { name: /保存核对清单/ })).toBeDisabled()
-  await page.getByRole('button', { name: '刷新核对清单（放弃未保存修改）', exact: true }).click()
+  // Ant Design may retain a decorative loading icon during its exit motion.
+  // Wait for the request/disabled state rather than matching that icon's name.
+  const refresh = page.getByRole('button', { name: /刷新核对清单（放弃未保存修改）/ })
+  await expect(refresh).toBeEnabled()
+  const reloaded = page.waitForResponse(response => response.url().endsWith('/page-collection/transcription') && response.request().method() === 'GET')
+  await refresh.click()
+  expect((await reloaded).ok()).toBeTruthy()
+  await expect(refresh).toBeEnabled()
   await expect(editor).toHaveValue('-1/56')
   await expect(page.getByText('模型原始抄读：已作答', { exact: true })).toHaveCount(2)
   expect(mock.submittedCount()).toBe(0)
   await page.getByRole('checkbox', { name: '确认已核对整卷，按保存的答案录入批改', exact: true }).check()
-  await page.getByRole('button', { name: '确认录入并判分', exact: true }).click()
+  await page.getByRole('button', { name: /确认录入并判分/ }).click()
   await expect(page.getByRole('link', { name: '查看批改结果', exact: true })).toHaveAttribute('href', `/paper-instances/${paperId}/grading`)
   expect(mock.submittedCount()).toBe(1)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBeTruthy()
@@ -333,8 +379,10 @@ test('retakes invalidate saved transcription and edits clear the page check', as
   await check.check()
   await page.getByRole('textbox', { name: '第3题第1小题第1空答案', exact: true }).fill('1/56')
   await expect(check).not.toBeChecked()
+  const saved = page.waitForResponse(response => response.url().endsWith('/page-collection/transcription') && response.request().method() === 'PUT')
   await page.getByRole('button', { name: '保存核对清单', exact: true }).click()
-  await expect(page.getByRole('button', { name: '保存核对清单', exact: true })).toBeDisabled()
+  expect((await saved).ok()).toBeTruthy()
+  await expect(page.getByRole('button', { name: /保存核对清单/ })).toBeDisabled()
   await queue(page, ['retake.png'])
   await expect(page.getByText('核对清单已过期', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '确认录入并判分', exact: true })).toBeDisabled()

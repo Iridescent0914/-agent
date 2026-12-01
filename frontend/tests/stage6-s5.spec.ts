@@ -134,7 +134,7 @@ test('whole-paper preview, explicit paid dispatch, polling and teacher adoption 
   expect(observed.adoptions).toHaveLength(1)
   expect(observed.adoptions[0].task_ids).toEqual(taskIds)
   await drawer.getByRole('button', { name: '检查或刷新整卷' }).click()
-  await expect(drawer.getByText('本卷当前没有需要模型处理的候选空位')).toBeVisible()
+  await expect(drawer.getByText('本卷当前没有可发起模型判断的空位')).toBeVisible()
   const adoptedInDrawer = drawer.locator('.ant-card').filter({ hasText: '答案建议采用记录' })
   await expect(adoptedInDrawer.getByText('采用 2 空 · 评分修订 v2')).toBeVisible()
   await drawer.getByRole('button', { name: '关闭', exact: true }).click()
