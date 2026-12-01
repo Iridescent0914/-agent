@@ -163,18 +163,39 @@ def test_clear_text_answer_is_sent_to_model(db, tmp_path, monkeypatch):
     assert item.payload["answers"][0]["teacher_confirmed"] is False
 
 
-def test_two_answer_page_units_call_model_concurrently_and_reuse_second_response(db, tmp_path, monkeypatch):
-    from threading import Barrier
+def test_answer_parallel_window_respects_three_call_and_budget_limits(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 3)
+    monkeypatch.setattr(settings, "question_import_s2_max_calls", 3)
+    monkeypatch.setattr(settings, "question_import_s2_pdf_page_price_cny", 0.0)
+    monkeypatch.setattr(settings, "question_import_s2_output_million_price_cny", 0.0)
+    units = [{"status": "pending", "first_page": first, "last_page": first + 3}
+             for first in (1, 5, 9)]
+    state = {"units": units, "calls": 0, "estimated_cny": 0.0, "budget_cny": 0.16}
+    assert separate_service._answer_parallel_window_size(state) == 3
+    state["budget_cny"] = 0.11
+    assert separate_service._answer_parallel_window_size(state) == 2
+    state["budget_cny"] = 0.04
+    assert separate_service._answer_parallel_window_size(state) == 1
+    state["budget_cny"] = 0.16
+    state["calls"] = 1
+    assert separate_service._answer_parallel_window_size(state) == 2
+
+
+def test_three_answer_page_units_call_model_concurrently_and_commit_in_page_order(db, tmp_path, monkeypatch):
+    from threading import Barrier, Lock
 
     _configure(monkeypatch, tmp_path)
-    monkeypatch.setattr(get_settings(), "question_import_s2_parallel_units", 2)
+    monkeypatch.setattr(get_settings(), "question_import_s2_parallel_units", 3)
     monkeypatch.setattr(separate_service, "plan_answer_units", lambda *_args, **_kwargs: [
         {"index": 0, "first_page": 1, "last_page": 5,
          "core_first_page": 1, "core_last_page": 4, "status": "pending"},
-        {"index": 1, "first_page": 5, "last_page": 6,
-         "core_first_page": 5, "core_last_page": 6, "status": "pending"}])
+        {"index": 1, "first_page": 5, "last_page": 9,
+         "core_first_page": 5, "core_last_page": 8, "status": "pending"},
+        {"index": 2, "first_page": 9, "last_page": 10,
+         "core_first_page": 9, "core_last_page": 10, "status": "pending"}])
     batch = create_batch(db, source_mode="separate", files=[
-        ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf(6))])
+        ("questions", "questions.pdf", _pdf()), ("answers", "answers.pdf", _pdf(10))])
     batch.status = "review_pending"
     batch.stage = "s2_completed"
     batch.checkpoint = {"s2": {}, "s3": {"global_dedupe": {"status": "completed"}}}
@@ -183,14 +204,16 @@ def test_two_answer_page_units_call_model_concurrently_and_reuse_second_response
     connection = db.get_bind()
     monkeypatch.setattr(separate_service, "SessionLocal", lambda: Session(
         bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
-    barrier = Barrier(2)
+    barrier = Barrier(3)
+    lock = Lock()
     calls = []
 
     class Provider:
         def extract(self, _pdf_data, *, page_count, core_page_count, **_kwargs):
             barrier.wait(timeout=3)
-            calls.append(page_count)
-            number = "1" if page_count == 5 else "5"
+            with lock:
+                number = str(1 + 4 * len(calls))
+                calls.append(page_count)
             return validate_answer_output({"complete": True, "source_answers": [
                 {"original_number": number, "answer_text": number,
                  "page_start": 1, "page_end": 1}]}, page_count), {
@@ -202,11 +225,12 @@ def test_two_answer_page_units_call_model_concurrently_and_reuse_second_response
     db.refresh(batch)
     assert batch.checkpoint["s3"]["separate_answers"]["status"] == "queued"
     assert process_separate_answers_one()
+    assert process_separate_answers_one()
     db.refresh(batch)
     state = batch.checkpoint["s3"]["separate_answers"]
-    assert state["status"] == "completed" and state["calls"] == 2
-    assert len(calls) == 2
-    assert [row["source_answers"][0]["page_start"] for row in state["units"]] == [1, 5]
+    assert state["status"] == "completed" and state["calls"] == 3
+    assert len(calls) == 3
+    assert [row["source_answers"][0]["page_start"] for row in state["units"]] == [1, 5, 9]
 
 
 def test_expired_answer_inflight_unit_waits_for_teacher_and_accounts_saved_response(db, tmp_path, monkeypatch):

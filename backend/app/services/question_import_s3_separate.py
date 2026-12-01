@@ -478,16 +478,18 @@ def _run_answer_unit(batch_id: uuid.UUID, source_file_id: str, pdf: Path,
 def _answer_parallel_window_size(state: dict) -> int:
     settings = get_settings()
     pending = [unit for unit in state["units"] if unit["status"] != "completed"]
-    if len(pending) < 2 or settings.question_import_s2_parallel_units < 2:
-        return 1
-    if int(state.get("calls") or 0) + 2 > settings.question_import_s2_max_calls:
-        return 1
-    reserve = sum(
-        (unit["last_page"] - unit["first_page"] + 1) * settings.question_import_s2_pdf_page_price_cny
-        + settings.question_import_s2_max_output_tokens * settings.question_import_s2_output_million_price_cny / 1_000_000
-        + 0.05 for unit in pending[:2]
-    )
-    return 2 if float(state["budget_cny"]) - float(state.get("estimated_cny") or 0) >= reserve else 1
+    limit = min(len(pending), settings.question_import_s2_parallel_units,
+                settings.question_import_s2_max_calls - int(state.get("calls") or 0))
+    available_budget = float(state["budget_cny"]) - float(state.get("estimated_cny") or 0)
+    for count in range(limit, 1, -1):
+        reserve = sum(
+            (unit["last_page"] - unit["first_page"] + 1) * settings.question_import_s2_pdf_page_price_cny
+            + settings.question_import_s2_max_output_tokens * settings.question_import_s2_output_million_price_cny / 1_000_000
+            + 0.05 for unit in pending[:count]
+        )
+        if available_budget >= reserve:
+            return count
+    return 1
 
 
 def _account_answer_responses(state: dict, batch_id: uuid.UUID, source_file_id: str,

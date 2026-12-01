@@ -324,7 +324,8 @@ def pdf_unit_bytes(pdf: Path, unit: PageUnit) -> bytes:
     return output.getvalue()
 
 
-def parse_model_output(value: object, unit: PageUnit, *, include_answers: bool = False) -> ModelOutput | CombinedModelOutput:
+def parse_model_output(value: object, unit: PageUnit, *, include_answers: bool = False,
+                       allow_incomplete: bool = False) -> ModelOutput | CombinedModelOutput:
     if isinstance(value, list):
         detail = "空数组 []" if not value else "数组"
         raise ImportProblem("INVALID_MODEL_OUTPUT", f"模型返回{detail}，需要包含 complete、questions 的 JSON 对象")
@@ -341,7 +342,7 @@ def parse_model_output(value: object, unit: PageUnit, *, include_answers: bool =
                 location.append(("." if location else "") + part)
         detail = f"（位置：{''.join(location)}）" if location else ""
         raise ImportProblem("INVALID_MODEL_OUTPUT", f"题目识别模型返回字段不符合要求{detail}") from exc
-    if not output.complete:
+    if not output.complete and not allow_incomplete:
         reason = next((fragment.reason for fragment in output.unresolved_fragments if fragment.reason), None)
         detail = f"：{reason[:100]}" if reason else ""
         raise ImportProblem("INCOMPLETE_MODEL_OUTPUT", "模型报告页段提取不完整" + detail)
@@ -507,6 +508,34 @@ def resolved_overlap_option(fragment: dict, *, boundary_page: int, previous: lis
     return False
 
 
+def resolved_overlap_subquestions(output: ModelOutput | CombinedModelOutput, *, boundary_page: int,
+                                  source_file_id: str, previous: list[dict]) -> list[dict] | None:
+    """Accept only first-page fragments already present in a preceding cross-page candidate."""
+    if output.complete or not output.unresolved_fragments:
+        return None
+    resolved = []
+    for fragment in output.unresolved_fragments:
+        if fragment.page != 1:
+            return None
+        text = _comparison_text(fragment.text)
+        if len(text) < 12:
+            return None
+        match = next((payload for payload in previous
+                      if payload.get("source", {}).get("file_id") == source_file_id
+                      and isinstance(payload["source"].get("page_start"), int)
+                      and isinstance(payload["source"].get("page_end"), int)
+                      and payload["source"]["page_start"] < boundary_page <= payload["source"]["page_end"]
+                      and any(_comparison_text(part) == text for part in
+                              payload.get("extraction", {}).get("subquestions") or [])), None)
+        if match is None:
+            return None
+        resolved.append({"page": boundary_page, "text": fragment.text,
+                         "reason": "已由前一页段的跨页题小问完整收录",
+                         "previous_question_page": match["source"]["page_start"],
+                         "previous_question_number": match["source"].get("original_number")})
+    return resolved
+
+
 def estimate_cost(usage: dict, *, settings: Settings | None = None,
                   pdf_pages: int | None = None) -> float | None:
     settings = settings or get_settings()
@@ -657,7 +686,7 @@ class QwenPdfProvider:
         except httpx.ConnectTimeout as exc:
             raise ImportProblem("MODEL_CONNECT_TIMEOUT", "连接题目识别模型超时；重试时沿用原页段") from exc
         except httpx.ReadTimeout as exc:
-            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "等待题目识别模型响应超时；重试时沿用原页段") from exc
+            raise ImportProblem("MODEL_RESPONSE_TIMEOUT", "等待题目识别模型响应超时；重试时会尝试缩小失败页段") from exc
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 413:
                 raise ImportProblem("MODEL_INPUT_TOO_LARGE", "题目识别页段超过模型请求大小限制；重试时将缩小页段") from exc
@@ -696,7 +725,8 @@ def discard_model_regions(body: dict) -> dict:
 
 
 def decode_qwen_response(body: dict, *, page_count: int, elapsed: float, model: str,
-                         include_answers: bool = False) -> tuple[ModelOutput | CombinedModelOutput, dict]:
+                         include_answers: bool = False,
+                         allow_incomplete: bool = False) -> tuple[ModelOutput | CombinedModelOutput, dict]:
     """Validate a response, including one captured before a worker crash."""
     try:
         choice = discard_model_regions(body)["choices"][0]
@@ -707,7 +737,8 @@ def decode_qwen_response(body: dict, *, page_count: int, elapsed: float, model: 
     if finish_reason != "stop":
         raise ImportProblem("MODEL_OUTPUT_TRUNCATED", "模型输出截断或未正常结束")
     unit = PageUnit(0, 1, page_count, 1, page_count)
-    output = parse_model_output(raw, unit, include_answers=include_answers)
+    output = parse_model_output(raw, unit, include_answers=include_answers,
+                                allow_incomplete=allow_incomplete)
     usage = body.get("usage") or {}
     return output, {"usage": usage, "elapsed_seconds": round(elapsed, 3),
                     "model": model,

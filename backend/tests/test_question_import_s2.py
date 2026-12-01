@@ -23,7 +23,7 @@ from app.services.question_import import DOCX_CONVERSION_VERSION, ImportProblem,
 from app.services.question_import_s2 import (
     COMBINED_PROMPT_VERSION,
     QwenPdfProvider, candidate_from_question, candidate_key, estimate_cost,
-    overlap_candidate_is_duplicate, resolved_overlap_option,
+    overlap_candidate_is_duplicate, resolved_overlap_option, resolved_overlap_subquestions,
     decode_qwen_response, parse_model_output, plan_units, prepare_pdf,
 )
 from app.services.question_import_s2_worker import claim_s2, reconcile_completed_unit_costs, skip_incomplete_s2_page, start_s2
@@ -325,11 +325,11 @@ def test_incomplete_retry_splits_core_with_one_context_page_then_requires_review
 
 @pytest.mark.parametrize("code,expected_pages", [
     ("MODEL_REQUEST_FAILED", [4]),
-    ("MODEL_RESPONSE_TIMEOUT", [4]),
+    ("MODEL_RESPONSE_TIMEOUT", [3, 2]),
     ("MODEL_CONNECT_TIMEOUT", [4]),
     ("MODEL_INPUT_TOO_LARGE", [2, 2]),
 ])
-def test_s2_manual_retry_shrinks_only_for_content_failure(code, expected_pages):
+def test_s2_manual_retry_shrinks_recoverable_page_failures(code, expected_pages):
     state = {"page_count": 4, "units": [{**plan_units(4, pages_per_unit=4, overlap=0)[0].__dict__,
                                           "status": "pending"}],
              "failed_unit": {"index": 0, "code": code}}
@@ -338,7 +338,7 @@ def test_s2_manual_retry_shrinks_only_for_content_failure(code, expected_pages):
     assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == expected_pages
     if code == "MODEL_RESPONSE_TIMEOUT":
         assert not s2_worker._adapt_incomplete_unit(state, uuid4(), str(uuid4()))
-        assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == [4]
+        assert [row["last_page"] - row["first_page"] + 1 for row in state["units"]] == [3, 2]
 
 
 @pytest.mark.parametrize("failure,expected", [
@@ -374,6 +374,30 @@ def test_s2_retry_keeps_prefetched_later_unit_artifact_slot(tmp_path, monkeypatc
     assert s2_worker._adapt_incomplete_unit(state, uuid4(), str(uuid4()))
     assert [row["artifact_slot"] for row in state["units"]][::2] == [0, 1]
     assert state["units"][1]["artifact_slot"] not in {0, 1}
+
+
+def test_resolved_overlap_subquestions_requires_exact_cross_page_coverage():
+    fragment = "(2)利用上述方法比较\\(-\\frac{43}{126}\\)与\\(-\\frac{79}{243}\\)的大小."
+    output = parse_model_output({"complete": False, "questions": [_model_question(page=2)],
+                                 "unresolved_fragments": [{"page": 1, "text": fragment,
+                                                           "reason": "缺少题号与题干"}]},
+                                plan_units(3, pages_per_unit=3, overlap=0)[0],
+                                allow_incomplete=True)
+    previous = [{"source": {"file_id": "source", "page_start": 12, "page_end": 13,
+                            "original_number": "9"},
+                 "extraction": {"subquestions": ["(2)利用上述方法比较 -43/126 与 -79/243 的大小."]}}]
+    resolved = resolved_overlap_subquestions(output, boundary_page=13,
+                                             source_file_id="source", previous=previous)
+    assert resolved == [{"page": 13, "text": fragment,
+                         "reason": "已由前一页段的跨页题小问完整收录",
+                         "previous_question_page": 12, "previous_question_number": "9"}]
+    assert resolved_overlap_subquestions(output, boundary_page=14,
+                                         source_file_id="source", previous=previous) is None
+    assert resolved_overlap_subquestions(output, boundary_page=13,
+                                         source_file_id="other", previous=previous) is None
+    wrong = [{**previous[0], "extraction": {"subquestions": ["(2)比较另两个分数"]}}]
+    assert resolved_overlap_subquestions(output, boundary_page=13,
+                                         source_file_id="source", previous=wrong) is None
 
 
 @pytest.mark.parametrize("batch_error_code", ["INCOMPLETE_MODEL_OUTPUT", "S2_REVIEW_REQUIRED"])
@@ -843,8 +867,27 @@ def test_worker_resumes_by_unit_and_deduplicates_overlap(db, tmp_path, monkeypat
     assert [item.ordinal for item in items] == [1, 2]
 
 
-def test_two_s2_page_units_call_model_concurrently_and_commit_in_page_order(db, tmp_path, monkeypatch):
-    from threading import Barrier
+def test_s2_parallel_window_respects_three_call_and_budget_limits(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 3)
+    monkeypatch.setattr(settings, "question_import_s2_max_calls", 3)
+    monkeypatch.setattr(settings, "question_import_s2_pdf_page_price_cny", 0.0)
+    monkeypatch.setattr(settings, "question_import_s2_output_million_price_cny", 0.0)
+    units = plan_units(12, pages_per_unit=4, overlap=0)
+    state = {"units": [{"status": "pending"} for _ in units],
+             "calls": 0, "estimated_cny": 0.0, "budget_cny": 0.16}
+    assert s2_worker._parallel_window_size(state, units) == 3
+    state["budget_cny"] = 0.11
+    assert s2_worker._parallel_window_size(state, units) == 2
+    state["budget_cny"] = 0.04
+    assert s2_worker._parallel_window_size(state, units) == 1
+    state["budget_cny"] = 0.16
+    state["calls"] = 1
+    assert s2_worker._parallel_window_size(state, units) == 2
+
+
+def test_three_s2_page_units_call_model_concurrently_and_commit_in_page_order(db, tmp_path, monkeypatch):
+    from threading import Barrier, Lock
 
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
@@ -854,7 +897,7 @@ def test_two_s2_page_units_call_model_concurrently_and_commit_in_page_order(db, 
     monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/compatible-mode/v1")
     monkeypatch.setattr(settings, "question_import_s2_pages_per_unit", 2)
     monkeypatch.setattr(settings, "question_import_s2_overlap_pages", 1)
-    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 2)
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 3)
     batch = create_batch(db, source_mode="questions_only", files=[("questions", "one.pdf", _pdf())])
     batch.stage = "awaiting_s2"
     db.flush()
@@ -863,14 +906,18 @@ def test_two_s2_page_units_call_model_concurrently_and_commit_in_page_order(db, 
     connection = db.get_bind()
     monkeypatch.setattr(s2_worker, "SessionLocal", lambda: Session(
         bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
-    monkeypatch.setattr(s2_worker, "prepare_pdf", lambda *_: (tmp_path / "unused.pdf", 4, []))
+    monkeypatch.setattr(s2_worker, "prepare_pdf", lambda *_: (tmp_path / "unused.pdf", 6, []))
     monkeypatch.setattr(s2_worker, "pdf_unit_bytes", lambda *_: _pdf())
-    barrier = Barrier(2)
+    barrier = Barrier(3)
+    lock = Lock()
+    calls = []
 
     class Provider:
         def extract(self, _data, *, page_count, core_page_count, **_kwargs):
             barrier.wait(timeout=3)
-            number = "1" if page_count == 3 else "2"
+            with lock:
+                number = str(len(calls) + 1)
+                calls.append(number)
             output = parse_model_output({"complete": True, "questions": [
                 {**_model_question(page=1), "original_number": number,
                  "question_text": f"question {number}"}],
@@ -883,11 +930,12 @@ def test_two_s2_page_units_call_model_concurrently_and_commit_in_page_order(db, 
     assert s2_worker.process_s2_one()
     db.refresh(batch)
     assert batch.stage == "s2_completed"
-    assert batch.checkpoint["s2"]["calls"] == 2
+    assert batch.checkpoint["s2"]["calls"] == 3
+    assert len(calls) == 3
     from app.models import QuestionImportItem
     items = list(db.scalars(select(QuestionImportItem).where(
         QuestionImportItem.batch_id == batch.id).order_by(QuestionImportItem.ordinal)))
-    assert [item.payload["source"]["page_start"] for item in items] == [1, 3]
+    assert [item.payload["source"]["page_start"] for item in items] == [1, 3, 5]
 
 
 def test_expired_s2_inflight_unit_waits_for_teacher_and_accounts_saved_response(db, tmp_path, monkeypatch):
@@ -973,7 +1021,11 @@ def test_s2_request_failure_waits_for_teacher_retry(db, tmp_path, monkeypatch, a
         assert batch.checkpoint["s2"]["calls"] == 1
 
 
-def test_s2_parallel_failure_keeps_paid_later_result_for_retry(db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure_code,expected_calls", [
+    ("INCOMPLETE_MODEL_OUTPUT", 4), ("MODEL_RESPONSE_TIMEOUT", 3),
+])
+def test_s2_parallel_failure_keeps_paid_later_result_for_retry(
+        db, tmp_path, monkeypatch, failure_code, expected_calls):
     from threading import Barrier
 
     settings = get_settings()
@@ -1003,10 +1055,11 @@ def test_s2_parallel_failure_keeps_paid_later_result_for_retry(db, tmp_path, mon
             barrier.wait(timeout=3)
             calls.append(page_count)
             if page_count == 5:
-                capture_response({"id": "paid-failed-first", "usage": {
-                    "prompt_tokens": 100, "completion_tokens": 50,
-                    "x_tools": {"pdf_page_parser": {"count": page_count}}}}, 1.0)
-                raise ImportProblem("INCOMPLETE_MODEL_OUTPUT", "first page unit incomplete")
+                if failure_code == "INCOMPLETE_MODEL_OUTPUT":
+                    capture_response({"id": "paid-failed-first", "usage": {
+                        "prompt_tokens": 100, "completion_tokens": 50,
+                        "x_tools": {"pdf_page_parser": {"count": page_count}}}}, 1.0)
+                raise ImportProblem(failure_code, "first page unit failed")
             output = parse_model_output({"complete": True, "questions": [
                 {**_model_question(page=1), "original_number": str(page_count),
                  "question_text": f"question {page_count}"}],
@@ -1020,18 +1073,39 @@ def test_s2_parallel_failure_keeps_paid_later_result_for_retry(db, tmp_path, mon
     assert s2_worker.process_s2_one()
     db.refresh(batch)
     assert batch.stage == "s2_failed"
-    assert batch.checkpoint["s2"]["calls"] == 2
+    assert batch.checkpoint["s2"]["calls"] == (2 if failure_code == "INCOMPLETE_MODEL_OUTPUT" else 1)
     assert s2_worker._result_path(batch.id, batch.files[0]["file_id"], 1).is_file()
     retry_batch(db, batch.id, operator_token="operator-test")
     db.commit()
     assert s2_worker.process_s2_one()
     db.refresh(batch)
     assert batch.stage == "s2_queued"
+    assert [(unit["first_page"], unit["core_last_page"], unit["last_page"])
+            for unit in batch.checkpoint["s2"]["units"][:2]] == [(1, 2, 3), (3, 4, 5)]
     assert s2_worker.process_s2_one()
     db.refresh(batch)
     assert batch.stage == "s2_completed"
-    assert batch.checkpoint["s2"]["calls"] == 4
+    assert batch.checkpoint["s2"]["calls"] == expected_calls
     assert sorted(calls) == [3, 3, 4, 5]
+
+
+def test_timeout_retry_splits_middle_unit_without_losing_later_response_slots():
+    units = plan_units(15, pages_per_unit=4, overlap=1)
+    state = {"page_count": 15,
+             "units": [{**unit.__dict__, "status": "completed" if unit.index == 0 else "pending"}
+                       for unit in units],
+             "failed_unit": {"index": 1, "code": "MODEL_RESPONSE_TIMEOUT"},
+             "inflight_units": [1, 2, 3]}
+    assert s2_worker._adapt_incomplete_unit(state, uuid4(), str(uuid4()))
+    assert [(unit["index"], unit["first_page"], unit["core_last_page"],
+             unit["last_page"], unit["artifact_slot"]) for unit in state["units"]] == [
+        (0, 1, 4, 5, 0),
+        (1, 5, 6, 7, 1),
+        (2, 7, 8, 9, "1-split-1"),
+        (3, 9, 12, 13, 2),
+        (4, 13, 15, 15, 3),
+    ]
+    assert state["inflight_units"] == []
 
 
 def test_failed_response_cost_is_counted_and_retry_calls_again(db, tmp_path, monkeypatch):
@@ -1147,4 +1221,76 @@ def test_incomplete_retry_replans_failed_unit_without_restarting_batch(db, tmp_p
     assert batch.stage == "s2_completed"
     assert batch.checkpoint["s2"]["calls"] == 3
     assert calls == [(4, 4), (3, 2), (2, 2)]
+
+
+def test_retry_reuses_incomplete_reply_when_prior_cross_page_subquestion_covers_orphan(
+        db, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 1)
+    monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
+    monkeypatch.setattr(settings, "question_import_s2_operator_token", "operator-test")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/compatible-mode/v1")
+    monkeypatch.setattr(settings, "question_import_s2_pages_per_unit", 4)
+    monkeypatch.setattr(settings, "question_import_s2_overlap_pages", 1)
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "one.pdf", _pdf())])
+    batch.stage = "awaiting_s2"
+    db.flush()
+    start_s2(db, batch.id, budget_cny=1, operator_token="operator-test")
+    db.commit()
+    connection = db.get_bind()
+    monkeypatch.setattr(s2_worker, "SessionLocal", lambda: Session(
+        bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
+    monkeypatch.setattr(s2_worker, "prepare_pdf", lambda *_: (tmp_path / "unused.pdf", 6, []))
+    monkeypatch.setattr(s2_worker, "pdf_unit_bytes", lambda *_: _pdf())
+    calls = []
+    fragment = "(2)利用上述方法比较\\(-\\frac{43}{126}\\)与\\(-\\frac{79}{243}\\)的大小."
+
+    class ResponseProvider:
+        def extract(self, _data, *, page_count, capture_response, **_kwargs):
+            calls.append(page_count)
+            if len(calls) == 1:
+                question = {**_model_question(page=4), "original_number": "9",
+                            "question_text": "请阅读材料，并解决问题",
+                            "subquestions": ["(2)利用上述方法比较 -43/126 与 -79/243 的大小."],
+                            "page_end": 5}
+                content = {"complete": True, "questions": [question], "unresolved_fragments": []}
+            else:
+                question = {**_model_question(page=2), "original_number": "10",
+                            "question_text": "计算 3+4"}
+                content = {"complete": False, "questions": [question],
+                           "unresolved_fragments": [{"page": 1, "text": fragment,
+                                                     "reason": "缺少题号与题干，无法判断归属"}]}
+            body = {"id": f"reply-{len(calls)}", "choices": [{"finish_reason": "stop",
+                "message": {"content": json.dumps(content, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50,
+                          "x_tools": {"pdf_page_parser": {"count": page_count}}}}
+            capture_response(body, 1.0)
+            output, meta = decode_qwen_response(body, page_count=page_count, elapsed=1.0,
+                                                model=settings.question_import_s2_model)
+            return output, meta, 1.0
+
+    monkeypatch.setattr(s2_worker, "QwenPdfProvider", ResponseProvider)
+    assert s2_worker.process_s2_one()
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    assert batch.stage == "s2_failed" and batch.error_code == "INCOMPLETE_MODEL_OUTPUT"
+    assert calls == [5, 2]
+    checkpoint = dict(batch.checkpoint)
+    checkpoint["s2"] = {**checkpoint["s2"], "budget_cny": checkpoint["s2"]["estimated_cny"]}
+    batch.checkpoint = checkpoint
+    db.commit()
+    retry_batch(db, batch.id, operator_token="operator-test")
+    db.commit()
+    assert s2_worker.process_s2_one()
+    db.refresh(batch)
+    assert batch.stage == "s2_completed"
+    assert batch.checkpoint["s2"]["calls"] == 2
+    assert calls == [5, 2]
+    assert len(batch.checkpoint["s2"]["units"]) == 2
+    assert batch.checkpoint["s2"]["units"][1]["candidate_count"] == 1
+    assert batch.checkpoint["s2"]["units"][1]["unresolved_fragments"] == []
+    assert batch.checkpoint["s2"]["units"][1]["resolved_overlap_fragments"][0]["page"] == 5
+    assert batch.checkpoint["s2"]["recovery_history"][-1]["action"] == "reuse_covered_overlap_response"
 

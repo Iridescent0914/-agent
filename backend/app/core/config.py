@@ -100,7 +100,7 @@ class Settings(BaseSettings):
     question_import_s2_max_output_tokens: int = 16384
     question_import_s2_pages_per_unit: int = 4
     question_import_s2_overlap_pages: int = 1
-    question_import_s2_parallel_units: int = Field(default=2, ge=1, le=2)
+    question_import_s2_parallel_units: int = Field(default=3, ge=1, le=3)
     question_import_s3_label_parallel_groups: int = Field(default=2, ge=1, le=2)
     question_import_s2_max_calls: int = 30
     question_import_s2_max_budget_cny: float = 20.0
