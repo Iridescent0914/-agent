@@ -37,6 +37,7 @@ export function VisionPageTasksPanel({ scope, collection, reviewer, reason }: {
   const [externalReviewed, setExternalReviewed] = useState(false)
   const abort = useRef(new AbortController())
   const path = `${scope}/vision-tasks`
+  const hasPending = data?.current_tasks.some(task => ['queued', 'running'].includes(task.effective_status)) ?? false
   useEffect(() => {
     const controller = new AbortController()
     abort.current = controller
@@ -46,6 +47,31 @@ export function VisionPageTasksPanel({ scope, collection, reviewer, reason }: {
     }).catch(e => { if (!controller.signal.aborted) setError((e as Error).message) })
     return () => controller.abort()
   }, [path, collection.revision_no, collection.effective_input_sha256])
+
+  useEffect(() => {
+    if (!hasPending || busy) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    let failures = 0
+    const poll = async () => {
+      try {
+        const value = await apiGet<PageVisionTasks>(path, controller.signal)
+        if (controller.signal.aborted) return
+        setData(value)
+        failures = 0
+        if (!value.current_tasks.some(task => ['queued', 'running'].includes(task.effective_status))) return
+      } catch {
+        if (controller.signal.aborted) return
+        if (++failures >= 3) {
+          setError('自动刷新提取进度失败，请点击“刷新任务”查看；无需重复启动提取')
+          return
+        }
+      }
+      timer = setTimeout(poll, 2000)
+    }
+    timer = setTimeout(poll, 1000)
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [path, collection.revision_no, collection.effective_input_sha256, hasPending, busy])
 
   const perform = async (action: (signal: AbortSignal) => Promise<void>) => {
     const signal = abort.current.signal
@@ -108,7 +134,8 @@ export function VisionPageTasksPanel({ scope, collection, reviewer, reason }: {
         累计调用 {data.budget.calls} / {data.budget.max_calls} 次 · 预估费用 {data.budget.estimated_cost_cny} 元 · 预占 {data.budget.reserved_cost_cny} 元 · 上限 {data.budget.max_budget_cny} 元。此限额不会按月重置。
       </Typography.Text>}
       {real && <Checkbox checked={externalReviewed} onChange={event => setExternalReviewed(event.target.checked)}>已核对当前照片中的姓名、学号等个人信息已遮挡，可发送至已配置的模型</Checkbox>}
-      <Button type="primary" aria-label={real ? '运行真实提取' : '运行模拟提取'} loading={busy} disabled={!enabled || !collection.collection_ready || !auditReady || (real && !externalReviewed)} onClick={start}>{real ? '运行真实提取' : '运行模拟提取'}</Button>
+      <Button type="primary" aria-label={real ? '运行真实提取' : '运行模拟提取'} loading={busy} disabled={busy || hasPending || !enabled || !collection.collection_ready || !auditReady || (real && !externalReviewed)} onClick={start}>{real ? '运行真实提取' : '运行模拟提取'}</Button>
+      {hasPending && <Alert type="info" showIcon message="提取任务已启动，进度会自动更新，无需再次点击。后台按页处理，请等待结果。" />}
       {!collection.collection_ready && <Typography.Text type="secondary">请先补齐有效答题页照片，再启动提取。</Typography.Text>}
       {data?.current_tasks.map(row)}
       {data && data.current_tasks.length === 0 && <Typography.Text type="secondary">当前有效照片尚无提取任务。</Typography.Text>}

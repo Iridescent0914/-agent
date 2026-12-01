@@ -116,7 +116,7 @@ export function PaperEquivalenceReview({ data, onAdopted }: { data: SubmissionDe
           {report.created_count !== undefined && <Typography.Text>本次新建 {report.created_count} 个，复用 {report.reused_count} 个。</Typography.Text>}
           <Button type="primary" disabled={busy || !audited || !configured || !report.new_task_count}
             onClick={() => setPending('schedule')}>{status?.provider === 'fake' ? '统一生成模拟建议' : '统一发起等价判断（调用模型）'}</Button>
-          {report.candidate_count === 0 && <Alert type="success" message="本卷当前没有需要模型处理的候选空位" description="无需为规则已确认的答案重复调用模型；受约束或无法处理的答案仍可人工复核。" />}
+          {report.candidate_count === 0 && <Alert type="info" message="本卷当前没有可发起模型判断的空位" description="可能已由规则或教师确认，也可能受题干或格式约束限制。请展开下方跳过原因；需重新核对已确认题目时，先在批改区点击“撤销教师确认”。" />}
           {numbers.map(number => {
             const units = report.units.filter(u => u.order_no === number && u.eligible)
             const ready = units.length > 0 && units.every(u => u.task?.adoptable)

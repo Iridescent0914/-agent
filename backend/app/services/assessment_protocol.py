@@ -9,7 +9,7 @@ from app.schemas.assessment import (EquivalenceRequest, EquivalenceResponse, Con
                                     ContextualEquivalenceResponse, VisionRequest, VisionResponse)
 
 PROMPT_VERSION = "stage6-contextual-fake-v2"
-POLICY_VERSION = "stage6-contextual-candidates-v3"
+POLICY_VERSION = "stage6-contextual-candidates-v4"
 FAKE_MODEL = "fake-stage6-v1"
 
 

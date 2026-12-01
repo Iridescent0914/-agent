@@ -7,11 +7,34 @@ import re
 from app.schemas.assessment import AnswerContext
 from app.services.assessment_protocol import input_hash
 
-CONTEXT_VERSION = "published-answer-context-v1"
+CONTEXT_VERSION = "published-answer-context-v2"
 _MARKER = re.compile(r"(?<![/^_])[（(]\s*(\d{1,3})\s*[）)](?!\s*/)")
 _BLANK = re.compile(r"_{2,}")
 _ASSET = re.compile(r"\[ASSET:|<img\b|!\[[^\]]*\]\(|\\(?:includegraphics|placeholder)\b|如图|下图|图中|示意图|题目图片或公式", re.I)
 _DEPENDENCY = re.compile(r"上述|上题|上一|前一|前面|以上|第[一二三四五六七八九十\d]+[小题问]|所有|各小题|均需|统一|注意|注[:：]|保留|精确到|最简|单位为|用分数|用小数|如图|下图|如表|下表")
+_INDEPENDENT_NUMBER = re.compile(r"^\s*(\d{1,3})[、．.]\s*(?!\d)", re.M)
+
+
+def _independent_text_part(text, target_start, target_end):
+    """A legacy group may concatenate source questions such as 6、 and 7、.
+
+    Crop only explicit line-start source numbers with no cross-part dependency;
+    never remove an image/condition merely because it is on a different line.
+    """
+    markers = list(_INDEPENDENT_NUMBER.finditer(text))
+    numbers = [int(marker[1]) for marker in markers]
+    if len(markers) < 2 or numbers != sorted(set(numbers)):
+        return None
+    if _DEPENDENCY.search(text) or re.search(r"同上|前述|该运算|此运算|该法则|此法则|按此|根据.*规定", text):
+        return None
+    prefix = text[:markers[0].start()]
+    if _BLANK.search(prefix):
+        return None
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+        if marker.start() <= target_start < target_end <= end:
+            return prefix + text[marker.start():target_start] + "【本空】" + text[target_end:end]
+    return None
 
 
 class ContextUnavailable(ValueError):
@@ -67,6 +90,9 @@ def build_context(item, coordinates, item_id):
     if group:
         selected = text[:target_start] + "【本空】" + text[target_end:]
         scope = "question_group"
+        independent = _independent_text_part(text, target_start, target_end)
+        if independent is not None:
+            selected, scope = independent, "subquestion"
     else:
         selected = prefix + text[start:target_start] + "【本空】" + text[target_end:end]
         scope = "subquestion"

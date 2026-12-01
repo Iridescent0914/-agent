@@ -38,7 +38,6 @@ def test_explicit_formula_forms_are_candidates_without_claiming_equivalence(stud
     ("2", "3", "numeric", {}, "rule_incorrect"),
     ("unknown", "3", "numeric", {}, "outside_scope"),
     ("0.5", "1/2", "numeric", {"allow_fraction_decimal_equivalence": False}, "rule_incorrect"),
-    ("2x", "x+x", "exact", {}, "rule_incorrect"),
     ("2", "3", "latex_exact", {}, "rule_numeric_incorrect"),
     ("0.5", "1/2", "latex_exact", {"allow_fraction_decimal_equivalence": True}, "rule_numeric_correct"),
     ("2x", "x+x", "latex_exact", {"require_unit": True}, "format_review_required"),
@@ -90,6 +89,30 @@ def test_plus_sign_is_numeric_equality_without_model():
     result = route("+30", "30", "numeric")
     assert result["rule_result"]["is_correct"] is True and not result["eligible"]
     assert "数值规则" in result["message"]
+
+
+@pytest.mark.parametrize("student,expected", [("零", "0"), ("负一", "-1"), ("二分之一", "1/2"), ("一", "2")])
+def test_numeric_parser_unknown_writing_becomes_contextual_candidate_not_a_verdict(student, expected):
+    result = route(student, expected, "numeric")
+    assert result["eligible"] and result["reason_code"] == "numeric_representation_candidate"
+    assert result["rule_result"]["is_correct"] is None
+
+
+@pytest.mark.parametrize("student,expected", [("2x", "x+x"), ("小于0", "负"), ("零", "0"), ("相等。", "相等")])
+def test_exact_rule_mismatch_does_not_prove_semantic_inequality(student, expected):
+    assert route(student, expected, "exact")["eligible"]
+
+
+def test_inactive_format_flags_do_not_block_terms_but_active_requirements_still_block():
+    inactive = {"require_unit": False, "require_simplified_fraction": False,
+                "allow_equivalent_fraction": False, "allow_fraction_decimal_equivalence": False}
+    assert route("零", "0", "numeric", inactive)["eligible"]
+    assert route("一样", "相等", "exact", inactive)["eligible"]
+    assert not route("一样", "相等", "exact", {"require_unit": True})["eligible"]
+    assert not route("二分之一", "1/2", "numeric", inactive)["eligible"]
+    assert not route("0.5", "1/2", "exact", inactive)["eligible"]
+    assert not route("2", "3", "exact")["eligible"]
+    assert not route("零", "0", "numeric", teacher_confirmed=True)["eligible"]
 
 
 def test_preview_is_read_only_and_create_cannot_bypass_candidate_gate(context):
