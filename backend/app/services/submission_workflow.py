@@ -143,7 +143,7 @@ def _reference_details(
 def _recognition_details(details):
     # Confirmation/provenance survives later answer corrections and regrading.
     return {key: deepcopy(details[key]) for key in (
-        "recognition_reviewed", "recognition_review_source", "answer_transcription",
+        "recognition_reviewed", "recognition_accepted_automatically", "recognition_review_source", "answer_transcription",
     ) if key in details}
 
 
@@ -336,6 +336,7 @@ def create_confirmed_image_submission(db, paper_id, request, provenance):
 
 
 def _create_graded_submission(db, paper_id, request, *, transcription=None):
+    automatic = bool(transcription and transcription.get("kind") == "stage6_auto_grading")
     initial_paper = db.get(PaperInstance, paper_id)
     if initial_paper is None:
         raise LookupError("paper instance not found")
@@ -408,8 +409,9 @@ def _create_graded_submission(db, paper_id, request, *, transcription=None):
         )
         grading_details = result.details()
         if transcription:
-            grading_details = {**grading_details, "recognition_reviewed": True,
-                "recognition_review_source": "stage6_transcription",
+            grading_details = {**grading_details, "recognition_reviewed": not automatic,
+                "recognition_accepted_automatically": automatic,
+                "recognition_review_source": "stage6_auto_grading" if automatic else "stage6_transcription",
                 "answer_transcription": deepcopy(transcription)}
         if reference_source == "question_revision":
             grading_details = _reference_details(
@@ -424,7 +426,7 @@ def _create_graded_submission(db, paper_id, request, *, transcription=None):
             is_correct=result.is_correct, ocr_confidence=None,
             recognition_status=("blank" if answer.response_status == "blank" else "readable") if transcription else None,
             manual_override=False, revision_no=1, answered_at=answered_at,
-            reviewed_at=answered_at if transcription else None,
+            reviewed_at=answered_at if transcription and not automatic else None,
         )
         db.add(attempt)
         attempts.append(attempt)
@@ -433,7 +435,8 @@ def _create_graded_submission(db, paper_id, request, *, transcription=None):
         db.add(AttemptRevision(
             attempt_id=attempt.id, revision_no=1, before_state=None,
             after_state=_attempt_state(attempt), operator_type="system",
-            operator_id="grading_engine", reason="confirmed_image_submission_auto_grade" if transcription else "manual_submission_auto_grade",
+            operator_id="grading_engine", reason="batch_image_submission_auto_grade" if automatic else (
+                "confirmed_image_submission_auto_grade" if transcription else "manual_submission_auto_grade"),
             created_at=answered_at,
         ))
     db.flush()
@@ -513,7 +516,7 @@ def review_attempt(db: Session, attempt_id: UUID,
     return submission_view(db, submission.paper_instance_id, mastery_stats=mastery_stats)
 
 
-def record_equivalence_review(db, attempt, item, decisions, request, receipt):
+def record_equivalence_review(db, attempt, item, decisions, request, receipt, *, automatic_run_id=None):
     """Called only after S5 validates all current candidate leaves for this item."""
     before = deepcopy(_attempt_state(attempt))
     reference, rule, _ = _grading_reference(item, attempt)
@@ -525,24 +528,31 @@ def record_equivalence_review(db, attempt, item, decisions, request, receipt):
     for leaf in leaves:
         decision = decisions.get(leaf["item_id"])
         if decision:
-            leaf.update(is_correct=decision["verdict"] == "equivalent", grade_status="teacher_confirmed",
-                        reason_code="teacher_adopted_equivalence", equivalence=decision)
+            leaf.update(is_correct=decision["verdict"] == "equivalent",
+                        grade_status="auto_confirmed" if automatic_run_id else "teacher_confirmed",
+                        reason_code="model_auto_equivalence" if automatic_run_id else "teacher_adopted_equivalence",
+                        equivalence=decision)
     # Preserve the existing question-group aggregation: any wrong leaf is wrong;
     # otherwise an unresolved leaf keeps the question pending.
     correct = False if any(l["is_correct"] is False for l in leaves) else (
         True if all(l["is_correct"] is True for l in leaves) else None)
     attempt.is_correct = correct
-    attempt.grade_status = "needs_review" if correct is None else "teacher_confirmed"
-    attempt.manual_override = True
+    attempt.grade_status = "needs_review" if correct is None else "auto_confirmed" if automatic_run_id else "teacher_confirmed"
+    attempt.manual_override = not bool(automatic_run_id)
     attempt.revision_no += 1
     attempt.reviewed_at = datetime.now(timezone.utc)
-    attempt.grading_details = {**deepcopy(attempt.grading_details or {}), "equivalence_review": {
-        "version": "stage6-contextual-teacher-adoption-v2", "judgment_mode": "contextual", "receipt": receipt,
+    details = deepcopy(attempt.grading_details or {})
+    details.pop("automatic_grading_pending", None)
+    attempt.grading_details = {**details, "equivalence_review": {
+        "version": "stage6-contextual-auto-adoption-v1" if automatic_run_id else "stage6-contextual-teacher-adoption-v2",
+        "adoption_mode": "automatic" if automatic_run_id else "teacher",
+        "grading_run_id": str(automatic_run_id) if automatic_run_id else None,
+        "judgment_mode": "contextual", "receipt": receipt,
         "applied_revision_no": attempt.revision_no, "item_ids": sorted(decisions),
         "decisions": decisions, "reviewed_item_results": leaves,
         "reviewer": request.reviewer, "reason": request.reason}}
     db.add(AttemptRevision(attempt_id=attempt.id, revision_no=attempt.revision_no,
-        before_state=before, after_state=_attempt_state(attempt), operator_type="teacher",
+        before_state=before, after_state=_attempt_state(attempt), operator_type="system" if automatic_run_id else "teacher",
         operator_id=request.reviewer, reason=request.reason))
 
 

@@ -147,7 +147,11 @@ def _new_task(db, collection, binding, snapshot, payload, reviewer, reason, *, p
         snapshot = {**snapshot, "provider_config": config,
                     "external_images_reviewed": snapshot.get("external_images_reviewed", False)
                     or bool(predecessor and predecessor.snapshot.get("external_images_reviewed"))}
-        if not snapshot["external_images_reviewed"]:
+        if not snapshot.get("external_processing_authorization") and predecessor:
+            authorization = predecessor.snapshot.get("external_processing_authorization")
+            if authorization:
+                snapshot["external_processing_authorization"] = deepcopy(authorization)
+        if not snapshot["external_images_reviewed"] and not snapshot.get("external_processing_authorization"):
             raise AssessmentProblem("VISION_EXTERNAL_REVIEW_REQUIRED", "请先核对并遮挡照片中的姓名、学号等个人信息", 422)
     task = VisionPageTask(collection_id=collection.id, image_id=UUID(snapshot["image_id"]),
         page_no=snapshot["page_no"], binding_sha256=binding, generation=generation,
@@ -164,10 +168,10 @@ def _new_task(db, collection, binding, snapshot, payload, reviewer, reason, *, p
     return task
 
 
-def create_tasks(db, paper_id, artifact_id, request):
+def create_tasks(db, paper_id, artifact_id, request, *, automatic_authorization=None):
     enabled()
     config = configuration()
-    if not config["synthetic"] and not request.external_images_reviewed:
+    if not config["synthetic"] and not request.external_images_reviewed and not automatic_authorization:
         raise AssessmentProblem("VISION_EXTERNAL_REVIEW_REQUIRED", "请先核对并遮挡照片中的姓名、学号等个人信息", 422)
     paper, artifact, collection = _context(db, paper_id, artifact_id, lock=True)
     view = answer_pages.collection_view(db, paper_id, artifact_id)
@@ -184,6 +188,8 @@ def create_tasks(db, paper_id, artifact_id, request):
         if _latest(db, collection.id, binding["sha256"]) is None:
             snapshot, payload = plans[number]
             snapshot["external_images_reviewed"] = request.external_images_reviewed
+            if automatic_authorization:
+                snapshot["external_processing_authorization"] = automatic_authorization
             _new_task(db, collection, binding["sha256"], snapshot, payload, request.reviewer, request.reason)
             created += 1
     return {**list_tasks(db, paper_id, artifact_id), "created_count": created}

@@ -31,6 +31,7 @@ from app.services.assessment import AssessmentProblem
 from app.services.assessment_worker import process_one as process_assessment
 from app.services.vision_page_worker import process_one as process_vision_page
 from app.services.answer_upload_worker import process_one as process_answer_upload
+from app.services.assignment_grading_worker import process_one as process_assignment_grading
 
 
 settings = get_settings()
@@ -126,6 +127,17 @@ async def _answer_upload_loop(stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), timeout=settings.stage6_worker_interval_seconds)
 
 
+async def _assignment_grading_loop(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            while not stop.is_set() and await asyncio.to_thread(process_assignment_grading):
+                pass
+        except Exception as exc:
+            logger.error("stage6 assignment grading worker failed (%s)", type(exc).__name__)
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=settings.stage6_worker_interval_seconds)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     stop = asyncio.Event()
@@ -148,6 +160,7 @@ async def lifespan(_: FastAPI):
     vision_task = asyncio.create_task(_vision_page_loop(stop))
     upload_tasks = [asyncio.create_task(_answer_upload_loop(stop))
                     for _ in range(settings.stage6_answer_upload_workers)]
+    grading_task = asyncio.create_task(_assignment_grading_loop(stop))
     try:
         yield
     finally:
@@ -157,6 +170,7 @@ async def lifespan(_: FastAPI):
         await assessment_task
         await vision_task
         await asyncio.gather(*upload_tasks)
+        await grading_task
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)

@@ -153,7 +153,7 @@ def test_multipage_label_is_one_whole_paper_record_bound_to_every_page(prepared)
     result = save(prepared, read(prepared), review_status="incorrect", reason="第二页负号漏抄")
     evidence = db.scalar(select(PaperRecognitionReview)).evidence
     assert result["page_count"] == prepared[5].total_pages > 1
-    assert len(evidence["units"]) == 18
+    assert len(evidence["units"]) == 36
     assert {p["page_no"] for p in evidence["pages"]} == set(range(1, result["page_count"] + 1))
     assert len(result["history"]) == 1 and result["current"]["is_error"] is True
 

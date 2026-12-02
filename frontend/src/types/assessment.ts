@@ -48,7 +48,7 @@ export interface AssessmentTask {
   request_payload: { reference_answer: string; student_answer: string; answer_context?: AnswerContext }
   result: { schema_version?: string; verdict: EquivalenceVerdict; explanation: string } | null
   judgment_mode?: 'contextual' | 'answer_pair_legacy'
-  adoption_status?: 'not_adopted' | 'teacher_adopted'
+  adoption_status?: 'not_adopted' | 'teacher_adopted' | 'automatically_adopted'
 }
 
 export interface PaperEquivalenceUnit {

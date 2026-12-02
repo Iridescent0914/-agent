@@ -48,6 +48,11 @@ async function workspace(page: Page, { failUpload = false, loseStart = false, co
   await page.route('**/api/v1/**', async route => {
     const req = route.request()
     const path = new URL(req.url()).pathname
+    if (path.endsWith('/grading') && req.method() === 'GET') return route.fulfill({ json: {
+      ready_count: status === 'completed' ? 1 : 0, student_count: 1,
+      matching_in_progress: ['uploading', 'queued', 'running'].includes(status), can_start: status === 'completed',
+      configuration: { real_provider_available: true }, runs: [], active_run_id: null,
+    } })
     if (path === prefix) {
       if (req.method() === 'POST') {
         createPosts++

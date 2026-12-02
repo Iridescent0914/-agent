@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 from app.api.routes import assessment
 from app.api.routes import answer_uploads
+from app.api.routes import assignment_grading
 
 from app.api.routes import analytics, assignments, classes, health, papers, profile, question_imports, questions, recognition, students, submissions
 
@@ -8,6 +9,7 @@ from app.api.routes import analytics, assignments, classes, health, papers, prof
 api_router = APIRouter()
 api_router.include_router(assessment.router)
 api_router.include_router(answer_uploads.router)
+api_router.include_router(assignment_grading.router)
 api_router.include_router(health.router)
 api_router.include_router(questions.router)
 api_router.include_router(question_imports.router)

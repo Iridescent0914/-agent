@@ -1,4 +1,4 @@
-"""Teacher-confirmed transcriptions, separate from immutable model outputs."""
+"""Versioned teacher or automatic transcriptions, separate from model outputs."""
 import uuid
 from datetime import datetime
 

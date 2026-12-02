@@ -44,7 +44,7 @@ def prepared(context, *, many=False, complete=True):
         db.add(paper); db.flush()
         reference = {"kind": "group", "schema_version": "answer-units-v1", "items": [
             {"item_id": f"sub_{n}.blank_1", "subquestion_no": n, "blank_no": 1,
-             "answer": "PRIVATE_REFERENCE", "answer_match_type": "latex_exact"} for n in range(1, 19)]}
+             "answer": "PRIVATE_REFERENCE", "answer_match_type": "latex_exact"} for n in range(1, 37)]}
         item = PaperInstanceItem(paper_instance_id=paper.id, question_id=question.id, order_no=3,
             question_snapshot=deepcopy(original.question_snapshot), answer_snapshot=reference,
             answer_rule_snapshot=deepcopy(original.answer_rule_snapshot), knowledge_point_snapshot={},

@@ -24,6 +24,7 @@ from app.services.assessment_protocol import POLICY_VERSION, canonical_json, inp
 from app.services.print_view import answer_subquestions, print_source_module
 from app.services.submission_workflow import _grading_reference, _initial_grading_reference
 from app.services.equivalence_candidates import classify_unit
+from app.services.recognition_acceptance import recognition_accepted
 from app.services.equivalence_bailian import configuration
 from app.services.answer_context import build_context, ContextUnavailable
 
@@ -128,7 +129,7 @@ def create_task(db: Session, request: CreateAssessmentTask, *, rerun_of=None, re
     reference_text = _text(_leaf(reference, request.item_id))
     submission = db.get(Submission, attempt.submission_id) if attempt else None
     image_input = submission is not None and submission.source == "image"
-    confirmed = not image_input or bool((attempt.grading_details or {}).get("recognition_reviewed"))
+    confirmed = not image_input or recognition_accepted(attempt.grading_details)
     candidate = classify_unit(
         question_type=question_type, reference=reference, rule=rule, item_id=request.item_id,
         student_answer=student_answer, input_confirmed=confirmed,
@@ -255,7 +256,7 @@ def binding_error(db, task):
             return "INPUT_STALE"
         submission = db.get(Submission, attempt.submission_id)
         if (attempt.grade_status == "teacher_confirmed"
-                or (submission.source == "image" and not (attempt.grading_details or {}).get("recognition_reviewed"))):
+                or (submission.source == "image" and not recognition_accepted(attempt.grading_details))):
             return "INPUT_STALE"
     try:
         if json.loads(canonical_json(_units(item.answer_snapshot, item.question_snapshot.get("question_type")))) != frozen["published_structure"]:
@@ -307,7 +308,8 @@ def task_view(db, task):
         "rerun_of": task.rerun_of, "rerun_reason": task.rerun_reason,
         "action_history": task.action_history,
         "created_at": task.created_at, "completed_at": task.completed_at,
-        "adoption_status": "teacher_adopted" if any(e.get("action") == "teacher_adopt" for e in task.action_history) else "not_adopted",
+        "adoption_status": "teacher_adopted" if any(e.get("action") == "teacher_adopt" for e in task.action_history) else (
+            "automatically_adopted" if any(e.get("action") == "automatic_adopt" for e in task.action_history) else "not_adopted"),
         "synthetic": task.provider == "fake",
         "candidate_routing": task.snapshot.get("candidate_routing"),
         "judgment_mode": "contextual" if task.request_payload.get("schema_version") == "stage6-equivalence-request-v2" else "answer_pair_legacy",

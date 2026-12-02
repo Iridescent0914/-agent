@@ -18,7 +18,8 @@ export function AdoptedEquivalenceReview({ item }: { item: SubmissionPaperItem }
         <Typography.Text>{leaf.label}</Typography.Text>
         <Tag color={review.current ? leaf.acceptable ? 'green' : 'red' : undefined}>{leaf.verdict}</Tag>
       </Space>)}
-      {review.reviewer && <Typography.Text type="secondary">核对人：{review.reviewer}</Typography.Text>}
+      {review.automatic ? <Typography.Text type="secondary">判分方式：模型自动批改</Typography.Text>
+        : review.reviewer && <Typography.Text type="secondary">核对人：{review.reviewer}</Typography.Text>}
       {review.reason && <Typography.Text type="secondary">采用原因：{review.reason}</Typography.Text>}
     </Space>
   </Card>
