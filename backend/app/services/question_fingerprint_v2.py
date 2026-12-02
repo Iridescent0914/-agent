@@ -1,4 +1,4 @@
-"""Version 2 exact-content fingerprint. Keep its rules stable after migration 0034."""
+"""Versioned exact-content fingerprint for formal catalog duplicate checks."""
 
 from __future__ import annotations
 
@@ -13,10 +13,11 @@ from app.core.config import get_settings
 from app.services.assets import _manifest_entry, _teacher_asset_filename
 
 
-VERSION = "s4-exact-v2"
+VERSION = "s4-exact-v3"
 _ASSET_MARKER = re.compile(r"\[ASSET:[^\]]+\]")
 _LEADING_NUMBER = re.compile(r"^\s*(?:第\s*\d+\s*题\s*[.．、:：]?|\d+\s*[、．]|\d+\s*\.\s*(?!\d))\s*")
 _FIGURE_CUE = re.compile(r"(?:如图|下图|图中|见图|如下图|右图|左图)")
+_SIMPLE_FRACTION = re.compile(r"(?<![A-Za-z0-9_])\\frac\{(\d+)\}\{(\d+)\}(?![A-Za-z0-9_])")
 
 
 def _safe_width_and_scripts(value: str) -> str:
@@ -38,12 +39,27 @@ def _safe_width_and_scripts(value: str) -> str:
     return "".join(parts)
 
 
+def _safe_math_notation(value: str) -> str:
+    # Only rewrite notation with an unambiguous meaning. Keep operators, operands
+    # and free-form algebraic fractions intact when their grouping is unclear.
+    value = re.sub(r"\\(?:dfrac|tfrac)\b", r"\\frac", value)
+    value = re.sub(r"\\(?:left|right)\b", "", value)
+    value = re.sub(r"\\times\b", "×", value)
+    value = re.sub(r"\\pm\b", "±", value)
+    value = re.sub(r"\\\(\s*(.*?)\s*\\\)", r"\1", value, flags=re.DOTALL)
+    value = re.sub(r"\\\[\s*(.*?)\s*\\\]", r"\1", value, flags=re.DOTALL)
+    value = _SIMPLE_FRACTION.sub(r"\1/\2", value)
+    value = re.sub(r"(?<=[A-Za-z0-9])\s+(?=[×±])|(?<=[×±])\s+(?=[A-Za-z0-9])", "", value)
+    return value
+
+
 def normalized_text(value: str, *, strip_question_number: bool = False) -> str:
     # Blanket NFKC silently changes 10⁸ to 108 and ① to 1.
     value = _safe_width_and_scripts(value)
     value = _ASSET_MARKER.sub("[题图]", value)
     if strip_question_number:
         value = _LEADING_NUMBER.sub("", value, count=1)
+    value = _safe_math_notation(value)
     return re.sub(r"\s+", " ", value).strip()
 
 

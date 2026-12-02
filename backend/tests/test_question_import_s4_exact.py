@@ -55,6 +55,20 @@ def test_math_aware_fingerprint_keeps_critical_differences():
         "选择", [{"key": "A", "text": "2. 数值"}])
 
 
+def test_exact_fingerprint_accepts_only_safe_math_notation_variants():
+    def value(stem, options=None):
+        return fingerprint(content_key(stem, options or [], []))
+
+    assert value(r"计算 \(\dfrac{1}{2}\times 4\) 的值") == value("计算 1/2× 4 的值")
+    assert value(r"比较 \left(\tfrac{3}{5}\right) 与 1 的大小") == value("比较 (3/5) 与 1 的大小")
+    assert value("选择正确项", [{"key": "A", "text": r"\pm 7"}]) == value(
+        "选择正确项", [{"key": "A", "text": "±7"}])
+    assert value(r"计算 \frac{1}{2}x") != value("计算 1/2x")
+    assert value(r"计算 \frac{1}{2}") != value("计算 1/3")
+    assert value(r"计算 \frac{1}{2}+3") != value("计算 1/2-3")
+    assert value("计算 1×2") != value("计算 1+2")
+
+
 def test_legacy_dict_options_match_candidate_list_options():
     text = "计算 1+2 的结果是（ ）"
     legacy = {"B": "4", "A": "3"}
