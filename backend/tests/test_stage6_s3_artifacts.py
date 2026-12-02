@@ -58,12 +58,48 @@ def test_pdf_manifest_has_exact_disjoint_coverage_and_visible_identity_on_every_
             boxes = []
             for slot in spec["slots"]:
                 box = fitz.Rect(slot["writing_bbox_pt"])
-                assert page.rect.contains(box) and box.height >= 40 and box.width >= 120
+                minimum_height = 24 if slot["answer_format"] in {"choice_letter", "true_false_mark"} else 40
+                assert page.rect.contains(box) and box.height >= minimum_height and box.width >= 160
                 assert all((box & other).is_empty for other in boxes)
                 boxes.append(box)
         all_text = "".join(page.get_text() for page in document)
         assert all_text.index("必做题") < all_text.index("个性化") < all_text.index("历史回顾")
         assert "选项" not in all_text and "答案" not in all_text
+
+
+def test_single_blank_subquestions_share_rows_without_losing_their_labels():
+    paper, items = snapshots()
+    item = items[1]
+    item.selection_audit = {"source_module": "required"}
+    item.answer_snapshot["items"] = [
+        {"item_id": f"sub_{number}.blank_1", "answer": "PRIVATE_ANSWER"}
+        for number in range(1, 25)
+    ]
+    inventory = inventory_from_snapshots(paper, [item])
+    pdf, manifest = render_answer_card(inventory, assignment_title="单空题紧凑排版", student_code="S001",
+        assignment_type="practice", artifact_id=uuid4(), artifact_code="C123456789ABCDEF",
+        revision_no=1, source_sha256=input_hash("compact-fixture"))
+    assert manifest["total_pages"] == 1
+    slots = manifest["pages"][0]["slots"]
+    assert [slot["subquestion_no"] for slot in slots] == list(range(1, 25))
+    assert len({slot["writing_bbox_pt"][1] for slot in slots}) == 8
+    with fitz.open(stream=pdf, filetype="pdf") as document:
+        text_value = document[0].get_text()
+        for number in range(1, 25):
+            assert f"第 2 题（{number}）" in text_value
+
+
+def test_multi_blank_labels_stay_explicit_when_a_subquestion_crosses_rows():
+    _, pdf, manifest = render_fixture(many=True)
+    assert manifest["total_pages"] <= 4  # The same 90-slot fixture previously needed seven pages.
+    with fitz.open(stream=pdf, filetype="pdf") as document:
+        for page, spec in zip(document, manifest["pages"], strict=True):
+            text_value = page.get_text()
+            for slot in spec["slots"]:
+                label = f"第 {slot['order_no']} 题（{slot['subquestion_no']}）"
+                if slot["order_no"] == 2:
+                    label += f" · 第{slot['blank_no']}空"
+                assert label in text_value
 
 
 def test_empty_modules_and_manual_writing_area_are_not_dropped():
@@ -114,6 +150,25 @@ def test_title_change_creates_new_revision_without_overwriting_previous_pdf(cont
     assert not reused and second.id != first.id and second.revision_no == 2
     assert first.source_sha256 != second.source_sha256
     assert artifact_pdf(get_artifact(db, paper.id, first.id)) == previous
+
+
+def test_renderer_upgrade_creates_a_new_artifact_and_preserves_old_prints(context, monkeypatch):
+    from app.services import answer_card_artifacts as service, answer_card_renderer as renderer
+
+    db, _, paper, _, _ = context
+    with monkeypatch.context() as old:
+        old.setattr(service, "RENDERER_VERSION", "answer-card-fixed-v2-test")
+        old.setattr(renderer, "RENDERER_VERSION", "answer-card-fixed-v2-test")
+        first, _ = create_artifact(db, paper.id, 1)
+    previous_pdf, previous_manifest = artifact_pdf(first), deepcopy(first.manifest)
+    second, reused = create_artifact(db, paper.id, 1)
+    assert not reused and second.id != first.id and second.revision_no == 2
+    assert second.renderer_version.startswith("answer-card-compact-v3-")
+    assert second.manifest["renderer_version"] == second.renderer_version
+    third, reused = create_artifact(db, paper.id, 1)
+    assert reused and third.id == second.id
+    historic = get_artifact(db, paper.id, first.id)
+    assert artifact_pdf(historic) == previous_pdf and historic.manifest == previous_manifest
 
 
 def test_artifacts_cannot_be_updated_or_deleted_even_via_sql(context):

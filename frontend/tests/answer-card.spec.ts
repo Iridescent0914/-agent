@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { expect, test } from '@playwright/test'
+import type { PrintView } from '../src/types/recognition'
 
 const paperId = '00000000-0000-4000-8000-000000000071'
 const references = JSON.parse(readFileSync(new URL('../../data/interim/rational_all.json', import.meta.url), 'utf8')) as Array<{
@@ -12,7 +13,7 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/v1/internal/stage6/status', route => route.fulfill({ json: { enabled: false } }))
 })
 
-function fixture() {
+function fixture(): PrintView {
   const chosen = ['001', '020', '050'].map(suffix => references.find(q => q.original_qid.endsWith(`.${suffix}`))!)
   return {
     paper_instance_id: paperId, assignment_title: '多空题答题卡检查', student_code: 'S001',
@@ -27,7 +28,7 @@ function fixture() {
       const numbers = [...new Set(q.correct_answer.items.map(part => part.subquestion_no))]
       return {
         order_no: index + 1, kind: q.question_type,
-        source_module: ['required', 'history', 'personalized'][index],
+        source_module: (['required', 'history', 'personalized'] as const)[index],
         blank_ids: q.correct_answer.items.map(part => part.item_id),
         subquestions: numbers.map(number => ({
           subquestion_no: number,
@@ -50,6 +51,9 @@ test('reference answer units fit in three modules on screen and in print', async
     /第 1 题/, /第 3 题/, /第 2 题/,
   ])
   await expect(card.locator('.answer-blank')).toHaveCount(39)
+  await expect(card.locator('.answer-card-row')).toHaveCount(data.answer_slots.reduce(
+    (count, slot) => count + Math.ceil(slot.blank_ids.length / 3), 0,
+  ))
   expect(await card.innerText()).not.toMatch(/sub_\d|blank_\d|标准答案/)
   const coordinates = await card.locator('.answer-blank').evaluateAll(elements => elements.map(el => el.getAttribute('aria-label')))
   expect(new Set(coordinates).size).toBe(39)
@@ -75,6 +79,30 @@ test('reference answer units fit in three modules on screen and in print', async
   if (testInfo.project.name === 'desktop') {
     await page.pdf({ path: testInfo.outputPath('answer-card.pdf'), preferCSSPageSize: true, printBackground: true })
   }
+})
+
+test('manual areas stay full width between compact short-answer rows', async ({ page }) => {
+  const data = fixture()
+  const blanks = Array.from({ length: 7 }, (_, index) => ({
+    item_id: `sub_${index + 1}.blank_1`, blank_no: 1,
+    kind: (index === 2 ? 'manual' : 'fill_blank') as 'manual' | 'fill_blank',
+  }))
+  data.answer_slots = [{
+    order_no: 1, kind: 'fill_blank', source_module: 'required', blank_ids: blanks.map(blank => blank.item_id),
+    subquestions: blanks.map((blank, index) => ({ subquestion_no: index + 1, blanks: [blank] })),
+  }]
+  await page.route('**/api/v1/paper-instances/*/print-view', route => route.fulfill({ json: data }))
+  await page.goto(`/paper-instances/${paperId}/print`)
+  const card = page.getByRole('region', { name: '答题卡', exact: true })
+  await expect(card.locator('.answer-card-row')).toHaveCount(4)
+  await expect(card.locator('.answer-blank')).toHaveCount(7)
+  await page.emulateMedia({ media: 'print' })
+  expect(await card.locator('.answer-blank-manual').evaluate(el => {
+    const field = el.getBoundingClientRect()
+    const grid = el.parentElement!.getBoundingClientRect()
+    return field.height >= 140 && Math.abs(field.width - grid.width) < 1
+  })).toBeTruthy()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy()
 })
 
 test('empty ordinary modules stay visible and weekly summary keeps its own section', async ({ page }) => {

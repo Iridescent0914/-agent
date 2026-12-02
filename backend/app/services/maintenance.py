@@ -20,6 +20,7 @@ from app.services.recognition_workflow import purge_expired_recognition_images
 from app.services.question_import import purge_expired_import_files
 from app.services.question_import_s6_commit import reconcile_ready_import_batches
 from app.services.answer_pages import purge_expired_page_images
+from app.services.answer_uploads import purge_expired_upload_images
 
 
 logger = logging.getLogger(__name__)
@@ -32,12 +33,14 @@ def run_file_maintenance() -> dict[str, int]:
         teacher_assets = cleanup_orphan_teacher_assets(db)
         question_import_files = purge_expired_import_files(db)
         answer_page_images = purge_expired_page_images(db)
+        answer_upload_images = purge_expired_upload_images(db)
         db.commit()
     return {
         "recognition_images": recognition_images,
         "teacher_assets": teacher_assets,
         "question_import_files": question_import_files,
         "answer_page_images": answer_page_images,
+        "answer_upload_images": answer_upload_images,
     }
 
 
