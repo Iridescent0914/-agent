@@ -7,6 +7,7 @@ const ClassAnalyticsPage = lazy(() => import('./pages/ClassAnalyticsPage').then(
 const AssignmentCreatePage = lazy(() => import('./pages/AssignmentCreatePage').then((module) => ({ default: module.AssignmentCreatePage })))
 const WeeklySummaryCreatePage = lazy(() => import('./pages/WeeklySummaryCreatePage').then((module) => ({ default: module.WeeklySummaryCreatePage })))
 const AssignmentDetailPage = lazy(() => import('./pages/AssignmentDetailPage').then((module) => ({ default: module.AssignmentDetailPage })))
+const AssignmentAnswerUploadPage = lazy(() => import('./pages/AssignmentAnswerUploadPage').then((module) => ({ default: module.AssignmentAnswerUploadPage })))
 const AssignmentListPage = lazy(() => import('./pages/AssignmentListPage').then((module) => ({ default: module.AssignmentListPage })))
 const PaperInstancePage = lazy(() => import('./pages/PaperInstancePage').then((module) => ({ default: module.PaperInstancePage })))
 const PaperPrintPage = lazy(() => import('./pages/PaperPrintPage').then((module) => ({ default: module.PaperPrintPage })))
@@ -37,6 +38,7 @@ export default function App() {
           <Route path="/assignments/new" element={<AssignmentCreatePage />} />
           <Route path="/assignments/weekly-summary/new" element={<WeeklySummaryCreatePage />} />
           <Route path="/assignments/:assignmentId" element={<AssignmentDetailPage />} />
+          <Route path="/assignments/:assignmentId/answer-uploads" element={<AssignmentAnswerUploadPage />} />
           <Route path="/paper-instances/:paperInstanceId/print" element={<PaperPrintPage />} />
           <Route path="/paper-instances/:paperInstanceId/recognize" element={<RecognitionPage />} />
           <Route path="/paper-instances/:paperInstanceId" element={<PaperInstancePage />} />

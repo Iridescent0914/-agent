@@ -141,7 +141,7 @@ def _select(db, collection, page_no, image, *, action, reviewer, reason):
     db.flush()
 
 
-def upload_image(db, paper_id, artifact_id, page_no, request, data):
+def normalize_upload_image(data):
     # Decode before taking DB row locks. Normalize EXIF orientation, remove
     # metadata, and deduplicate on actual stored JPEG bytes rather than filename.
     try:
@@ -154,6 +154,16 @@ def upload_image(db, paper_id, artifact_id, page_no, request, data):
         raise AssessmentProblem("INVALID_IMAGE", "图片解码后的分辨率过大，请降低 WPS 导出分辨率后重试", 422) from exc
     if len(image_data) > get_settings().recognition_max_upload_bytes:
         raise AssessmentProblem("INVALID_IMAGE", "图片转码后超过大小限制", 413)
+    return image_data, width, height
+
+
+def upload_image(db, paper_id, artifact_id, page_no, request, data):
+    image_data, width, height = normalize_upload_image(data)
+    return store_normalized_image(db, paper_id, artifact_id, page_no, request, image_data, width, height)
+
+
+def store_normalized_image(db, paper_id, artifact_id, page_no, request, image_data, width, height):
+    """Internal handoff for already decoded/normalized batch photos; do not recompress JPEGs."""
     _, collection = _write_scope(db, paper_id, artifact_id, page_no)
     digest = hashlib.sha256(image_data).hexdigest()
     image = db.scalar(select(AnswerPageImage).where(AnswerPageImage.collection_id == collection.id,

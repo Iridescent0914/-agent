@@ -1,4 +1,5 @@
 from app.models.answer_card import AnswerCardArtifact
+from app.models.answer_uploads import AnswerIdentityCall, AnswerUploadBatch, AnswerUploadImage
 from app.models.paper_recognition_review import PaperRecognitionReview, PaperRecognitionReviewRevision
 from app.models.question_import_catalog import QuestionImportCatalogCheck, QuestionImportCatalogMatch
 from app.models.question_import_s5 import QuestionImportAuditEvent
@@ -31,6 +32,7 @@ from app.models.entities import (
 )
 
 __all__ = [
+    "AnswerIdentityCall", "AnswerUploadBatch", "AnswerUploadImage",
     "PaperRecognitionReview", "PaperRecognitionReviewRevision",
     "AnswerTranscription", "AnswerTranscriptionRevision",
     "VisionPageCall", "VisionPageTask",

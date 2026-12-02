@@ -18,6 +18,7 @@ export function AssignmentDetailPage() {
   const [selected, setSelected] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [preparingPublish, setPreparingPublish] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState<string | null>(null)
   const exportReady = !!data && data.student_count > 0 && data.draft_count === 0 && data.published_count === data.student_count
@@ -41,12 +42,12 @@ export function AssignmentDetailPage() {
       .catch((reason) => setError((reason as Error).message)).finally(() => setLoading(false))
   }
   useEffect(load, [assignmentId, page, pageSize])
-  const publishPapers = (targets: PaperSummary[]) => {
+  const publishPapers = (targets: PaperSummary[], wholeAssignment = false) => {
     if (!assignmentId || !data || !targets.length) return
     const hasShortfall = targets.some((paper) => paper.item_count < (paper.requested_count ?? paper.item_count))
     Modal.confirm({
-      title: `发布 ${targets.length} 份试卷？`,
-      content: hasShortfall ? '包含题量不足或教师删题的试卷，本次将记录教师确认。' : '发布后题目与判分快照不可修改。',
+      title: wholeAssignment ? '一键发布作业？' : `发布 ${targets.length} 份试卷？`,
+      content: `${wholeAssignment ? `将发布本次作业全部 ${targets.length} 份学生草稿。` : ''}${hasShortfall ? '包含题量不足或教师删题的试卷，本次将记录教师确认。' : '发布后题目与判分快照不可修改。'}`,
       okText: '确认发布', cancelText: '取消',
       onOk: async () => {
         setLoading(true)
@@ -58,7 +59,7 @@ export function AssignmentDetailPage() {
               acknowledgement_reason: paper.item_count < (paper.requested_count ?? paper.item_count) ? '教师在批量发布时确认当前题量' : null,
             })),
           })
-          setSelected([]); message.success('发布成功'); load()
+          setSelected([]); message.success(wholeAssignment ? '作业已发布' : '发布成功'); load()
         } catch (reason) { setError((reason as Error).message) }
         finally { setLoading(false) }
       },
@@ -66,6 +67,25 @@ export function AssignmentDetailPage() {
   }
   const publishSelected = () => {
     publishPapers((paperData?.items ?? []).filter((paper) => selected.includes(paper.id)))
+  }
+  const publishAll = async () => {
+    if (!assignmentId || !data || loading || preparingPublish) return
+    setPreparingPublish(true); setError(null)
+    try {
+      // This existing endpoint returns every summary, including off-screen
+      // drafts and their edit revisions. Never build this list from table rows.
+      const latest = await apiGet<AssignmentDetail>(`/assignments/${assignmentId}?include_papers=true`)
+      const drafts = latest.papers.filter(paper => paper.status === 'draft')
+      if (!drafts.length) { message.info('本次作业没有待发布的草稿'); load(); return }
+      if (drafts.length !== latest.draft_count) throw new Error('草稿列表已变化，请刷新后重新发布')
+      if (drafts.length > 2000) throw new Error('待发布草稿超过一次发布上限，请分批发布')
+      const empty = drafts.filter(paper => paper.item_count === 0)
+      if (empty.length) {
+        throw new Error(`存在空白草稿（${empty.slice(0, 5).map(paper => paper.student_code).join('、')}${empty.length > 5 ? '等' : ''}），请先补全或删除后再一键发布`)
+      }
+      publishPapers(drafts, true)
+    } catch (reason) { setError((reason as Error).message) }
+    finally { setPreparingPublish(false) }
   }
   const deleteAssignment = () => {
     if (!assignmentId || !data) return
@@ -172,10 +192,12 @@ export function AssignmentDetailPage() {
       <div><Typography.Title level={2}>{data?.title ?? '作业详情'}</Typography.Title><Typography.Text type="secondary">{data?.class_name ? `${data.class_name} · ` : ''}草稿可直接发布或编辑；发布后保留审计快照</Typography.Text></div>
       <Space wrap>
         <Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>
+        {!!data?.published_count && <Button onClick={() => navigate(`/assignments/${assignmentId}/answer-uploads`)}>批量上传答题卡</Button>}
         <Button loading={exporting} disabled={!exportReady || loading} onClick={exportAll}
           title={exportReady ? '下载全部学生的题目及答题卡，每位学生一份 PDF' : '请先确认并发布所有学生的试卷'}>一键导出作业</Button>
         {paperData?.total === 0 && <Button danger icon={<DeleteOutlined />} onClick={deleteAssignment}>删除空作业</Button>}
-        <Button type="primary" disabled={!selected.length} onClick={publishSelected}>发布所选草稿</Button>
+        <Button type="primary" loading={preparingPublish} disabled={loading || !data?.draft_count} onClick={publishAll}>一键发布作业</Button>
+        <Button disabled={loading || preparingPublish || !selected.length} onClick={publishSelected}>发布所选草稿</Button>
       </Space>
     </div>
     {data?.assignment_type === 'weekly_summary' && paperData?.total === 0 && <Alert

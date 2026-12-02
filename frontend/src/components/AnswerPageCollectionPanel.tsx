@@ -1,6 +1,6 @@
 import { Alert, Button, Card, Checkbox, Image, Input, Select, Space, Tag, Typography } from 'antd'
 import { useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { apiGet, apiPost, apiPostForm, apiPut, apiUrl } from '../api/client'
 import type { AnswerCardArtifact } from '../types/recognition'
 import type { AnswerPageCollection } from '../types/answerPages'
@@ -26,6 +26,8 @@ function PhotoPreview({ file }: { file: File }) {
 }
 
 export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
+  const [searchParams] = useSearchParams()
+  const preferredArtifact = searchParams.get('artifact_id')
   const [paper, setPaper] = useState<PaperIdentity | null>(null)
   const [artifacts, setArtifacts] = useState<AnswerCardArtifact[]>([])
   const [artifactId, setArtifactId] = useState<string>()
@@ -55,10 +57,11 @@ export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
     ]).then(([identity, rows]) => {
       if (abort.signal.aborted) return
       setPaper(identity); setCode(identity.instance_code); setArtifacts(rows)
+      setArtifactId(rows.some(row => row.id === preferredArtifact) ? preferredArtifact! : undefined)
     }).catch(e => { if (!abort.signal.aborted) setError((e as Error).message) })
       .finally(() => { if (!abort.signal.aborted) setLoading(false) })
     return () => abort.abort()
-  }, [base, paperId])
+  }, [base, paperId, preferredArtifact])
 
   useEffect(() => {
     const abort = new AbortController()

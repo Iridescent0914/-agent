@@ -431,3 +431,13 @@ test('disabled stage or failed status never exposes the retired recognition flow
   await expect(page.getByText('答题页识别尚未启用', { exact: true })).toBeVisible()
   expect(requests.every(url => url.endsWith('/internal/stage6/status'))).toBe(true)
 })
+
+test('assignment upload link selects its exact printed artifact', async ({ page }) => {
+  const mock = await mockWorkspace(page)
+  await page.goto(`/paper-instances/${paperId}/recognize?artifact_id=${artifactId}`)
+  await expect(page.getByRole('button', { name: '建立照片集合', exact: true })).toBeVisible()
+  await expect(page.getByText(`${artifactCode} · r1 · 2 个答题页`, { exact: true })).toBeVisible()
+  expect(mock.visionPosts()).toBe(0)
+  expect(mock.submittedCount()).toBe(0)
+  expect(mock.unexpected).toEqual([])
+})
