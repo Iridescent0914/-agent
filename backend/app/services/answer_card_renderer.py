@@ -1,14 +1,14 @@
 """Fixed A4 pagination; the PDF and slot geometry come from the same plan."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import groupby
 from uuid import uuid4
 
 import pymupdf as fitz
 
 LAYOUT_VERSION = "answer-card-v3"
-RENDERER_VERSION = f"answer-card-fixed-v2-pymupdf-{fitz.VersionBind}"
+RENDERER_VERSION = f"answer-card-compact-v3-pymupdf-{fitz.VersionBind}"
 WIDTH, HEIGHT = 595.276, 841.89
-LEFT, RIGHT, TOP, BOTTOM = 40.0, 555.276, 150.0, 780.0
+LEFT, RIGHT, TOP, BOTTOM = 40.0, 555.276, 128.0, 780.0
 MODULES = ["required", "personalized", "history"]
 MODULE_NAMES = {"required": "必做题", "personalized": "个性化", "history": "历史回顾",
                 "weekly_summary": "周总结", "unclassified": "未分类题目"}
@@ -20,47 +20,54 @@ def _blocks(inventory, assignment_type):
                 if m not in modules and any(s.source_module == m for s in inventory.slots)]
     for index, module in enumerate(modules):
         title = f"{['一', '二', '三', '四', '五'][index]}、{MODULE_NAMES[module]}"
-        yield {"kind": "module", "height": 32, "text": title}
+        yield {"kind": "module", "height": 24, "text": title}
         selected = [s for s in inventory.slots if s.source_module == module]
         if not selected:
-            yield {"kind": "empty", "height": 26, "text": f"本次无{MODULE_NAMES[module]}。"}
+            yield {"kind": "empty", "height": 20, "text": f"本次无{MODULE_NAMES[module]}。"}
         questions = defaultdict(list)
         for slot in selected:
             questions[slot.order_no].append(slot)
         for order, slots in questions.items():
-            yield {"kind": "question", "height": 26, "text": f"第 {order} 题 · {len(slots)} 个作答位"}
-            subquestions = defaultdict(list)
+            yield {"kind": "question", "height": 20, "text": f"第 {order} 题 · {len(slots)} 个作答位"}
+            blank_counts = Counter(slot.subquestion_no for slot in slots)
+            chunk = []
             for slot in slots:
-                subquestions[slot.subquestion_no].append(slot)
-            for subquestion, blanks in subquestions.items():
-                chunk = []
-                for slot in blanks:
-                    if slot.blocker == "MANUAL_SLOT":
-                        if chunk:
-                            yield _row(order, subquestion, chunk, len(blanks))
-                            chunk = []
-                        yield _row(order, subquestion, [slot], len(blanks), manual=True)
-                    else:
-                        chunk.append(slot)
-                        if len(chunk) == 3:
-                            yield _row(order, subquestion, chunk, len(blanks))
-                            chunk = []
-                if chunk:
-                    yield _row(order, subquestion, chunk, len(blanks))
+                if slot.blocker == "MANUAL_SLOT":
+                    if chunk:
+                        yield _row(chunk, blank_counts)
+                        chunk = []
+                    yield _row([slot], blank_counts, manual=True)
+                else:
+                    chunk.append(slot)
+                    if len(chunk) == 3:
+                        yield _row(chunk, blank_counts)
+                        chunk = []
+            if chunk:
+                yield _row(chunk, blank_counts)
 
 
-def _row(order, subquestion, slots, blank_count, *, manual=False):
-    return {"kind": "row", "height": 118 if manual else 72, "order_no": order,
-            "subquestion_no": subquestion, "slots": slots, "blank_count": blank_count, "manual": manual}
+def _row(slots, blank_counts, *, manual=False):
+    short = all(slot.answer_format in {"choice_letter", "true_false_mark"} for slot in slots)
+    return {"kind": "row", "height": 118 if manual else 48 if short else 64,
+            "slots": slots, "blank_counts": blank_counts, "manual": manual}
 
 
 def _paginate(inventory, assignment_type):
     pages, page, y = [], [], TOP
     module, question = None, None
-    for block in _blocks(inventory, assignment_type):
+    blocks = list(_blocks(inventory, assignment_type))
+    for index, block in enumerate(blocks):
         # Keep a heading with at least one writing row; continuations repeat
         # their module/question context rather than orphaning a title.
-        reserve = block["height"] + ({"module": 26 + 118, "question": 118}.get(block["kind"], 0))
+        reserve = block["height"]
+        if block["kind"] in {"module", "question"}:
+            for next_index in range(index + 1, len(blocks)):
+                following = blocks[next_index]
+                if following["kind"] == "module":
+                    break
+                reserve += following["height"]
+                if following["kind"] in {"row", "empty"}:
+                    break
         if y + reserve > BOTTOM and page:
             pages.append(page)
             if len(pages) >= 100:
@@ -125,36 +132,35 @@ def render_answer_card(inventory, *, assignment_title, student_code, assignment_
     with fitz.open() as document:
         for number, blocks in enumerate(pages, 1):
             page = document.new_page(width=WIDTH, height=HEIGHT)
-            _text(page, (LEFT, 32, RIGHT, 61), "答题卡（答题区域）", 20)
+            _text(page, (LEFT, 32, LEFT + 230, 55), "答题卡（答题区域）", 18)
             for x, y, dx, dy in [(24, 24, 12, 12), (WIDTH - 24, 24, -12, 12),
                                   (24, 787, 12, -12), (WIDTH - 24, 787, -12, -12)]:
                 page.draw_polyline([(x + dx, y), (x, y), (x, y + dy)], width=1.5)
-            _text(page, (LEFT, 64, RIGHT, 93), assignment_title, 11)
-            _text(page, (LEFT, 94, RIGHT, 110), f"学生编号：{student_code}", 10)
-            _text(page, (LEFT, 112, RIGHT, 128), f"试卷短码：{inventory.instance_code}    版本：v{inventory.version_no}", 10)
-            _text(page, (LEFT, 126, RIGHT, 145), "请按试卷题号，在对应小题和空位作答。", 10)
-            page.draw_line((LEFT, 146), (RIGHT, 146), width=1)
+            _text(page, (LEFT + 245, 36, RIGHT, 53), "请按题号、小题号和空号作答。", 9)
+            _text(page, (LEFT, 56, RIGHT, 83), assignment_title, 10)
+            _text(page, (LEFT, 84, RIGHT, 100), f"学生编号：{student_code}", 10)
+            _text(page, (LEFT, 102, RIGHT, 120), f"试卷短码：{inventory.instance_code}    版本：v{inventory.version_no}", 10)
+            page.draw_line((LEFT, 124), (RIGHT, 124), width=1)
             page_manifest = {"page_no": number, "page_token": uuid4().hex, "slots": []}
             for block in blocks:
                 y = block["y"]
                 if block["kind"] != "row":
                     if block["kind"] == "module":
-                        page.draw_rect(fitz.Rect(LEFT, y + 2, RIGHT, y + 27), width=.6)
-                    _text(page, (LEFT + 6, y + 5, RIGHT - 4, y + block["height"]), block["text"],
-                          12 if block["kind"] == "module" else 10)
+                        page.draw_rect(fitz.Rect(LEFT, y + 1, RIGHT, y + 22), width=.6)
+                    _text(page, (LEFT + 6, y + 3, RIGHT - 4, y + block["height"]), block["text"],
+                          11 if block["kind"] == "module" else 10)
                     continue
-                _text(page, (LEFT, y + 4, LEFT + 78, y + 43),
-                      f"第 {block['order_no']} 题\n（{block['subquestion_no']}）", 10)
-                width = (RIGHT - LEFT - 90 - 24) / 3
+                width = (RIGHT - LEFT - 24) / 3
                 for column, slot in enumerate(block["slots"]):
-                    x = LEFT + 90 + column * (width + 12)
+                    x = LEFT + column * (width + 12)
                     right = RIGHT if block["manual"] else x + width
                     bottom = y + block["height"] - 8
-                    label = f"第{slot.blank_no}空" if block["blank_count"] > 1 else ""
+                    label = f"第 {slot.order_no} 题（{slot.subquestion_no}）"
+                    if block["blank_counts"][slot.subquestion_no] > 1:
+                        label += f" · 第{slot.blank_no}空"
                     hint = "作答区" if block["manual"] else "判断结果" if slot.answer_format == "true_false_mark" else ""
-                    if label or hint:
-                        _text(page, (x, y + 3, right, y + 21), " · ".join(filter(None, [label, hint])), 9)
-                    bbox = [round(x, 3), round(y + 23, 3), round(right, 3), round(bottom, 3)]
+                    _text(page, (x, y + 1, right, y + 15), " · ".join(filter(None, [label, hint])), 9)
+                    bbox = [round(x, 3), round(y + 16, 3), round(right, 3), round(bottom, 3)]
                     if block["manual"]:
                         page.draw_rect(fitz.Rect(bbox), width=.5)
                     else:

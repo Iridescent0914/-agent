@@ -41,7 +41,7 @@ def prepared(context, monkeypatch, request):
     reference, rule = deepcopy(old_item.answer_snapshot), deepcopy(old_item.answer_rule_snapshot)
     if mode == "many":
         reference["items"] = [{"item_id": f"sub_{n}.blank_1", "subquestion_no": n, "blank_no": 1,
-            "answer": str(n), "answer_match_type": "numeric"} for n in range(1, 19)]
+            "answer": str(n), "answer_match_type": "numeric"} for n in range(1, 37)]
     elif mode == "scalar":
         reference, rule = "30", {"answer_match_type": "numeric", "answer_normalization_rule": {}}
     question.correct_answer, question.answer_match_type = deepcopy(reference), rule["answer_match_type"]
@@ -227,12 +227,12 @@ def test_multipage_and_scalar_answer_assembly(prepared):
     view = merged(prepared)
     assert len(view["pages"]) == artifact.total_pages
     if len(view["units"]) > 1:
-        assert artifact.total_pages > 1 and len(view["units"]) == 18
+        assert artifact.total_pages > 1 and len(view["units"]) == 36
     view = service.save(db, paper.id, artifact.id, save_request(view))
     result = service.confirm(db, paper.id, artifact.id, confirm_request(view))
     assert result.summary.correct_count == 1
     answer = result.items[0].attempt.student_answer
-    assert (len(answer["items"]) == 18) if isinstance(answer, dict) else answer == "30"
+    assert (len(answer["items"]) == 36) if isinstance(answer, dict) else answer == "30"
 
 
 def test_profile_failure_rolls_back_submission_attempts_and_confirmation_together(prepared, monkeypatch):

@@ -1,5 +1,5 @@
 import { Fragment } from 'react'
-import type { PrintSourceModule, PrintView } from '../types/recognition'
+import type { PrintAnswerSlot, PrintSourceModule, PrintView } from '../types/recognition'
 
 const ordinaryModules: PrintSourceModule[] = ['required', 'personalized', 'history']
 const moduleNames: Record<PrintSourceModule, string> = {
@@ -12,6 +12,29 @@ const kindNames: Record<string, string> = {
 }
 const fieldNames = {
   choice: '', fill_blank: '', true_false: '判断结果', manual: '作答区',
+}
+
+function writingRows(slot: PrintAnswerSlot) {
+  const cells = slot.subquestions.flatMap(subquestion => subquestion.blanks.map(blank => ({
+    ...blank, subquestionNo: subquestion.subquestion_no, blankCount: subquestion.blanks.length,
+  })))
+  const rows: Array<typeof cells> = []
+  let row: typeof cells = []
+  for (const cell of cells) {
+    if (cell.kind === 'manual') {
+      if (row.length) rows.push(row)
+      rows.push([cell])
+      row = []
+    } else {
+      row.push(cell)
+      if (row.length === 3) {
+        rows.push(row)
+        row = []
+      }
+    }
+  }
+  if (row.length) rows.push(row)
+  return rows
 }
 
 export function PrintableAnswerCard({ data }: { data: PrintView }) {
@@ -52,23 +75,23 @@ export function PrintableAnswerCard({ data }: { data: PrintView }) {
                 <tr className="answer-card-question" data-order-no={slot.order_no}><td>
                   <h4>第 {slot.order_no} 题<span>{kindNames[slot.kind] ?? '题目'} · {slot.subquestions.length} 小题 · {slot.blank_ids.length} 个作答位</span></h4>
                 </td></tr>
-                {slot.subquestions.map(subquestion => <tr className="answer-card-row" key={subquestion.subquestion_no}><td>
-                  <div className="answer-subquestion">
-                    <span className="answer-subquestion-number"><small>第 {slot.order_no} 题</small><strong>（{subquestion.subquestion_no}）</strong></span>
+                {writingRows(slot).map(row => <tr className="answer-card-row" key={row[0].item_id}><td>
                     <div className="answer-blank-grid">
-                      {subquestion.blanks.map(blank => <div
+                      {row.map(blank => <div
                         key={blank.item_id}
                         className={`answer-blank answer-blank-${blank.kind}`}
                         data-item-id={blank.item_id}
-                        aria-label={`第${slot.order_no}题第${subquestion.subquestion_no}小题第${blank.blank_no}空`}
+                        aria-label={`第${slot.order_no}题第${blank.subquestionNo}小题第${blank.blank_no}空`}
                       >
-                        {(subquestion.blanks.length > 1 || fieldNames[blank.kind]) && <span className="answer-blank-label">
-                          {[subquestion.blanks.length > 1 ? `第${blank.blank_no}空` : '', fieldNames[blank.kind]].filter(Boolean).join(' · ')}
-                        </span>}
+                        <div className="answer-cell-heading">
+                          <span className="answer-subquestion-number"><small>第 {slot.order_no} 题</small><strong>（{blank.subquestionNo}）</strong></span>
+                          {(blank.blankCount > 1 || fieldNames[blank.kind]) && <span className="answer-blank-label">
+                            {[blank.blankCount > 1 ? `第${blank.blank_no}空` : '', fieldNames[blank.kind]].filter(Boolean).join(' · ')}
+                          </span>}
+                        </div>
                         <span className="answer-writing-space" />
                       </div>)}
                     </div>
-                  </div>
                 </td></tr>)}
               </Fragment>)}
             </Fragment>
