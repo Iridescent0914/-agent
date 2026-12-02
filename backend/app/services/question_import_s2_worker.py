@@ -21,8 +21,8 @@ from app.core.database import SessionLocal
 from app.models import QuestionImportBatch, QuestionImportItem
 from app.services.question_import import DOCX_CONVERSION_VERSION, OWNER_SCOPE, ImportProblem, _path_for, add_candidate, get_batch, require_s2_operator_token, retry_batch
 from app.services.question_import_s2 import (
-    FLASH_MODEL, PROMPT_VERSION, ModelOutput, PageUnit, QwenPdfProvider,
-    COMBINED_PROMPT_VERSION, CombinedModelOutput,
+    FLASH_MODEL, PROMPT_VERSION, LEGACY_PROMPT_VERSION, ModelOutput, PageUnit, QwenPdfProvider,
+    COMBINED_PROMPT_VERSION, LEGACY_COMBINED_PROMPT_VERSION, CombinedModelOutput,
     candidate_from_question, candidate_key,
     decode_qwen_response, estimate_cost, overlap_candidate_is_duplicate,
     pdf_page_roles, pdf_unit_bytes, plan_units, prepare_pdf,
@@ -241,6 +241,54 @@ def _artifact_slot(unit: dict) -> int | str:
     return unit.get("artifact_slot", unit["index"])
 
 
+def _saved_incomplete_reply(batch_id: uuid.UUID, file_id: str, state: dict,
+                            *, include_answers: bool, prompt_version: str | None = None
+                            ) -> tuple[ModelOutput | CombinedModelOutput, dict] | None:
+    """Read a captured incomplete reply without making another model request."""
+    artifact = _result_path(batch_id, file_id, _artifact_slot(state))
+    try:
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        output, meta = decode_qwen_response(
+            saved["raw_response"], page_count=state["last_page"] - state["first_page"] + 1,
+            elapsed=saved["elapsed_seconds"], model=get_settings().question_import_s2_model,
+            include_answers=include_answers, allow_incomplete=True,
+            prompt_version=prompt_version)
+    except (OSError, KeyError, TypeError, ValueError, ImportProblem):
+        return None
+    return (output, meta) if not output.complete else None
+
+
+def _reviewable_incomplete_reply(batch_id: uuid.UUID, file_id: str, state: dict,
+                                 *, include_answers: bool, prompt_version: str | None = None
+                                 ) -> tuple[ModelOutput | CombinedModelOutput, dict] | None:
+    reply = _saved_incomplete_reply(batch_id, file_id, state, include_answers=include_answers,
+                                    prompt_version=prompt_version)
+    if reply is None:
+        return None
+    output, _ = reply
+    core_pages = state["core_last_page"] - state["first_page"] + 1
+    if not output.unresolved_fragments or not any(
+            question.page_start <= core_pages for question in output.questions):
+        return None
+    return reply
+
+
+def _covered_overlap_reply(batch_id: uuid.UUID, file_id: str, state: dict,
+                           db: Session, *, include_answers: bool, prompt_version: str | None = None
+                           ) -> tuple[ModelOutput | CombinedModelOutput, dict, list[dict]] | None:
+    """Decode a saved reply only if earlier candidates cover all incomplete fragments."""
+    reply = _saved_incomplete_reply(batch_id, file_id, state, include_answers=include_answers,
+                                    prompt_version=prompt_version)
+    if reply is None:
+        return None
+    output, meta = reply
+    previous = [item.payload for item in db.scalars(select(QuestionImportItem).where(
+        QuestionImportItem.batch_id == batch_id))]
+    resolved = resolved_overlap_subquestions(
+        output, boundary_page=state["first_page"], source_file_id=file_id, previous=previous)
+    return (output, meta, resolved) if resolved is not None else None
+
+
 def _recover_covered_overlap_response(s2: dict, batch_id: uuid.UUID, file_id: str,
                                       db: Session, *, include_answers: bool) -> bool:
     """Reuse a captured incomplete reply only when prior candidates cover every orphan."""
@@ -254,21 +302,11 @@ def _recover_covered_overlap_response(s2: dict, batch_id: uuid.UUID, file_id: st
     unit = units[index]
     if unit.get("status") != "pending" or any(row.get("status") != "completed" for row in units[:index]):
         return False
-    artifact = _result_path(batch_id, file_id, _artifact_slot(unit))
-    try:
-        saved = json.loads(artifact.read_text(encoding="utf-8"))
-        output, _ = decode_qwen_response(
-            saved["raw_response"], page_count=unit["last_page"] - unit["first_page"] + 1,
-            elapsed=saved["elapsed_seconds"], model=get_settings().question_import_s2_model,
-            include_answers=include_answers, allow_incomplete=True)
-    except (OSError, KeyError, TypeError, ValueError, ImportProblem):
+    reply = _covered_overlap_reply(batch_id, file_id, unit, db, include_answers=include_answers,
+                                   prompt_version=s2.get("prompt_version"))
+    if reply is None:
         return False
-    previous = [item.payload for item in db.scalars(select(QuestionImportItem).where(
-        QuestionImportItem.batch_id == batch_id))]
-    resolved = resolved_overlap_subquestions(
-        output, boundary_page=unit["first_page"], source_file_id=file_id, previous=previous)
-    if resolved is None:
-        return False
+    _, _, resolved = reply
     failed["covered_overlap"] = True
     failed["recovery_applied"] = True
     s2["inflight_units"] = []
@@ -276,6 +314,30 @@ def _recover_covered_overlap_response(s2: dict, batch_id: uuid.UUID, file_id: st
         "action": "reuse_covered_overlap_response", "failed_index": index,
         "first_page": unit["first_page"], "last_page": unit["last_page"],
         "resolved_fragments": len(resolved)})
+    return True
+
+
+def _recover_reviewable_incomplete_response(s2: dict, batch_id: uuid.UUID, file_id: str,
+                                            *, include_answers: bool) -> bool:
+    """On retry, keep valid questions and expose the remaining fragments for review."""
+    failed = s2.get("failed_unit") or {}
+    index = failed.get("index")
+    units = s2.get("units") or []
+    if (failed.get("code") != "INCOMPLETE_MODEL_OUTPUT" or failed.get("recovery_applied")
+            or not isinstance(index, int) or not 0 <= index < len(units)
+            or units[index].get("status") != "pending"
+            or any(row.get("status") != "completed" for row in units[:index])):
+        return False
+    unit = units[index]
+    if _reviewable_incomplete_reply(batch_id, file_id, unit, include_answers=include_answers,
+                                    prompt_version=s2.get("prompt_version")) is None:
+        return False
+    failed["allow_partial_review"] = True
+    failed["recovery_applied"] = True
+    s2["inflight_units"] = []
+    s2.setdefault("recovery_history", []).append({
+        "action": "reuse_incomplete_response_for_review", "failed_index": index,
+        "first_page": unit["first_page"], "last_page": unit["last_page"]})
     return True
 
 
@@ -380,7 +442,8 @@ def _extract_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
                   include_answers: bool = False,
                   document_page_roles: list[str] | None = None,
                   embedded_images: list[dict] | None = None,
-                  artifact_slot: int | str | None = None) -> tuple[ModelOutput | CombinedModelOutput, dict]:
+                  artifact_slot: int | str | None = None,
+                  prompt_version: str | None = None) -> tuple[ModelOutput | CombinedModelOutput, dict]:
     artifact = _result_path(batch_id, file_id, unit.index if artifact_slot is None else artifact_slot)
     if artifact.is_file():
         data = json.loads(artifact.read_text(encoding="utf-8"))
@@ -391,7 +454,8 @@ def _extract_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
             return decode_qwen_response(data["raw_response"], page_count=unit.page_count,
                                         elapsed=data["elapsed_seconds"], model=get_settings().question_import_s2_model,
                                         include_answers=include_answers,
-                                        allow_incomplete=allow_incomplete)
+                                         allow_incomplete=allow_incomplete,
+                                         prompt_version=prompt_version)
         except ImportProblem:
             if not retry_invalid:
                 raise
@@ -413,7 +477,8 @@ def _extract_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
 
     kwargs = {"page_count": unit.page_count,
               "core_page_count": unit.core_last_page - unit.first_page + 1,
-              "capture_response": capture_response}
+              "capture_response": capture_response,
+              "prompt_version": prompt_version}
     if include_answers:
         kwargs["include_answers"] = True
         if document_page_roles:
@@ -430,7 +495,8 @@ def _extract_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
 
 def _run_page_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
                    state: dict, *, include_answers: bool, document_page_roles: list[str],
-                   embedded_inventory: dict, failed_unit: dict) -> tuple[ModelOutput | CombinedModelOutput, dict]:
+                    embedded_inventory: dict, failed_unit: dict,
+                    prompt_version: str | None = None) -> tuple[ModelOutput | CombinedModelOutput, dict]:
     unit_images = [{"asset_id": asset["asset_id"],
                     "page": asset["page"] - unit.first_page + 1,
                     "bbox": [round(value * 999) for value in asset["bbox"]]}
@@ -440,9 +506,11 @@ def _run_page_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
         batch_id, file_id, pdf, unit,
         retry_invalid=failed_unit.get("index") == unit.index and failed_unit.get("code") in {
             "INVALID_MODEL_OUTPUT", "INVALID_MODEL_PAGE", "INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED"},
-        allow_incomplete=failed_unit.get("index") == unit.index and failed_unit.get("covered_overlap") is True,
+        allow_incomplete=failed_unit.get("index") == unit.index and (
+            failed_unit.get("covered_overlap") is True or failed_unit.get("allow_partial_review") is True),
         include_answers=include_answers, document_page_roles=document_page_roles,
         embedded_images=unit_images, artifact_slot=_artifact_slot(state),
+        prompt_version=prompt_version,
     )
 
 
@@ -553,13 +621,18 @@ def process_s2_one() -> bool:
                       "output_million_cny": get_settings().question_import_s2_output_million_price_cny}
             if s2.get("price_snapshot") != prices:
                 raise ImportProblem("S2_CONFIG_CHANGED", "计费单价配置已变化，请新建批次")
-            expected_version = COMBINED_PROMPT_VERSION if batch.source_mode == "combined" else PROMPT_VERSION
-            if s2.get("prompt_version") != expected_version:
+            supported_versions = (
+                {LEGACY_COMBINED_PROMPT_VERSION, COMBINED_PROMPT_VERSION}
+                if batch.source_mode == "combined" else {LEGACY_PROMPT_VERSION, PROMPT_VERSION})
+            if s2.get("prompt_version") not in supported_versions:
                 raise ImportProblem("S2_CONFIG_CHANGED", "提示词版本已变化，请新建批次")
             with SessionLocal() as db:
                 covered_overlap = _recover_covered_overlap_response(
                     s2, batch_id, source["file_id"], db, include_answers=batch.source_mode == "combined")
-            adapted = covered_overlap or _adapt_incomplete_unit(s2, batch_id, source["file_id"])
+            reviewable_incomplete = not covered_overlap and _recover_reviewable_incomplete_response(
+                s2, batch_id, source["file_id"], include_answers=batch.source_mode == "combined")
+            adapted = (covered_overlap or reviewable_incomplete
+                       or _adapt_incomplete_unit(s2, batch_id, source["file_id"]))
             if adapted:
                 with SessionLocal() as db:
                     if not _checkpoint_update(db, batch_id, token, s2):
@@ -580,6 +653,7 @@ def process_s2_one() -> bool:
                         include_answers=batch.source_mode == "combined",
                         document_page_roles=document_page_roles, embedded_inventory=embedded_inventory,
                         failed_unit=s2.get("failed_unit") or {},
+                         prompt_version=s2["prompt_version"],
                     ) for entry in window
                 }
                 for entry in window:
@@ -601,7 +675,8 @@ def process_s2_one() -> bool:
             failed_unit = s2.get("failed_unit") or {}
             cached_response = (_result_path(batch_id, source["file_id"], _artifact_slot(state)).is_file()
                                and (failed_unit.get("index") != unit.index
-                                    or failed_unit.get("covered_overlap") is True))
+                                    or failed_unit.get("covered_overlap") is True
+                                    or failed_unit.get("allow_partial_review") is True))
             if not prefetched and not cached_response and (s2.get("cost_unknown") or float(s2.get("estimated_cny") or 0) >= float(s2["budget_cny"])):
                 message = ("识别任务已暂停，可点击继续识别" if s2.get("cost_unknown")
                            else "预算阈值已达到，请提高阈值后继续识别")
@@ -610,22 +685,41 @@ def process_s2_one() -> bool:
             if not prefetched and not cached_response and int(s2.get("calls") or 0) >= get_settings().question_import_s2_max_calls:
                 _pause(batch_id, token, s2, "CALL_LIMIT_REACHED", "题目识别的单批调用次数达到上限")
                 return True
-            if prefetched:
-                result = prefetched[unit.index]
-                if isinstance(result, Exception):
-                    raise result
-                output, meta = result
-            else:
-                if not cached_response:
-                    s2["inflight_units"] = [unit.index]
-                    with SessionLocal() as db:
-                        if not _checkpoint_update(db, batch_id, token, s2):
-                            return True
-                output, meta = _run_page_unit(
-                    batch_id, source["file_id"], pdf, unit, state,
-                    include_answers=include_answers, document_page_roles=document_page_roles,
-                    embedded_inventory=embedded_inventory, failed_unit=s2.get("failed_unit") or {},
-                )
+            try:
+                if prefetched:
+                    result = prefetched[unit.index]
+                    if isinstance(result, Exception):
+                        raise result
+                    output, meta = result
+                else:
+                    if not cached_response:
+                        s2["inflight_units"] = [unit.index]
+                        with SessionLocal() as db:
+                            if not _checkpoint_update(db, batch_id, token, s2):
+                                return True
+                    output, meta = _run_page_unit(
+                        batch_id, source["file_id"], pdf, unit, state,
+                        include_answers=include_answers, document_page_roles=document_page_roles,
+                        embedded_inventory=embedded_inventory, failed_unit=s2.get("failed_unit") or {},
+                        prompt_version=s2["prompt_version"],
+                    )
+            except ImportProblem as exc:
+                if exc.code != "INCOMPLETE_MODEL_OUTPUT":
+                    raise
+                # Earlier units have now committed, even when this reply arrived first.
+                with SessionLocal() as db:
+                    reply = _covered_overlap_reply(
+                        batch_id, source["file_id"], state, db, include_answers=include_answers,
+                        prompt_version=s2["prompt_version"])
+                if reply is None:
+                    reviewable = _reviewable_incomplete_reply(
+                        batch_id, source["file_id"], state, include_answers=include_answers,
+                        prompt_version=s2["prompt_version"])
+                    if reviewable is None:
+                        raise
+                    output, meta = reviewable
+                else:
+                    output, meta, _ = reply
             cost = estimate_cost(meta.get("usage") or {}, pdf_pages=unit.page_count)
             with SessionLocal() as db:
                 row = _locked_batch(db, batch_id, token)
@@ -637,14 +731,27 @@ def process_s2_one() -> bool:
                 existing_items = list(db.scalars(select(QuestionImportItem).where(
                     QuestionImportItem.batch_id == batch_id).with_for_update()))
                 resolved_overlap = []
+                remaining_fragments = list(output.unresolved_fragments)
+                incomplete_review_required = False
                 if not output.complete:
-                    resolved = resolved_overlap_subquestions(
-                        output, boundary_page=unit.first_page,
-                        source_file_id=source["file_id"],
-                        previous=[item.payload for item in existing_items])
-                    if resolved is None:
-                        raise ImportProblem("INCOMPLETE_MODEL_OUTPUT", "模型报告页段提取不完整：仍有未确认的跨页片段")
-                    resolved_overlap = resolved
+                    previous = [item.payload for item in existing_items]
+                    remaining_fragments = []
+                    for fragment in output.unresolved_fragments:
+                        fragment_output = output.model_copy(update={"unresolved_fragments": [fragment]})
+                        resolved = resolved_overlap_subquestions(
+                            fragment_output, boundary_page=unit.first_page,
+                            source_file_id=source["file_id"], previous=previous)
+                        if resolved is None:
+                            remaining_fragments.append(fragment)
+                        else:
+                            resolved_overlap.extend(resolved)
+                    core_pages = unit.core_last_page - unit.first_page + 1
+                    if remaining_fragments and not any(
+                            question.page_start <= core_pages for question in output.questions):
+                        raise ImportProblem("INCOMPLETE_MODEL_OUTPUT", "模型报告页段提取不完整，且没有可保留的主体页题目")
+                    if not output.unresolved_fragments:
+                        raise ImportProblem("INCOMPLETE_MODEL_OUTPUT", "模型报告页段提取不完整，且没有可定位的待核对片段")
+                    incomplete_review_required = bool(remaining_fragments)
                 known = {candidate_key(item.payload) for item in existing_items}
                 selected = 0
                 overlap_duplicates = []
@@ -706,10 +813,10 @@ def process_s2_one() -> bool:
                                                  "reason": "overlap_variant_requires_review"})
                     known.add(key)
                     selected += 1
-                unresolved = [] if resolved_overlap else [{"page": unit.first_page + fragment.page - 1,
+                unresolved = [{"page": unit.first_page + fragment.page - 1,
                                "text": fragment.text, "reason": fragment.reason}
-                              for fragment in output.unresolved_fragments
-                              if not (unit.index > 0 and fragment.page == 1
+                              for fragment in remaining_fragments
+                              if not (output.complete and unit.index > 0 and fragment.page == 1
                                       and re.match(r"^\s*[（(]?[A-Da-d](?:[)）.．、:：]|\s+)", fragment.text))]
                 if not include_answers and not output.questions and not unresolved:
                     unresolved = [{"page": unit.first_page, "text": "本页段没有识别出题目",
@@ -721,6 +828,7 @@ def process_s2_one() -> bool:
                 ]
                 current["units"][unit.index] = {**current["units"][unit.index], "status": "completed",
                                                   "candidate_count": selected,
+                                                  "incomplete_review_required": incomplete_review_required,
                                                   "unresolved_fragments": unresolved,
                                                   "resolved_overlap_fragments": resolved_overlap,
                                                   "overlap_duplicates": overlap_duplicates,

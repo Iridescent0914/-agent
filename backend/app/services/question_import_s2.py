@@ -30,8 +30,10 @@ from pypdf import PdfReader, PdfWriter
 from app.core.config import Settings, get_settings
 from app.services.question_import import DOCX_CONVERSION_VERSION, ImportProblem, _path_for
 
-PROMPT_VERSION = "question-import-s2-v3"
-COMBINED_PROMPT_VERSION = "question-import-combined-v9"
+LEGACY_PROMPT_VERSION = "question-import-s2-v3"
+PROMPT_VERSION = "question-import-s2-v4"
+LEGACY_COMBINED_PROMPT_VERSION = "question-import-combined-v9"
+COMBINED_PROMPT_VERSION = "question-import-combined-v10"
 FLASH_MODEL = "qwen3.8-flash"
 
 
@@ -430,6 +432,26 @@ def _comparison_text(value: str) -> str:
     return re.sub(r"[\s\$\\{}|*_，。,.：:；;（）()\[\]【】]+", "", text)
 
 
+def _same_overlap_subquestion(fragment: str, saved: str) -> bool:
+    """Allow small prose transcription differences while keeping the math identical."""
+    left, right = _comparison_text(fragment), _comparison_text(saved)
+    if left == right:
+        return True
+    # Only compare math-bearing text; a number alone may be the subquestion label.
+    left_math = re.sub(r"[\u3400-\u9fff]", "", left)
+    right_math = re.sub(r"[\u3400-\u9fff]", "", right)
+    if len(left_math) < 4 or left_math != right_math:
+        return False
+    # Negation, comparison and operation words can reverse the meaning of a problem.
+    meaning_chars = set("不非无加减乘除差积商大于小正负增降至少至多倍余")
+    for change, start_left, end_left, start_right, end_right in SequenceMatcher(
+            None, left, right, autojunk=False).get_opcodes():
+        if change != "equal" and meaning_chars.intersection(
+                left[start_left:end_left] + right[start_right:end_right]):
+            return False
+    return SequenceMatcher(None, left, right, autojunk=False).ratio() >= 0.9
+
+
 def _numeric_values(value: str) -> set[str]:
     return set(re.findall(r"\d+(?:\.\d+)?", unicodedata.normalize("NFKC", value)))
 
@@ -520,15 +542,16 @@ def resolved_overlap_subquestions(output: ModelOutput | CombinedModelOutput, *, 
         text = _comparison_text(fragment.text)
         if len(text) < 12:
             return None
-        match = next((payload for payload in previous
-                      if payload.get("source", {}).get("file_id") == source_file_id
-                      and isinstance(payload["source"].get("page_start"), int)
-                      and isinstance(payload["source"].get("page_end"), int)
-                      and payload["source"]["page_start"] < boundary_page <= payload["source"]["page_end"]
-                      and any(_comparison_text(part) == text for part in
-                              payload.get("extraction", {}).get("subquestions") or [])), None)
-        if match is None:
+        matches = [payload for payload in previous
+                   if payload.get("source", {}).get("file_id") == source_file_id
+                   and isinstance(payload["source"].get("page_start"), int)
+                   and isinstance(payload["source"].get("page_end"), int)
+                   and payload["source"]["page_start"] < boundary_page <= payload["source"]["page_end"]
+                   and any(_same_overlap_subquestion(fragment.text, part) for part in
+                           payload.get("extraction", {}).get("subquestions") or [])]
+        if len(matches) != 1:
             return None
+        match = matches[0]
         resolved.append({"page": boundary_page, "text": fragment.text,
                          "reason": "已由前一页段的跨页题小问完整收录",
                          "previous_question_page": match["source"]["page_start"],
@@ -567,12 +590,19 @@ class QwenPdfProvider:
     def extract(self, pdf_data: bytes, *, page_count: int, core_page_count: int | None = None,
                 capture_response: Callable[[dict, float], None] | None = None,
                 include_answers: bool = False,
+                 prompt_version: str | None = None,
                 page_roles: list[str] | None = None,
                 embedded_images: list[dict] | None = None,
                 page_previews: list[bytes] | None = None) -> tuple[ModelOutput | CombinedModelOutput, dict, float]:
         core_page_count = page_count if core_page_count is None else core_page_count
         if not 1 <= core_page_count <= page_count:
             raise ImportProblem("INVALID_S2_CONFIG", "PDF 主体页数无效")
+        prompt_version = prompt_version or (COMBINED_PROMPT_VERSION if include_answers else PROMPT_VERSION)
+        supported = ({LEGACY_COMBINED_PROMPT_VERSION, COMBINED_PROMPT_VERSION} if include_answers
+                     else {LEGACY_PROMPT_VERSION, PROMPT_VERSION})
+        if prompt_version not in supported:
+            raise ImportProblem("INVALID_S2_CONFIG", "题目识别提示词版本与文件场景不一致")
+        legacy_prompt = prompt_version in {LEGACY_PROMPT_VERSION, LEGACY_COMBINED_PROMPT_VERSION}
         overlap_count = page_count - core_page_count
         page_scope = (
             f"本 PDF 前 {core_page_count} 页是主体页，最后 {overlap_count} 页是重叠页。"
@@ -584,10 +614,23 @@ class QwenPdfProvider:
             "你是数学试题转录员。按原文逐题提取题目，输出 JSON。"
             + page_scope
             + "页码使用本 PDF 内从 1 开始的页码。保留公式原样，子题逐条列出；图形仅记录线索，不猜测图中文字。"
-            "答案和解析不要混入题干。无法辨认或无法判断归属的内容放入 unresolved_fragments。"
-            "不要凭空补题、补选项或补页码。只有主体页中起始的题都已完整提取，complete 才为 true；"
-            "若主体页中起始的题延续到本 PDF 之外，complete 必须为 false。"
-            "输出对象字段：complete 布尔值；questions 数组，每题包含 original_number、question_text、"
+            "答案和解析不要混入题干。"
+            + ("无法辨认或无法判断归属的内容放入 unresolved_fragments。"
+               "不要凭空补题、补选项或补页码。只有主体页中起始的题都已完整提取，complete 才为 true；"
+               "若主体页中起始的题延续到本 PDF 之外，complete 必须为 false。"
+               if legacy_prompt else
+               "不要凭空补题、补选项或补页码。先根据题干、问法、排版及编号层级，判断每道独立题的题干起点。"
+               "编号可能采用圆圈数字、括号数字、普通数字、字母、罗马数字，也可能没有编号。"
+               "主体页页首或中途可能只有上一页段已开始的题的小题、选项、图注或题干续文；"
+               "只要可判断独立题干起点不在本 PDF 内，就忽略这段续文，不作为新题，"
+               "不放入 unresolved_fragments，也不因此令 complete=false；不要补写缺失的前文。"
+               "不得仅凭编号形式、大小或是否从页首开始判断为续文；"
+               "同页真正开始的独立新题，即使编号重复或接续前页编号，仍须提取。"
+               "只有无法可靠判断某片段是否为主体页新题，或确定为新题却无法完整转录时，"
+               "才把原文、页码及具体原因放入 unresolved_fragments，并令 complete=false，供教师核对。"
+               "继续提取该页其余可辨的新题；只有主体页新题均已完整提取且没有上述未确认片段，"
+               "complete 才为 true。若主体页新题延续到本 PDF 之外，complete 必须为 false。")
+            + "输出对象字段：complete 布尔值；questions 数组，每题包含 original_number、question_text、"
             "options（key/text 数组）、subquestions、math_fragments、diagram_clues、page_start、page_end、"
             "uncertain_fragments；不要输出区域坐标；"
             "unresolved_fragments 数组，每项包含 page、text、reason。"
@@ -611,8 +654,11 @@ class QwenPdfProvider:
                     "原文明确给出的答案另放入 source_answers，即使同页也同时提取；不要把答案混进题干。"
                     "主体页开始的题若需要下一页才能完整转录，可以利用重叠页补全；"
                     "不要把仅在重叠页新开始的题单独输出。"
-                    "无法完整辨认的题目或答案放入 unresolved_fragments。"
-                    "题图需和相应 questions 对应；缺少自动提取的题图时给出裁剪坐标。"
+                    + ("无法完整辨认的题目或答案放入 unresolved_fragments。" if legacy_prompt
+                       else "主体页确实新开始的题目或原文答案无法完整辨认时，"
+                            "把原文、页码与原因放入 unresolved_fragments；"
+                            "前题续文按上述起点规则处理。")
+                    + "题图需和相应 questions 对应；缺少自动提取的题图时给出裁剪坐标。"
             )
             prompt += (
                         "逐页先定位每道独立题目的题干起点，再判断其后的小题、选项、图注及题干续文归属。"
@@ -628,6 +674,11 @@ class QwenPdfProvider:
                         "不要把小题编号改写成独立题号，也不要重排题号。"
                         "继续检查同页其余内容；只有主体页真正开始的新题本身无法完整转录时才报告不完整。"
                         "若不确定某段是否为独立新题，但它能完整转录，应放入 questions 供后续核对。"
+                        "答案章节中完整重述、能独立使用且在主体页开始的题仍按题目提取；"
+                        "不得仅因它与前面页段的题目相似而丢弃。"
+            ) if legacy_prompt else (
+                        "独立题的原题号按原文填入 original_number；属于同一题的小题编号保留在 subquestions，"
+                        "不要把小题编号改写成独立题号，也不要重排题号。"
                         "答案章节中完整重述、能独立使用且在主体页开始的题仍按题目提取；"
                         "不得仅因它与前面页段的题目相似而丢弃。"
             )
@@ -699,7 +750,8 @@ class QwenPdfProvider:
             capture_response(body, elapsed)
         output, meta = decode_qwen_response(body, page_count=page_count, elapsed=elapsed,
                                             model=self.settings.question_import_s2_model,
-                                            include_answers=include_answers)
+                                            include_answers=include_answers,
+                                            prompt_version=prompt_version)
         return output, meta, elapsed
 
 
@@ -726,7 +778,8 @@ def discard_model_regions(body: dict) -> dict:
 
 def decode_qwen_response(body: dict, *, page_count: int, elapsed: float, model: str,
                          include_answers: bool = False,
-                         allow_incomplete: bool = False) -> tuple[ModelOutput | CombinedModelOutput, dict]:
+                         allow_incomplete: bool = False,
+                         prompt_version: str | None = None) -> tuple[ModelOutput | CombinedModelOutput, dict]:
     """Validate a response, including one captured before a worker crash."""
     try:
         choice = discard_model_regions(body)["choices"][0]
@@ -742,6 +795,6 @@ def decode_qwen_response(body: dict, *, page_count: int, elapsed: float, model: 
     usage = body.get("usage") or {}
     return output, {"usage": usage, "elapsed_seconds": round(elapsed, 3),
                     "model": model,
-                    "prompt_version": COMBINED_PROMPT_VERSION if include_answers else PROMPT_VERSION,
+                    "prompt_version": prompt_version or (COMBINED_PROMPT_VERSION if include_answers else PROMPT_VERSION),
                     "response_id": body.get("id")}
 

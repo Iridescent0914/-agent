@@ -353,6 +353,8 @@ def decide_issue(db: Session, batch_id: uuid.UUID,
                   if row["key"] == request.issue_key), None)
     if issue is None:
         raise ImportProblem("NOT_FOUND", "问题已不存在，请刷新", 404)
+    if issue["kind"] == "fragment":
+        raise ImportProblem("S2_FRAGMENT_ADVISORY", "题目识别未确定片段仅供查看，无需记录处理决定", 409)
     if issue["signature"] != request.signature:
         raise ImportProblem("REVISION_CONFLICT", "问题证据已变化，请刷新后重新判断", 409)
     event = _event(db, batch_id=batch_id, item_id=None, kind="issue",

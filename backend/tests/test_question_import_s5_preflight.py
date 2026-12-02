@@ -464,9 +464,11 @@ def test_review_refuses_pending_nearby_even_when_called_directly(db):
 
 def test_issue_decision_is_bound_to_evidence(db):
     batch, _, _ = _case(db)
-    batch.checkpoint = {**batch.checkpoint, "s2": {"units": [
-        {"core_first_page": 1, "unresolved_fragments": [
-            {"page": 1, "text": "无法判断的残片", "reason": "无法分类"}]}]}}
+    batch.source_mode = "separate"
+    batch.checkpoint = {**batch.checkpoint, "s3": {
+        **batch.checkpoint["s3"], "separate_answers": {"units": [
+            {"unresolved_fragments": [
+                {"page": 1, "text": "无法判断的残片", "reason": "无法分类"}]}]}}}
     db.flush()
     issue = list_review_issues(db, batch.id)[0]
     saved = decide_issue(db, batch.id, S5IssueDecisionRequest(
@@ -474,9 +476,10 @@ def test_issue_decision_is_bound_to_evidence(db):
         reason="等待核对原件"))
     assert saved["decision"] == "deferred"
     assert list_review_issues(db, batch.id)[0]["handling"]["valid"] is True
-    batch.checkpoint = {**batch.checkpoint, "s2": {"units": [
-        {"core_first_page": 1, "unresolved_fragments": [
-            {"page": 1, "text": "残片已变化", "reason": "无法分类"}]}]}}
+    batch.checkpoint = {**batch.checkpoint, "s3": {
+        **batch.checkpoint["s3"], "separate_answers": {"units": [
+            {"unresolved_fragments": [
+                {"page": 1, "text": "残片已变化", "reason": "无法分类"}]}]}}}
     db.flush()
     assert list_review_issues(db, batch.id)[0]["handling"]["valid"] is False
     with pytest.raises(ImportProblem) as stale:

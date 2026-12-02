@@ -318,7 +318,8 @@ def complete_import_batch(db: Session, batch_id: uuid.UUID, *, automatic: bool =
             raise ImportProblem("S6_BATCH_INCOMPLETE", "还有候选题未处理，本批次不能完成", 409,
                                 details=unresolved)
         issues = list_review_issues(db, batch_id)
-        open_issues = sum(not (row.get("handling") or {}).get("valid") for row in issues)
+        open_issues = sum(row["kind"] != "fragment" and not (row.get("handling") or {}).get("valid")
+                          for row in issues)
         linked_assets = {str(asset_id) for item in items if not (item.payload or {}).get("teacher_deleted_at")
                          for asset_id in (((item.payload or {}).get("content") or {}).get("asset_ids") or [])}
         image_assets = ((((batch.checkpoint or {}).get("s3") or {}).get("images") or {}).get("assets") or [])
@@ -380,7 +381,8 @@ def end_partial_import_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any]
         if batch.status != "cancelled":
             raise ImportProblem("COMMIT_CONFLICT", "候选题已全部处理，请完成批次", 409)
         issues = list_review_issues(db, batch_id)
-        open_issues = sum(not (row.get("handling") or {}).get("valid") for row in issues)
+        open_issues = sum(row["kind"] != "fragment" and not (row.get("handling") or {}).get("valid")
+                          for row in issues)
         linked_assets = {str(asset_id) for item in items if not (item.payload or {}).get("teacher_deleted_at")
                          for asset_id in (((item.payload or {}).get("content") or {}).get("asset_ids") or [])}
         image_assets = ((((batch.checkpoint or {}).get("s3") or {}).get("images") or {}).get("assets") or [])

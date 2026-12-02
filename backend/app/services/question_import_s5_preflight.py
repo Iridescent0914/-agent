@@ -324,8 +324,9 @@ def import_review_summary(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
             "unassigned_answer_issues": sum(issue["kind"] == "answer" for issue in issues),
             "unassigned_images": sum(not image["candidate_item_ids"] and not image["duplicate_of_kept_image"]
                                      for image in images),
-            "review_issues": len(issues),
-            "resolved_review_issues": sum(bool(issue["handling"] and issue["handling"]["valid"]
+            "review_issues": sum(issue["kind"] != "fragment" for issue in issues),
+            "resolved_review_issues": sum(bool(issue["kind"] != "fragment"
+                                               and issue["handling"] and issue["handling"]["valid"]
                                                and issue["handling"]["decision"] in {"acknowledged", "ignored"})
                                           for issue in issues),
         },

@@ -13,12 +13,13 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.main import app
 from app.models import Question, QuestionImportAuditEvent, QuestionImportBatch, QuestionImportCommit
-from app.schemas.question_import_s5 import S5ItemDecisionRequest
+from app.schemas.question_import_s5 import S5IssueDecisionRequest, S5ItemDecisionRequest
 from app.schemas.question_import_s6 import S6CommitRequest
 from app.services.question_import import ImportProblem, cancel_batch
 from app.services.question_import_s4_review import _candidate_signature
 from app.services.question_import_s3_images import list_images
-from app.services.question_import_s5_review import decide_item
+from app.services.question_import_s3_review import list_review_issues
+from app.services.question_import_s5_review import decide_issue, decide_item
 from app.services.question_import_s6_commit import (
     commit_import, complete_import_batch, end_partial_import_batch, reconcile_ready_import_batches,
 )
@@ -60,6 +61,29 @@ def _attach_image(db, batch, item, check, tmp_path, monkeypatch):
     check.candidate_signature = _candidate_signature(db, batch.id, item)
     db.flush()
     return buffer.getvalue()
+
+
+def test_incomplete_s2_fragment_is_read_only_advice_and_does_not_block_completion(db):
+    batch, item, _ = _case(db)
+    batch.checkpoint = {**batch.checkpoint, "s2": {"units": [{
+        "incomplete_review_required": True,
+        "unresolved_fragments": [{"page": 1, "text": "第 2 题题干不清楚",
+                                  "reason": "无法完整转录"}],
+    }]}}
+    db.flush()
+    issue = next(row for row in list_review_issues(db, batch.id) if row["kind"] == "fragment")
+    with pytest.raises(ImportProblem) as error:
+        decide_issue(db, batch.id, S5IssueDecisionRequest(
+            issue_key=issue["key"], signature=issue["signature"],
+            decision="acknowledged", reason="无需额外确认"))
+    assert error.value.code == "S2_FRAGMENT_ADVISORY"
+    approval = _approve(db, batch, item)
+    request = _request([(item, approval)])
+    result = commit_import(db, batch.id, request)
+    assert result["count"] == 1
+    db.refresh(batch)
+    assert batch.status == "completed"
+    assert db.scalar(select(Question).where(Question.import_batch_id == batch.id)) is not None
 
 
 def test_library_commit_creates_formal_question_and_replays_once(db):

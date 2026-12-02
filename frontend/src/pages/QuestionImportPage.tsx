@@ -13,7 +13,7 @@ type Batch = {
   stage: string
   files: Array<{ file_id: string; original_name: string; size_bytes: number; page_count: number | null; role: string }>
   checkpoint: {
-    s2?: { calls?: number; page_count?: number; budget_cny?: number; estimated_cny?: number; cost_unknown?: boolean; prompt_version?: string; auto_global_dedupe?: boolean; auto_answer_matching?: boolean; failed_unit?: { index: number; code: string }; units?: Array<{ index: number; first_page: number; last_page: number; core_first_page: number; core_last_page: number; status: string; candidate_count?: number; skipped_by_teacher?: boolean; skip_error_message?: string | null; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; source_answer_signals?: Array<{ page: number; evidence: string }>; overlap_suspects?: Array<{ candidate_item_id: string; other_item_id: string }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }
+    s2?: { calls?: number; page_count?: number; budget_cny?: number; estimated_cny?: number; cost_unknown?: boolean; prompt_version?: string; auto_global_dedupe?: boolean; auto_answer_matching?: boolean; failed_unit?: { index: number; code: string }; units?: Array<{ index: number; first_page: number; last_page: number; core_first_page: number; core_last_page: number; status: string; candidate_count?: number; incomplete_review_required?: boolean; skipped_by_teacher?: boolean; skip_error_message?: string | null; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; source_answer_signals?: Array<{ page: number; evidence: string }>; overlap_suspects?: Array<{ candidate_item_id: string; other_item_id: string }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }
     s3?: { global_dedupe?: { status: string; error_code?: string; reviewed_candidate_count?: number; removed_duplicate_count?: number; error_message?: string; estimated_cny?: number }; separate_answers?: { status: string; auto_answer_matching?: boolean; calls?: number; error_message?: string; units?: Array<{ index: number; first_page: number; core_last_page: number; status: string; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }; answer_model_matching?: { status: string; calls?: number; estimated_cny?: number; error_message?: string; cost_unknown?: boolean; skipped?: Array<{ answer_id: string; reason: string }>; groups?: Array<{ status: string }> }; answer_generation?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; groups?: Array<{ status: string; applied_count?: number; skipped_item_ids?: string[] }> }; labels?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; skipped_item_ids?: string[]; groups?: Array<{ index: number; status: string; applied_count?: number; skipped_item_ids?: string[] }> }; source_answer_reconciliation?: { schema_version: string; source_answer_count: number; linked_answer_count: number; linked_question_count: number; manual_candidate_changes_pending?: boolean; overlap_duplicate_answers?: Array<{ text: string; page_start: number; matched_original_number: string; matched_page: number }>; unassigned_answers: Array<{ source_file_id?: string; original_number: string | null; text: string; page_start: number; subquestion_number?: string | null; reason: string; candidate_item_ids?: string[] }> } }
   }
   error_code: string | null
@@ -1368,6 +1368,7 @@ export function QuestionImportPage() {
 
   const selectedBatch = batches.find((item) => item.id === selectedBatchId)
   const s2 = selectedBatch?.checkpoint?.s2
+  const incompleteS2UnitCount = s2?.units?.filter((unit) => unit.incomplete_review_required).length || 0
   const reconciliation = selectedBatch?.checkpoint?.s3?.source_answer_reconciliation
   const suspectedIds = new Set(s2?.units?.flatMap((unit) => unit.overlap_suspects?.map((pair) => pair.candidate_item_id) || []) || [])
   const duplicateCandidates = selectedBatch?.checkpoint?.s3?.global_dedupe?.status === 'completed' ? []
@@ -1388,7 +1389,7 @@ export function QuestionImportPage() {
       || (candidateFilter === 'missing_answer' && !item.payload.answers?.length)
       || (candidateFilter === 'answer_confirmation' && !item.is_fake && hasPendingAnswerConfirmation(item))
       || (candidateFilter === 'figure' && hasFigureIssue)
-      || (candidateFilter === 'issue' && reviewIssues.some((issue) => issue.candidate_item_ids.includes(item.id)
+      || (candidateFilter === 'issue' && reviewIssues.some((issue) => issue.kind !== 'fragment' && issue.candidate_item_ids.includes(item.id)
         && !(issue.handling?.valid && ['acknowledged', 'ignored'].includes(issue.handling.decision))))
     const query = candidateQuery.trim().toLowerCase()
     return match && (!query || String(item.ordinal).includes(query)
@@ -1404,12 +1405,13 @@ export function QuestionImportPage() {
     : sourceAnswers
   const linkedSourceQuestionCount = candidates.filter((item) => item.payload.answers?.some((answer) => answer.answer_source === 'source_extracted')).length
   const teacherReviewIssues = reviewIssues
+  const actionableReviewIssues = teacherReviewIssues.filter((issue) => issue.kind !== 'fragment')
   const reviewCategories = [
     { kind: 'answer', title: '答案归属待核对' },
     { kind: 'answer_match_disagreement', title: '模型建议更换已关联题目' },
     { kind: 'answer_match_warning', title: '已关联答案模型无法确定' },
     { kind: 'skipped_page', title: '人工跳过页' },
-    { kind: 'fragment', title: '提取时未确定的片段' },
+    { kind: 'fragment', title: '提取时未确定的片段（仅供参考）' },
     ...(selectedBatch?.source_mode === 'separate' ? [{ kind: 'answer_fragment', title: '答案文件未确定片段' }] : []),
     { kind: 'overlap', title: '疑似重复题' },
   ]
@@ -2004,6 +2006,9 @@ export function QuestionImportPage() {
         </Button>
         <Typography.Text type="secondary"> 当前无答案 {unansweredCandidates.length} 题；也可以逐题手填。模型答案均待教师核对。</Typography.Text>
       </div>}
+      {incompleteS2UnitCount > 0 && <Alert type="info" showIcon style={{ marginBottom: 12 }}
+        message={`${incompleteS2UnitCount} 个页段有未确定内容，已保留识别出的题目`}
+        description="下方列出了未确定片段，供你对照原 PDF 查看；如发现漏题，可补录。无需记录处理决定，此提示不影响题目入库或批次完成。" />}
       {selectedBatch?.stage === 's2_completed' && candidates.some((item) => !hasImportLabels(item)) && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={`还有 ${candidates.filter((item) => !hasImportLabels(item)).length} 道题缺少完整入库标签，请人工打标签；所有题都有标签后才能入库。`} />}
       {selectedBatch?.stage === 's2_completed' && <Card size="small" style={{ marginBottom: 16 }}><details>
         <summary>无法匹配到题目的图片（{unmatchedImages.length}）</summary>
@@ -2057,7 +2062,7 @@ export function QuestionImportPage() {
         </div>)}
       </details>}
       {!!teacherReviewIssues.length && <details key={`${selectedBatch?.id}:review-issues`} className="question-import-issues">
-        <summary>问题处理清单（{teacherReviewIssues.length} 条，已处理 {teacherReviewIssues.filter((issue) => issue.handling?.valid && ['acknowledged', 'ignored'].includes(issue.handling.decision)).length} 条）</summary>
+        <summary>问题与识别提示（{teacherReviewIssues.length} 条，待处理 {actionableReviewIssues.filter((issue) => !(issue.handling?.valid && ['acknowledged', 'ignored'].includes(issue.handling.decision))).length} 条）</summary>
         <div className="question-import-issues-content">
           <Typography.Paragraph type="secondary">请根据来源页码、原文件和候选题人工核对。</Typography.Paragraph>
           <div className="question-import-issue-types">
@@ -2075,10 +2080,11 @@ export function QuestionImportPage() {
                     const candidateSummaries = issue.candidate_item_ids.map(candidateSummary)
                     return <Card key={issue.key} size="small" className="question-import-issue-card"
                       title={`${selectedBatch?.source_mode === 'separate' ? ['answer', 'answer_fragment', 'answer_match_warning', 'answer_match_disagreement'].includes(issue.kind) ? '答案文件' : '题目文件' : '原文件'}${issue.summary}`}
-                      extra={<Tag color={issue.handling?.valid && ['acknowledged', 'ignored'].includes(issue.handling.decision) ? 'green' : issue.handling?.decision === 'deferred' && issue.handling.valid ? 'blue' : 'orange'}>
-                        {issue.handling?.valid ? issue.handling.decision === 'acknowledged' ? '已核对' : issue.handling.decision === 'ignored' ? '无需处理' : issue.handling.decision === 'deferred' ? '已延后' : '待处理' : issue.handling ? '处理证据已变化' : '待教师核对'}</Tag>}>
+                      extra={issue.kind === 'fragment' ? <Tag color="blue">仅供参考</Tag> :
+                        <Tag color={issue.handling?.valid && ['acknowledged', 'ignored'].includes(issue.handling.decision) ? 'green' : issue.handling?.decision === 'deferred' && issue.handling.valid ? 'blue' : 'orange'}>
+                          {issue.handling?.valid ? issue.handling.decision === 'acknowledged' ? '已核对' : issue.handling.decision === 'ignored' ? '无需处理' : issue.handling.decision === 'deferred' ? '已延后' : '待处理' : issue.handling ? '处理证据已变化' : '待教师核对'}</Tag>}>
                       {['fragment', 'answer_fragment', 'skipped_page'].includes(issue.kind) && <>
-                        <Typography.Paragraph><Typography.Text strong>{issue.kind === 'skipped_page' ? '跳过记录：' : '待核对片段：'}</Typography.Text></Typography.Paragraph>
+                        <Typography.Paragraph><Typography.Text strong>{issue.kind === 'skipped_page' ? '跳过记录：' : issue.kind === 'fragment' ? '识别提示片段：' : '待核对片段：'}</Typography.Text></Typography.Paragraph>
                         <RichQuestionText text={issue.fragment_text || '内容未记录'} assets={[]} />
                         <Typography.Paragraph type="secondary">问题说明：{issue.fragment_reason || '原因未记录'}</Typography.Paragraph>
                       </>}
@@ -2107,7 +2113,7 @@ export function QuestionImportPage() {
                           : `候选 ${issue.candidate_item_ids.length} 条。`}
                         {issue.candidate_total > issue.candidate_item_ids.length && `共 ${issue.candidate_total} 条候选，此处仅列部分。`}
                       </Typography.Paragraph>
-                      {issue.handling?.reason && <Typography.Paragraph type="secondary">上次处理理由：{issue.handling.reason}</Typography.Paragraph>}
+                      {issue.kind !== 'fragment' && issue.handling?.reason && <Typography.Paragraph type="secondary">上次处理理由：{issue.handling.reason}</Typography.Paragraph>}
                       {issue.kind === 'answer' && <Space wrap style={{ marginBottom: 8 }}>
                         <Select aria-label={`为问题 ${issue.key} 选择候选题`} showSearch optionFilterProp="label" placeholder="选择答案所属题目" style={{ width: 340 }}
                           value={answerClaimTargets[issue.key]} options={imageTargetOptions}
@@ -2115,10 +2121,10 @@ export function QuestionImportPage() {
                         <Button type="primary" size="small" disabled={!canEditCandidates || !answerClaimTargets[issue.key]} loading={answerSourceBusy === issue.key}
                           onClick={() => void claimS5Answer(issue)}>认领此答案</Button>
                       </Space>}
-                      <Space wrap>
+                      {issue.kind !== 'fragment' && <Space wrap>
                         <Button size="small" disabled={!canEditCandidates} onClick={() => setIssueDraft({ issue, decision: 'acknowledged', reason: issue.handling?.valid ? issue.handling.reason || '' : '' })}>记录处理决定</Button>
                         {issue.handling && !issue.handling.valid && <Typography.Text type="warning">原决定所依据的内容已变化，请重新核对。</Typography.Text>}
-                      </Space>
+                      </Space>}
                     </Card>
                   })}
                 </div>

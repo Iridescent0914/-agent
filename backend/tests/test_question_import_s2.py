@@ -21,7 +21,8 @@ from app.core.database import engine
 from app.models import QuestionImportItem
 from app.services.question_import import DOCX_CONVERSION_VERSION, ImportProblem, _path_for, create_batch, retry_batch
 from app.services.question_import_s2 import (
-    COMBINED_PROMPT_VERSION,
+    COMBINED_PROMPT_VERSION, LEGACY_COMBINED_PROMPT_VERSION,
+    PROMPT_VERSION, LEGACY_PROMPT_VERSION,
     QwenPdfProvider, candidate_from_question, candidate_key, estimate_cost,
     overlap_candidate_is_duplicate, resolved_overlap_option, resolved_overlap_subquestions,
     decode_qwen_response, parse_model_output, plan_units, prepare_pdf,
@@ -376,7 +377,7 @@ def test_s2_retry_keeps_prefetched_later_unit_artifact_slot(tmp_path, monkeypatc
     assert state["units"][1]["artifact_slot"] not in {0, 1}
 
 
-def test_resolved_overlap_subquestions_requires_exact_cross_page_coverage():
+def test_resolved_overlap_subquestions_requires_unambiguous_cross_page_coverage():
     fragment = "(2)利用上述方法比较\\(-\\frac{43}{126}\\)与\\(-\\frac{79}{243}\\)的大小."
     output = parse_model_output({"complete": False, "questions": [_model_question(page=2)],
                                  "unresolved_fragments": [{"page": 1, "text": fragment,
@@ -398,6 +399,30 @@ def test_resolved_overlap_subquestions_requires_exact_cross_page_coverage():
     wrong = [{**previous[0], "extraction": {"subquestions": ["(2)比较另两个分数"]}}]
     assert resolved_overlap_subquestions(output, boundary_page=13,
                                          source_file_id="source", previous=wrong) is None
+
+    # The two model calls may omit a harmless prose character while preserving the formula.
+    slightly_different = [{**previous[0], "extraction": {"subquestions": [
+        "(2)用上述方法比较 -43/126 与 -79/243 的大小."]}}]
+    assert resolved_overlap_subquestions(output, boundary_page=13,
+                                         source_file_id="source", previous=slightly_different) == resolved
+
+    # A changed operand or operation must stay visible as an advisory fragment.
+    changed_number = [{**previous[0], "extraction": {"subquestions": [
+        "(2)用上述方法比较 -43/126 与 -79/244 的大小."]}}]
+    assert resolved_overlap_subquestions(output, boundary_page=13,
+                                         source_file_id="source", previous=changed_number) is None
+    changed_operation = [{**previous[0], "extraction": {"subquestions": [
+        "(2)利用上述方法比较 +43/126 与 -79/243 的大小."]}}]
+    assert resolved_overlap_subquestions(output, boundary_page=13,
+                                         source_file_id="source", previous=changed_operation) is None
+    changed_word = [{**previous[0], "extraction": {"subquestions": [
+        "(2)利用上述方法比较 -43/126 与 -79/243 的大于关系."]}}]
+    assert resolved_overlap_subquestions(output, boundary_page=13,
+                                         source_file_id="source", previous=changed_word) is None
+    ambiguous = [previous[0], {**previous[0], "source": {**previous[0]["source"],
+                  "original_number": "10"}}]
+    assert resolved_overlap_subquestions(output, boundary_page=13,
+                                         source_file_id="source", previous=ambiguous) is None
 
 
 @pytest.mark.parametrize("batch_error_code", ["INCOMPLETE_MODEL_OUTPUT", "S2_REVIEW_REQUIRED"])
@@ -607,12 +632,24 @@ def test_qwen_prompt_limits_extraction_to_core_pages():
 
     settings = Settings(question_import_s2_api_key="test-only",
                         question_import_s2_base_url="https://example.invalid/compatible-mode/v1")
-    QwenPdfProvider(settings=settings, transport=httpx.MockTransport(respond)).extract(
+    provider = QwenPdfProvider(settings=settings, transport=httpx.MockTransport(respond))
+    _, meta, _ = provider.extract(
         _pdf(), page_count=3, core_page_count=2)
+    assert meta["prompt_version"] == PROMPT_VERSION
     prompt = captured["messages"][0]["content"][1]["text"]
     assert "前 2 页是主体页，最后 1 页是重叠页" in prompt
     assert "不要输出重叠页中新起的题" in prompt
     assert "尚未结束而把 complete 设为 false" in prompt
+    assert "只要可判断独立题干起点不在本 PDF 内，就忽略这段续文" in prompt
+    assert "不放入 unresolved_fragments，也不因此令 complete=false" in prompt
+    assert "只有无法可靠判断某片段是否为主体页新题" in prompt
+    assert "才把原文、页码及具体原因放入 unresolved_fragments，并令 complete=false" in prompt
+    assert "继续提取该页其余可辨的新题" in prompt
+    assert "无法辨认或无法判断归属的内容放入 unresolved_fragments" not in prompt
+    _, old_meta, _ = provider.extract(_pdf(), page_count=3, core_page_count=2,
+                                      prompt_version=LEGACY_PROMPT_VERSION)
+    assert old_meta["prompt_version"] == LEGACY_PROMPT_VERSION
+    assert "无法辨认或无法判断归属的内容放入 unresolved_fragments" in captured["messages"][0]["content"][1]["text"]
 
 
 def test_combined_boundary_prompt_distinguishes_continuation_from_new_question():
@@ -631,18 +668,25 @@ def test_combined_boundary_prompt_distinguishes_continuation_from_new_question()
                                   page_roles=["question", "question"])
     assert meta["prompt_version"] == COMBINED_PROMPT_VERSION
     new_prompt = captured[0]["messages"][0]["content"][-1]["text"]
-    assert "逐页先定位每道独立题目的题干起点" in new_prompt
-    assert "圆圈数字、括号数字、普通数字、字母、罗马数字或其他形式" in new_prompt
-    assert "也可能没有编号" in new_prompt
-    assert "不得仅凭编号的形式、大小或是否从页首开始判断为续文" in new_prompt
-    assert "不要因本 PDF 缺少它的前序小题、选项或题干而放入 unresolved_fragments" in new_prompt
-    assert "也不要仅因此将 complete 设为 false" in new_prompt
-    assert "即使编号重复或接续前页编号，也须提取" in new_prompt
+    assert "先根据题干、问法、排版及编号层级，判断每道独立题的题干起点" in new_prompt
+    assert "主体页页首或中途可能只有上一页段已开始的题的小题、选项、图注或题干续文" in new_prompt
+    assert "不放入 unresolved_fragments，也不因此令 complete=false" in new_prompt
+    assert "不得仅凭编号形式、大小或是否从页首开始判断为续文" in new_prompt
+    assert "同页真正开始的独立新题，即使编号重复或接续前页编号，仍须提取" in new_prompt
+    assert "只有无法可靠判断某片段是否为主体页新题" in new_prompt
+    assert "才把原文、页码及具体原因放入 unresolved_fragments，并令 complete=false" in new_prompt
     assert "独立题的原题号按原文填入 original_number" in new_prompt
     assert "属于同一题的小题编号保留在 subquestions" in new_prompt
     assert "不要把小题编号改写成独立题号，也不要重排题号" in new_prompt
-    assert "只有主体页真正开始的新题本身无法完整转录时才报告不完整" in new_prompt
     assert "完整重述、能独立使用" in new_prompt
+    assert "无法辨认或无法判断归属的内容放入 unresolved_fragments" not in new_prompt
+    _, old_meta, _ = provider.extract(_pdf(), page_count=2, core_page_count=1,
+                                      include_answers=True, page_roles=["question", "question"],
+                                      prompt_version=LEGACY_COMBINED_PROMPT_VERSION)
+    assert old_meta["prompt_version"] == LEGACY_COMBINED_PROMPT_VERSION
+    old_prompt = captured[1]["messages"][0]["content"][-1]["text"]
+    assert "不要因本 PDF 缺少它的前序小题、选项或题干而放入 unresolved_fragments" in old_prompt
+    assert "若不确定某段是否为独立新题，但它能完整转录，应放入 questions" in old_prompt
 
 
 def test_only_flash_model_can_be_called():
@@ -1223,10 +1267,14 @@ def test_incomplete_retry_replans_failed_unit_without_restarting_batch(db, tmp_p
     assert calls == [(4, 4), (3, 2), (2, 2)]
 
 
-def test_retry_reuses_incomplete_reply_when_prior_cross_page_subquestion_covers_orphan(
-        db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("parallel_units,recover_during_run,orphan_covered", [
+    (1, False, True), (1, False, False), (1, True, True), (2, True, True),
+    (1, True, False), (2, True, False),
+])
+def test_incomplete_reply_reuses_covered_or_preserves_partial_for_review(
+        db, tmp_path, monkeypatch, parallel_units, recover_during_run, orphan_covered):
     settings = get_settings()
-    monkeypatch.setattr(settings, "question_import_s2_parallel_units", 1)
+    monkeypatch.setattr(settings, "question_import_s2_parallel_units", parallel_units)
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
     monkeypatch.setattr(settings, "question_import_s2_enabled", True)
     monkeypatch.setattr(settings, "question_import_s2_api_key", "test-only")
@@ -1245,12 +1293,26 @@ def test_retry_reuses_incomplete_reply_when_prior_cross_page_subquestion_covers_
     monkeypatch.setattr(s2_worker, "prepare_pdf", lambda *_: (tmp_path / "unused.pdf", 6, []))
     monkeypatch.setattr(s2_worker, "pdf_unit_bytes", lambda *_: _pdf())
     calls = []
-    fragment = "(2)利用上述方法比较\\(-\\frac{43}{126}\\)与\\(-\\frac{79}{243}\\)的大小."
+    original_recovery = s2_worker._covered_overlap_reply
+    original_reviewable = s2_worker._reviewable_incomplete_reply
+    recovery_enabled = [recover_during_run]
+
+    def covered_reply(*args, **kwargs):
+        return original_recovery(*args, **kwargs) if recovery_enabled[0] else None
+
+    monkeypatch.setattr(s2_worker, "_covered_overlap_reply", covered_reply)
+
+    def reviewable_reply(*args, **kwargs):
+        return original_reviewable(*args, **kwargs) if recovery_enabled[0] else None
+
+    monkeypatch.setattr(s2_worker, "_reviewable_incomplete_reply", reviewable_reply)
+    fragment = ("(2)利用上述方法比较\\(-\\frac{43}{126}\\)与\\(-\\frac{79}{243}\\)的大小."
+                if orphan_covered else "第11题的题干被遮挡，无法完整辨认")
 
     class ResponseProvider:
         def extract(self, _data, *, page_count, capture_response, **_kwargs):
             calls.append(page_count)
-            if len(calls) == 1:
+            if page_count == 5:
                 question = {**_model_question(page=4), "original_number": "9",
                             "question_text": "请阅读材料，并解决问题",
                             "subquestions": ["(2)利用上述方法比较 -43/126 与 -79/243 的大小."],
@@ -1262,7 +1324,7 @@ def test_retry_reuses_incomplete_reply_when_prior_cross_page_subquestion_covers_
                 content = {"complete": False, "questions": [question],
                            "unresolved_fragments": [{"page": 1, "text": fragment,
                                                      "reason": "缺少题号与题干，无法判断归属"}]}
-            body = {"id": f"reply-{len(calls)}", "choices": [{"finish_reason": "stop",
+            body = {"id": f"reply-{page_count}", "choices": [{"finish_reason": "stop",
                 "message": {"content": json.dumps(content, ensure_ascii=False)}}],
                 "usage": {"prompt_tokens": 100, "completion_tokens": 50,
                           "x_tools": {"pdf_page_parser": {"count": page_count}}}}
@@ -1273,24 +1335,40 @@ def test_retry_reuses_incomplete_reply_when_prior_cross_page_subquestion_covers_
 
     monkeypatch.setattr(s2_worker, "QwenPdfProvider", ResponseProvider)
     assert s2_worker.process_s2_one()
-    assert s2_worker.process_s2_one()
-    db.refresh(batch)
-    assert batch.stage == "s2_failed" and batch.error_code == "INCOMPLETE_MODEL_OUTPUT"
-    assert calls == [5, 2]
-    checkpoint = dict(batch.checkpoint)
-    checkpoint["s2"] = {**checkpoint["s2"], "budget_cny": checkpoint["s2"]["estimated_cny"]}
-    batch.checkpoint = checkpoint
-    db.commit()
-    retry_batch(db, batch.id, operator_token="operator-test")
-    db.commit()
-    assert s2_worker.process_s2_one()
+    if parallel_units == 1:
+        assert s2_worker.process_s2_one()
+    if not recover_during_run:
+        db.refresh(batch)
+        assert batch.stage == "s2_failed" and batch.error_code == "INCOMPLETE_MODEL_OUTPUT"
+        checkpoint = dict(batch.checkpoint)
+        checkpoint["s2"] = {**checkpoint["s2"], "budget_cny": checkpoint["s2"]["estimated_cny"]}
+        batch.checkpoint = checkpoint
+        db.commit()
+        recovery_enabled[0] = True
+        retry_batch(db, batch.id, operator_token="operator-test")
+        db.commit()
+        assert s2_worker.process_s2_one()
     db.refresh(batch)
     assert batch.stage == "s2_completed"
     assert batch.checkpoint["s2"]["calls"] == 2
-    assert calls == [5, 2]
+    assert sorted(calls) == [2, 5]
     assert len(batch.checkpoint["s2"]["units"]) == 2
     assert batch.checkpoint["s2"]["units"][1]["candidate_count"] == 1
-    assert batch.checkpoint["s2"]["units"][1]["unresolved_fragments"] == []
-    assert batch.checkpoint["s2"]["units"][1]["resolved_overlap_fragments"][0]["page"] == 5
-    assert batch.checkpoint["s2"]["recovery_history"][-1]["action"] == "reuse_covered_overlap_response"
+    second = batch.checkpoint["s2"]["units"][1]
+    if orphan_covered:
+        assert second["unresolved_fragments"] == []
+        assert second["resolved_overlap_fragments"][0]["page"] == 5
+        assert second["incomplete_review_required"] is False
+    else:
+        assert second["unresolved_fragments"] == [{
+            "page": 5, "text": fragment, "reason": "缺少题号与题干，无法判断归属"}]
+        assert second["incomplete_review_required"] is True
+        assert second["resolved_overlap_fragments"] == []
+        issues = list_review_issues(db, batch.id)
+        assert len(issues) == 1 and issues[0]["kind"] == "fragment"
+        assert issues[0]["fragment_text"] == fragment
+    if not recover_during_run:
+        assert batch.checkpoint["s2"]["recovery_history"][-1]["action"] == (
+            "reuse_covered_overlap_response" if orphan_covered
+            else "reuse_incomplete_response_for_review")
 
