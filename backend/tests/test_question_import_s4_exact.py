@@ -69,6 +69,32 @@ def test_exact_fingerprint_accepts_only_safe_math_notation_variants():
     assert value("计算 1×2") != value("计算 1+2")
 
 
+def test_same_uploaded_question_ocr_formatting_has_one_exact_fingerprint():
+    old_stem = ("（2026•遂宁）2025年11月5日，我国第一艘电磁弹射型航空母舰福建舰入列．"
+                "已知单次弹射需要释放的能量约为120兆焦耳（MJ），120MJ=120000000J．"
+                "用科学记数法将数据120000000表示为（ ）")
+    new_stem = ("（2026·遂宁）2025 年 11 月 5 日，我国第一艘电磁弹射型航空母舰福建舰入列。"
+                "已知单次弹射需要释放的能量约为 120 兆焦耳（MJ），120MJ=120000000J。"
+                "用科学记数法将数据 120000000 表示为（ ）")
+    old_options = [{"key": key, "text": text} for key, text in zip("ABCD", (
+        "1.2×10^7", "12×10^7", "1.2×10^8", "12×10^8"))]
+    new_options = [{"key": key, "text": text} for key, text in zip("ABCD", (
+        r"$1.2 \times 10^7$", r"$12 \times 10^7$", r"$1.2 \times 10^8$", r"$12 \times 10^8$"))]
+    old = fingerprint(content_key(old_stem, old_options, []))
+    assert old == fingerprint(content_key(new_stem, new_options, []))
+    assert old != fingerprint(content_key(new_stem.replace("120000000", "120000001", 1), new_options, []))
+    assert old != fingerprint(content_key(new_stem, new_options[:-1] + [
+        {"key": "D", "text": r"$12 \times 10^9$"}], []))
+    assert fingerprint(content_key("结果为-1/2026", [], [])) == fingerprint(content_key(
+        r"结果为$\frac{-1}{2026}$", [], []))
+    assert fingerprint(content_key("看法：【甲】8正确；【乙】9错误。对于两人说法", [], [])) == fingerprint(
+        content_key("看法： 【甲】8正确； 【乙】9错误． 对于两人说法", [], []))
+    assert fingerprint(content_key("计算 x y", [], [])) != fingerprint(content_key("计算 xy", [], []))
+    assert fingerprint(content_key("价格$5$", [], [])) != fingerprint(content_key("价格5", [], []))
+    assert fingerprint(content_key("数值：第一袋+2，第二袋0", [], [])) != fingerprint(
+        content_key("数值：| 第一袋 | 第二袋 | | --- | --- | | +2 | 0 |", [], []))
+
+
 def test_legacy_dict_options_match_candidate_list_options():
     text = "计算 1+2 的结果是（ ）"
     legacy = {"B": "4", "A": "3"}
@@ -83,6 +109,18 @@ def test_unverifiable_text_metadata_does_not_claim_image_is_missing():
     candidate = {"content": {"question_text": "计算 1+3", "options": [], "asset_ids": []}}
     _, image_relation = _differences(candidate, formal, content_key("计算 1+3", [], []), None)
     assert image_relation == "均无题图"
+
+
+def test_numeric_difference_detects_digits_next_to_chinese_units():
+    formal = SimpleNamespace(question_text="2025年11月5日释放120兆焦耳", options=[],
+                             has_image=False, assets=[])
+    candidate = {"content": {"question_text": "2025 年 11 月 5 日释放 120 兆焦耳",
+                             "options": [], "asset_ids": []}}
+    differences, _ = _differences(candidate, formal, None, None)
+    assert "题干中的数字或指数不同" not in differences
+    candidate["content"]["question_text"] = "2025 年 12 月 5 日释放 120 兆焦耳"
+    differences, _ = _differences(candidate, formal, None, None)
+    assert "题干中的数字或指数不同" in differences
 
 
 def test_catalog_image_requires_real_bytes(tmp_path, monkeypatch):

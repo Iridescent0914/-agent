@@ -18,11 +18,11 @@ from app.services.question_import import active_candidate
 from app.services.question_import_s4_exact import _candidate_key, exact_catalog_matches
 
 
-VERSION = "s4-near-v4"
+VERSION = "s4-near-v5"
 RECALL_LIMIT = 32
 DISPLAY_LIMIT = 6
 NEAR_REVIEW_MIN_SIMILARITY = 0.30
-_NUMBER = re.compile(r"(?<![\w])[-+]?\d+(?:\.\d+)?(?:\^[-+]?\d+)?")
+_NUMBER = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?(?:\^[-+]?\d+)?")
 _OPTION_START = re.compile(r"(?:^|\s)(?:\(\s*A\s*\)|A[.．、:：])(?=\s*\S)", re.IGNORECASE)
 _SEARCH_EXPRESSION = literal_column("(questions.question_text || ' ' || coalesce(questions.options::text, ''))")
 

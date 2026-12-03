@@ -13,11 +13,13 @@ from app.core.config import get_settings
 from app.services.assets import _manifest_entry, _teacher_asset_filename
 
 
-VERSION = "s4-exact-v3"
+VERSION = "s4-exact-v4"
 _ASSET_MARKER = re.compile(r"\[ASSET:[^\]]+\]")
 _LEADING_NUMBER = re.compile(r"^\s*(?:第\s*\d+\s*题\s*[.．、:：]?|\d+\s*[、．]|\d+\s*\.\s*(?!\d))\s*")
 _FIGURE_CUE = re.compile(r"(?:如图|下图|图中|见图|如下图|右图|左图)")
-_SIMPLE_FRACTION = re.compile(r"(?<![A-Za-z0-9_])\\frac\{(\d+)\}\{(\d+)\}(?![A-Za-z0-9_])")
+_SIMPLE_FRACTION = re.compile(r"(?<![A-Za-z0-9_])\\frac\{(-?\d+)\}\{(\d+)\}(?![A-Za-z0-9_])")
+_MATH_DOLLARS = re.compile(r"(?<!\\)\$([^$\r\n]+)(?<!\\)\$")
+_SOURCE_MARK = re.compile(r"([（(]\d{4})[•·](?=[\u3400-\u9fff])")
 
 
 def _safe_width_and_scripts(value: str) -> str:
@@ -50,16 +52,40 @@ def _safe_math_notation(value: str) -> str:
     value = re.sub(r"\\\[\s*(.*?)\s*\\\]", r"\1", value, flags=re.DOTALL)
     value = _SIMPLE_FRACTION.sub(r"\1/\2", value)
     value = re.sub(r"(?<=[A-Za-z0-9])\s+(?=[×±])|(?<=[×±])\s+(?=[A-Za-z0-9])", "", value)
+    value = re.sub(r"[ \t]*([=×±])[ \t]*", r"\1", value)
+    value = re.sub(r"(?<=[\u3400-\u9fff0-9)\]|])[ \t]+(?=[+-](?:\d|\())", "", value)
     return value
+
+
+def _safe_prose_formatting(value: str) -> str:
+    # These source-label and sentence-mark variants occur in repeated OCR of
+    # the same file. Do not rewrite decimal points or multiplication dots.
+    value = _SOURCE_MARK.sub(r"\1·", value)
+    value = re.sub(r"(?<=[A-Za-z\u3400-\u9fff])．(?=[\u3400-\u9fff])", "。", value)
+    value = re.sub(r"。(?=(?:[ \t]*[\u3400-\u9fffA-Za-z])|$)", ".", value)
+    return value
+
+
+def _unbox_clear_math(match: re.Match[str]) -> str:
+    expression = match.group(1).strip()
+    if re.search(r"[×±^_/]", expression) and not re.search(r"[\u3400-\u9fff]", expression):
+        return expression
+    return match.group(0)
 
 
 def normalized_text(value: str, *, strip_question_number: bool = False) -> str:
     # Blanket NFKC silently changes 10⁸ to 108 and ① to 1.
+    value = _safe_prose_formatting(value)
     value = _safe_width_and_scripts(value)
+    value = re.sub(r"([:;])\s+(?=[【\[])", r"\1", value)
+    value = re.sub(r"(?<=\.)\s+(?=[\u3400-\u9fff])", "", value)
     value = _ASSET_MARKER.sub("[题图]", value)
     if strip_question_number:
         value = _LEADING_NUMBER.sub("", value, count=1)
     value = _safe_math_notation(value)
+    value = _MATH_DOLLARS.sub(_unbox_clear_math, value)
+    value = re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[A-Za-z0-9])|"
+                   r"(?<=[A-Za-z0-9])[ \t]+(?=[\u3400-\u9fff])", "", value)
     return re.sub(r"\s+", " ", value).strip()
 
 
