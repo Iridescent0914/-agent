@@ -1,4 +1,4 @@
-"""Merge frozen current pages; teacher confirmation is the sole grading bridge.
+"""Merge frozen pages; retain distinct teacher and automatic grading evidence.
 
 No provider calls. Model results remain untouched; all edits have revisions.
 Lock order follows grading: student (on commit), paper, collection, questions.
@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.models import (
     AnswerTranscription, AnswerTranscriptionRevision, PaperInstance, Question,
-    Student, Submission,
+    Student, Submission, VisionPageCall, VisionPageTask, PaperRecognitionReview,
 )
 from app.schemas.submissions import ManualAnswerIn, ManualSubmissionRequest
 from app.services import answer_pages, submission_workflow, vision_pages
@@ -226,6 +226,64 @@ def confirm(db, paper_id, artifact_id, request):
         _problem("TRANSCRIPTION_NOT_CONFIRMED", "；".join(blockers), 422)
     if db.scalar(select(Submission.id).where(Submission.paper_instance_id == paper.id)):
         _problem("ALREADY_SUBMITTED", "试卷已有作答，请在批改页修正，不能覆盖")
+    return _submit_head(db, paper, artifact, collection, head, request)
+
+
+def submit_automatic(db, paper_id, artifact_id, request, *, grading_run_id):
+    """Server-only bridge: exact identities, real calls, complete readable units.
+
+    A run authorizes automatic decisions; it never asserts that a teacher read
+    the answers. Existing teacher edits are not overwritten.
+    """
+    enabled()
+    initial = db.get(PaperInstance, paper_id)
+    if initial is None:
+        _problem("NOT_FOUND", "试卷不存在", 404)
+    db.scalar(select(Student).where(Student.id == initial.student_id).with_for_update())
+    paper, artifact, collection = vision_pages._context(db, paper_id, artifact_id, lock=True)
+    if db.scalar(select(Submission.id).where(Submission.paper_instance_id == paper.id)):
+        _problem("ALREADY_SUBMITTED", "已有成绩或作答记录，已跳过，不能覆盖")
+    evidence, units = _capture(db, paper, artifact, collection, lock=True)
+    if (request.expected_collection_revision != collection.revision_no
+            or request.expected_input_sha256 != evidence["collection_input_sha256"]):
+        _problem("INPUT_STALE", "照片已变化，请重新发起批改")
+    for page in evidence["pages"]:
+        if page["synthetic"] or page["identity_check"]["status"] != "verified":
+            _problem("PAGE_RESULT_UNVERIFIED", "纸面编号未完整核实或为模拟结果，请检查对应答题页")
+        task = db.get(VisionPageTask, UUID(page["task_id"]))
+        parsed = {key: task.result[key] for key in (
+            "schema_version", "request_id", "page_token", "observed_identity", "answers")}
+        verified = any(call.status == "succeeded" and not call.late_response
+            and call.usage.get("synthetic") is False and call.parsed_response == parsed
+            for call in db.scalars(select(VisionPageCall).where(VisionPageCall.task_id == task.id)))
+        if not verified:
+            _problem("PAGE_RESULT_UNVERIFIED", "提取结果缺少有效真实调用依据，请重新提取")
+    if any(unit["recognition_status"] not in {"readable", "blank"} for unit in units):
+        _problem("ANSWERS_UNREADABLE", "部分答案无法辨认或有歧义，请处理异常答题页后重试")
+    head = _head(db, collection, lock=True)
+    if head:
+        from app.services.paper_recognition_review import _snapshot
+        digest = input_hash(_snapshot(paper, artifact, collection, head, evidence, units))
+        review = db.scalar(select(PaperRecognitionReview).where(PaperRecognitionReview.collection_id == collection.id,
+                                                               PaperRecognitionReview.recognition_sha256 == digest))
+        if review and review.current.get("review_status") in {"incorrect", "uncertain"}:
+            _problem("RECOGNITION_QUALITY_BLOCKED", "本次识别已被标记为错误或无法确定，请处理异常后重新提取")
+    if head and (head.submission_id or head.confirmed_page_nos or any(
+            unit["recognition_status"] != unit["original_status"] or unit["answer"] != unit["original_answer"]
+            for unit in head.units)):
+        _problem("TEACHER_TRANSCRIPTION_EXISTS", "已有人工核对或修改的答案，请在原批改页处理")
+    if head is None:
+        head = AnswerTranscription(collection_id=collection.id, revision_no=0)
+        db.add(head)
+    if head.revision_no >= 998:
+        _problem("TRANSCRIPTION_REVISION_LIMIT", "答案修订已达上限")
+    head.revision_no += 1
+    head.evidence, head.input_sha256, head.units, head.confirmed_page_nos = evidence, input_hash(evidence), units, []
+    _record(db, head, "auto_merge", request)
+    return _submit_head(db, paper, artifact, collection, head, request, grading_run_id=grading_run_id)
+
+
+def _submit_head(db, paper, artifact, collection, head, request, *, grading_run_id=None):
     grouped = {}
     for unit in head.units:
         grouped.setdefault(unit["paper_instance_item_id"], []).append(unit)
@@ -244,7 +302,9 @@ def confirm(db, paper_id, artifact_id, request):
             answer = units[0]["answer"]
         answers.append(ManualAnswerIn(paper_instance_item_id=item.id, order_no=item.order_no,
             response_status="blank" if blank else "answered", answer=answer))
-    provenance = {"kind": "stage6_transcription", "transcription_id": str(head.id),
+    provenance = {"kind": "stage6_auto_grading" if grading_run_id else "stage6_transcription",
+        **({"grading_run_id": str(grading_run_id), "acceptance_mode": "automatic"} if grading_run_id else {}),
+        "transcription_id": str(head.id),
         "revision_no": head.revision_no, "input_sha256": head.input_sha256,
         "collection_id": str(collection.id), "artifact_id": str(artifact.id),
         "reviewer": request.reviewer, "reason": request.reason}
@@ -255,7 +315,7 @@ def confirm(db, paper_id, artifact_id, request):
         _problem("GRADING_CONFLICT", str(exc), 422)
     head.submission_id = output.submission_id
     head.revision_no += 1
-    _record(db, head, "submit", request)
+    _record(db, head, "auto_submit" if grading_run_id else "submit", request)
     return submission_workflow.submission_view(db, paper.id)
 
 

@@ -214,6 +214,7 @@ export function EquivalenceReview({ item, draft, active }: { item: SubmissionPap
             {task.result && <Alert type="info" message={`建议：${currentLabels[task.result.verdict]}`} description={task.result.explanation} />}
             {task.status === 'stale' && <Alert type="warning" message="该建议的输入依据已失效，仅供追溯核对" />}
             {task.adoption_status === 'teacher_adopted' && <Alert type="success" message="本建议已经教师采用，评分修订保留在本题历史中" />}
+            {task.adoption_status === 'automatically_adopted' && <Alert type="success" message="本建议已用于自动批改，评分修订保留在本题历史中" />}
             {task.error_code && task.status === 'failed' && <Alert type="error" message={`建议任务失败：${task.error_code}`} />}
             <Typography.Text type="secondary">调用 {task.attempt_count} / {task.max_attempts}</Typography.Text>
             <Space wrap>

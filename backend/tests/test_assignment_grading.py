@@ -1,0 +1,501 @@
+"""Offline class-level grading; real-provider records are fabricated fixtures."""
+from copy import deepcopy
+from datetime import timedelta
+from uuid import UUID, uuid4
+
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+import pytest
+from sqlalchemy import func, select, update
+
+from app.core.config import get_settings
+from app.core.database import engine, get_db
+from app.main import app
+from app.models import (
+    AnswerTranscription, AnswerUploadBatch, AnswerUploadImage, AssessmentTask, Assignment,
+    AssignmentGradingJob, AssignmentGradingRun, Attempt, AttemptRevision,
+    StudentMastery, Submission, VisionPageCall, VisionPageTask,
+)
+from app.schemas.answer_pages import CreatePageCollection
+from app.schemas.assignment_grading import AssignmentGradingAction, StartAssignmentGrading
+from app.schemas.submissions import AttemptReviewRequest
+from app.services import answer_pages, assignment_grading as service, assignment_grading_worker as worker
+from app.services import submission_workflow as grading, vision_pages
+from app.services.answer_card_artifacts import create_artifact
+from app.services.assessment import AssessmentProblem, now
+from app.services.vision_page_protocol import identity_check
+from tests.test_assignment_answer_uploads import second_paper
+from tests.test_stage6_s1 import protected_counts
+from tests.test_stage6_s3_pages import mutation, picture
+from tests.test_stage6_s3_vision_pages import response_for
+from tests.test_stage6_s5 import base_context, context, complete as complete_equivalence
+
+
+@pytest.fixture(autouse=True)
+def isolated():
+    assert engine.url.database.endswith("_test"), "automatic grading requires an isolated test database"
+
+
+@pytest.fixture
+def real_context(context, monkeypatch):
+    # The S5 fixture's catalog lambda captures a Session-bound ORM object.
+    # Freeze it before opening worker sessions on the shared test connection.
+    from app.services import knowledge_catalog
+    catalog = deepcopy(knowledge_catalog.formal_kps_by_code())
+    monkeypatch.setattr(knowledge_catalog, "formal_kps_by_code", lambda: catalog)
+    for key, value in {
+        "stage6_vision_provider": "bailian", "stage6_vision_api_key": SecretStr("offline-vision-fixture"),
+        "stage6_vision_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "stage6_vision_model": "qwen3.8-flash", "stage6_equivalence_provider": "bailian",
+        "stage6_equivalence_api_key": SecretStr("offline-text-fixture"),
+        "stage6_equivalence_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "stage6_equivalence_model": "qwen3.7-flash",
+    }.items():
+        monkeypatch.setattr(get_settings(), key, value)
+    return context
+
+
+def photos(context, paper=None):
+    db, _, original, _, _ = context
+    paper = paper or original
+    artifact, _ = create_artifact(db, paper.id, paper.version_no)
+    view = answer_pages.create_collection(db, paper.id, artifact.id, CreatePageCollection(
+        artifact_code=artifact.artifact_code, instance_code=paper.instance_code, expected_version_no=paper.version_no))
+    for number in range(1, artifact.total_pages + 1):
+        view = answer_pages.upload_image(db, paper.id, artifact.id, number, mutation(view["revision_no"]), picture())
+    db.commit()
+    return artifact, view
+
+
+def start(context, request=None):
+    db, _, paper, _, _ = context
+    request = request or StartAssignmentGrading(operation_id=uuid4(), external_processing_authorized=True)
+    result = service.start(db, paper.assignment_id, request)
+    db.commit()
+    return UUID(result["id"]), request
+
+
+def tick(context, paper=None):
+    db, factory, original, _, _ = context
+    paper = paper or original
+    db.execute(update(AssignmentGradingJob).where(AssignmentGradingJob.status.in_(service.ACTIVE))
+        .values(next_poll_at=now() + timedelta(days=1)))
+    db.execute(update(AssignmentGradingJob).where(AssignmentGradingJob.paper_instance_id == paper.id,
+        AssignmentGradingJob.status.in_(service.ACTIVE)).values(next_poll_at=now() - timedelta(seconds=1)))
+    db.commit()
+    result = worker.process_one(factory)
+    db.expire_all()
+    return result
+
+
+def read(context, run_id):
+    db, _, paper, _, _ = context
+    db.expire_all()
+    return service.run_view(db, paper.assignment_id, run_id)
+
+
+def complete_vision(context, *, values=None, unknown=False, illegible=False, real_call=True, late=False, synthetic=False):
+    db = context[0]
+    values = values or {1: "一样", 2: "负数", 3: "+30"}
+    for task in db.scalars(select(VisionPageTask).where(VisionPageTask.status == "queued")):
+        parsed = response_for(task)
+        for answer, slot in zip(parsed["answers"], task.snapshot["slots"], strict=True):
+            text = values.get(slot["subquestion_no"])
+            answer.update(recognition_status="blank" if text is None else "readable", answer=text)
+        if unknown:
+            parsed["observed_identity"]["artifact_code"] = None
+        if illegible:
+            parsed["answers"][0].update(recognition_status="illegible", answer=None)
+        task.status, task.completed_at = "needs_review", now()
+        task.result = {**parsed, "identity_check": identity_check(parsed, task.snapshot["expected_identity"]), "synthetic": False}
+        if real_call:
+            db.add(VisionPageCall(task_id=task.id, call_no=1, lease_token=uuid4(), status="succeeded",
+                raw_response="offline fixture", parsed_response=deepcopy(parsed), late_response=late,
+                usage={"synthetic": synthetic, "usage_status": "known", "cost_cny": 0},
+                started_at=now(), completed_at=now()))
+    db.commit()
+
+
+def finish(context, *, verdict="equivalent", paper=None):
+    db, _, original, _, _ = context
+    paper = paper or original
+    tick(context, paper)  # Submit complete visual answers.
+    tick(context, paper)  # Schedule text tasks.
+    complete_equivalence(db, paper, verdict=verdict)
+    db.commit()
+    tick(context, paper)  # Adopt all definite results.
+
+
+def test_one_action_runs_extraction_grading_and_profiles_without_teacher_confirmations(real_context):
+    db, _, paper, item, _ = real_context
+    artifact, _ = photos(real_context)
+    run_id, request = start(real_context)
+    tick(real_context)
+    task = db.scalar(select(VisionPageTask))
+    assert not task.snapshot["external_images_reviewed"]
+    assert task.snapshot["external_processing_authorization"]["grading_run_id"] == str(run_id)
+    complete_vision(real_context)
+    finish(real_context)
+    result = read(real_context, run_id)
+    assert result["status"] == "completed" and result["completed_count"] == result["graded_count"] == 1
+    attempt = db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == item.id))
+    assert attempt.grade_status == "auto_confirmed" and attempt.is_correct is True and not attempt.manual_override
+    assert attempt.grading_details["recognition_reviewed"] is False
+    assert attempt.grading_details["recognition_accepted_automatically"] is True
+    assert attempt.grading_details["equivalence_review"]["adoption_mode"] == "automatic"
+    head = db.scalar(select(AnswerTranscription).where(AnswerTranscription.collection_id ==
+        vision_pages._context(db, paper.id, artifact.id)[2].id))
+    assert head.confirmed_page_nos == [] and head.submission_id == attempt.submission_id
+    assert all(revision.operator_type == "system" for revision in db.scalars(select(AttemptRevision)
+        .where(AttemptRevision.attempt_id == attempt.id)))
+    mastery = db.scalar(select(StudentMastery).where(StudentMastery.student_id == paper.student_id))
+    assert mastery.attempt_count == mastery.correct_count == 1
+    before = protected_counts(db)
+    assert service.start(db, paper.assignment_id, request)["id"] == str(run_id)
+    tick(real_context)
+    assert protected_counts(db) == before
+
+
+def test_repeated_new_click_while_running_returns_same_run_and_does_not_duplicate_tasks(real_context):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    again, _ = start(real_context)
+    assert again == run_id
+    tick(real_context); tick(real_context)
+    assert db.scalar(select(func.count()).select_from(AssignmentGradingRun)) == 1
+    assert db.scalar(select(func.count()).select_from(VisionPageTask)) == 1
+
+
+def test_rule_only_answers_finish_without_text_calls(real_context):
+    db, _, _, item, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context)
+    complete_vision(real_context, values={1: "相等", 2: "负", 3: "30"})
+    tick(real_context); tick(real_context)
+    assert read(real_context, run_id)["status"] == "completed"
+    assert db.scalar(select(func.count()).select_from(AssessmentTask)) == 0
+    assert db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == item.id)).is_correct is True
+
+
+def test_text_pending_and_uncertain_are_not_scored_as_wrong(real_context):
+    db, _, paper, item, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context)
+    tick(real_context)
+    attempt = db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == item.id))
+    assert attempt.is_correct is None and attempt.grade_status == "needs_review"
+    assert db.scalar(select(StudentMastery).where(StudentMastery.student_id == paper.student_id)) is None
+    tick(real_context)
+    complete_equivalence(db, paper, verdict="uncertain"); db.commit()
+    tick(real_context)
+    result = read(real_context, run_id)
+    assert result["status"] == "needs_attention" and result["graded_count"] == 1
+    db.refresh(attempt)
+    assert attempt.is_correct is None and attempt.grade_status == "needs_review"
+
+
+@pytest.mark.parametrize("options", [{"unknown": True}, {"illegible": True}, {"real_call": False}, {"late": True}, {"synthetic": True}])
+def test_unverified_or_unreadable_pages_never_become_grades(real_context, options):
+    db = real_context[0]
+    photos(real_context)
+    run_id, _ = start(real_context)
+    before = protected_counts(db)
+    tick(real_context); complete_vision(real_context, **options); tick(real_context)
+    result = read(real_context, run_id)
+    assert result["status"] == "needs_attention" and result["graded_count"] == 0
+    assert protected_counts(db) == before
+
+
+def test_explicit_blank_is_graded_but_missing_photos_are_not(real_context):
+    db, _, _, item, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context, values={1: None, 2: None, 3: None})
+    tick(real_context); tick(real_context)
+    attempt = db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == item.id))
+    assert read(real_context, run_id)["status"] == "completed"
+    assert attempt.student_answer is None and attempt.is_correct is False
+
+
+def test_missing_student_does_not_block_ready_classmate_and_can_resume_after_upload(real_context):
+    db = real_context[0]
+    second, _ = second_paper(real_context)
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context); finish(real_context)
+    result = read(real_context, run_id)
+    assert result["status"] == "needs_attention" and result["completed_count"] == result["attention_count"] == 1
+    assert db.scalar(select(Submission).where(Submission.paper_instance_id == second.id)) is None
+    photos(real_context, second)
+    service.action(db, second.assignment_id, run_id, "retry", AssignmentGradingAction(expected_revision_no=result["revision_no"]))
+    db.commit()
+    tick(real_context, second); complete_vision(real_context); finish(real_context, paper=second)
+    assert read(real_context, run_id)["completed_count"] == 2
+    assert db.scalar(select(func.count()).select_from(Submission)) == 2
+
+
+def test_changed_photo_stops_frozen_job_and_retry_uses_new_input(real_context):
+    db, _, paper, _, _ = real_context
+    artifact, view = photos(real_context)
+    run_id, _ = start(real_context)
+    answer_pages.upload_image(db, paper.id, artifact.id, 1, mutation(view["revision_no"]), picture((99, 20, 20)))
+    db.commit(); tick(real_context)
+    result = read(real_context, run_id)
+    assert result["jobs"][0]["error_code"] == "PAGE_INPUT_CHANGED"
+    assert db.scalar(select(func.count()).select_from(VisionPageTask)) == 0
+    service.action(db, paper.assignment_id, run_id, "retry", AssignmentGradingAction(expected_revision_no=result["revision_no"]))
+    db.commit(); tick(real_context)
+    assert db.scalar(select(func.count()).select_from(VisionPageTask)) == 1
+
+
+def test_teacher_changes_while_text_pending_are_preserved(real_context):
+    db, _, paper, item, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context); tick(real_context); tick(real_context)
+    attempt = db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == item.id))
+    grading.review_attempt(db, attempt.id, AttemptReviewRequest(expected_revision_no=attempt.revision_no,
+        action="confirm", is_correct=False, actor="fixture-teacher", reason="人工核对为错误"))
+    db.commit(); tick(real_context)
+    assert read(real_context, run_id)["jobs"][0]["error_code"] == "GRADES_CHANGED"
+    db.refresh(attempt)
+    assert attempt.grade_status == "teacher_confirmed" and attempt.is_correct is False
+
+
+def test_stop_cancels_owned_queued_calls_without_grading(real_context):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context)
+    result = read(real_context, run_id)
+    stopped = service.action(db, paper.assignment_id, run_id, "cancel", AssignmentGradingAction(expected_revision_no=result["revision_no"]))
+    db.commit()
+    assert stopped["status"] == "cancelled" and stopped["cancelled_count"] == 1
+    assert db.scalar(select(VisionPageTask)).status == "cancelled"
+    assert not tick(real_context)
+    assert db.scalar(select(func.count()).select_from(Submission)) == 0
+
+
+def test_fake_mode_and_in_progress_identity_matching_block_start(real_context, monkeypatch):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    monkeypatch.setattr(get_settings(), "stage6_vision_provider", "fake")
+    with pytest.raises(AssessmentProblem, match="真实视觉"):
+        start(real_context)
+    monkeypatch.setattr(get_settings(), "stage6_vision_provider", "bailian")
+    db.add(AnswerUploadBatch(assignment_id=paper.assignment_id, operation_id=uuid4(), expected_count=1,
+        status="running", provider_config={}, external_images_reviewed=True, authorized_at=now()))
+    db.flush()
+    with pytest.raises(AssessmentProblem, match="匹配"):
+        start(real_context)
+
+
+def test_scope_and_read_only_progress_do_not_trigger_calls_or_grades(real_context):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    other = Assignment(title="其他作业", chapter_code="s1")
+    db.add(other); db.flush()
+    with pytest.raises(AssessmentProblem) as error:
+        service.run_view(db, other.id, run_id)
+    assert error.value.status_code == 404
+    before = protected_counts(db)
+    for _ in range(3):
+        service.overview(db, paper.assignment_id)
+        read(real_context, run_id)
+    assert protected_counts(db) == before
+    assert db.scalar(select(func.count()).select_from(VisionPageTask)) == 0
+
+
+def test_api_requires_explicit_authorization_and_exposes_durable_progress(real_context):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        client = TestClient(app)
+        prefix = f"/api/v1/internal/stage6/assignments/{paper.assignment_id}/grading"
+        assert client.get(prefix).json()["ready_count"] == 1
+        assert client.post(prefix + "/runs", json={"operation_id": str(uuid4())}).status_code == 422
+        response = client.post(prefix + "/runs", json={"operation_id": str(uuid4()), "external_processing_authorized": True})
+        assert response.status_code == 201, response.text
+        assert client.get(prefix + "/runs/" + response.json()["id"]).json()["pending_count"] == 1
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+def test_uncertain_result_can_be_explicitly_rerun_without_duplicate_submission(real_context):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context); finish(real_context, verdict="uncertain")
+    result = read(real_context, run_id)
+    original_submission = result["jobs"][0]["submission_id"]
+    service.action(db, paper.assignment_id, run_id, "retry", AssignmentGradingAction(expected_revision_no=result["revision_no"]))
+    db.commit()
+    # Complete only the new generation; old call receipts remain untouched.
+    tasks = list(db.scalars(select(AssessmentTask).where(AssessmentTask.status == "queued")))
+    assert tasks and all(task.rerun_of is not None for task in tasks)
+    for task in tasks:
+        task.status = "succeeded"
+        from app.models import AssessmentCall
+        task.result = {"schema_version": "stage6-equivalence-response-v2", "request_id": task.request_payload["request_id"],
+            "verdict": "equivalent", "reason_code": "contextual_match", "explanation": "离线重试夹具"}
+        db.add(AssessmentCall(task_id=task.id, call_no=1, lease_token=uuid4(), status="succeeded",
+            parsed_response=deepcopy(task.result), usage={"synthetic": False, "usage_status": "known", "cost_cny": 0},
+            started_at=now(), completed_at=now()))
+    db.commit(); tick(real_context)
+    final = read(real_context, run_id)
+    assert final["status"] == "completed", [(job["error_code"], job["error_message"]) for job in final["jobs"]]
+    assert final["jobs"][0]["submission_id"] == original_submission
+    assert db.scalar(select(func.count()).select_from(Submission)) == 1
+
+
+def test_reextract_unconfirmed_identity_preserves_original_authorization(real_context):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context, unknown=True); tick(real_context)
+    result = read(real_context, run_id)
+    service.action(db, paper.assignment_id, run_id, "retry", AssignmentGradingAction(expected_revision_no=result["revision_no"]))
+    db.commit(); tick(real_context)
+    new_task = db.scalar(select(VisionPageTask).where(VisionPageTask.generation == 2))
+    assert new_task and new_task.status == "queued"
+    assert new_task.snapshot["external_processing_authorization"]["grading_run_id"] == str(run_id)
+    assert new_task.snapshot["external_images_reviewed"] is False
+    complete_vision(real_context); finish(real_context)
+    assert read(real_context, run_id)["status"] == "completed"
+
+
+def test_vision_budget_failure_can_resume_only_after_explicit_retry(real_context, monkeypatch):
+    from app.services import vision_page_worker
+    db, factory, paper, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context)
+    monkeypatch.setattr(get_settings(), "stage6_vision_max_calls", 0)
+    assert vision_page_worker.claim_one(factory) is None
+    tick(real_context)
+    result = read(real_context, run_id)
+    assert result["jobs"][0]["error_code"] == "VISION_BUDGET_EXHAUSTED"
+    assert db.scalar(select(func.count()).select_from(VisionPageCall)) == 0
+    monkeypatch.setattr(get_settings(), "stage6_vision_max_calls", 30)
+    tick(real_context)
+    assert db.scalar(select(VisionPageTask)).status == "failed"
+    service.action(db, paper.assignment_id, run_id, "retry", AssignmentGradingAction(expected_revision_no=result["revision_no"]))
+    db.commit(); tick(real_context); complete_vision(real_context); finish(real_context)
+    assert read(real_context, run_id)["status"] == "completed"
+
+
+def test_existing_grade_is_skipped_without_overwriting_or_recounting_profiles(real_context):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context); finish(real_context)
+    before = protected_counts(db)
+    second, _ = second_paper(real_context)
+    photos(real_context, second)
+    new_run, _ = start(real_context)
+    result = read(real_context, new_run)
+    assert result["skipped_count"] == 1 and result["pending_count"] == 1
+    assert protected_counts(db) == before
+    assert next(job for job in result["jobs"] if job["paper_instance_id"] == str(paper.id))["status"] == "skipped"
+
+
+def test_student_failure_rolls_back_grades_but_does_not_block_classmates(real_context, monkeypatch):
+    db, _, paper, _, _ = real_context
+    failing_student = paper.student_id
+    second, _ = second_paper(real_context)
+    photos(real_context); photos(real_context, second)
+    run_id, _ = start(real_context)
+    tick(real_context); tick(real_context, second); complete_vision(real_context)
+    original = grading.refresh_student_profiles
+    def fail_one(db, student_id):
+        if student_id == failing_student:
+            raise RuntimeError("offline profile failure")
+        return original(db, student_id)
+    monkeypatch.setattr(grading, "refresh_student_profiles", fail_one)
+    tick(real_context)
+    assert db.scalar(select(Submission).where(Submission.paper_instance_id == paper.id)) is None
+    assert db.scalar(select(AnswerTranscription)) is None
+    finish(real_context, paper=second)
+    result = read(real_context, run_id)
+    assert result["attention_count"] == result["completed_count"] == 1
+
+
+def test_multiple_complete_prints_are_not_silently_mixed(real_context):
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    assignment = db.get(Assignment, paper.assignment_id)
+    assignment.title = "标题变更的新打印"
+    db.flush()
+    photos(real_context)
+    assert service.overview(db, paper.assignment_id)["ready_count"] == 0
+    with pytest.raises(AssessmentProblem, match="暂无可批改"):
+        start(real_context)
+
+
+def test_conflicting_new_upload_blocks_grading_an_older_effective_photo(real_context):
+    db, _, paper, _, _ = real_context
+    artifact, _ = photos(real_context)
+    batch = AnswerUploadBatch(assignment_id=paper.assignment_id, operation_id=uuid4(), expected_count=1,
+        status="needs_attention", provider_config={}, external_images_reviewed=True, authorized_at=now())
+    db.add(batch); db.flush()
+    db.add(AnswerUploadImage(batch_id=batch.id, file_index=0, filename="conflicting.png", image_sha256="a" * 64,
+        width=10, height=10, byte_size=10, retention_until=now() + timedelta(days=1), request_payload={},
+        status="needs_attention", paper_instance_id=paper.id, artifact_id=artifact.id, page_no=1,
+        error_code="EXISTING_PAGE_CONFLICT"))
+    db.flush()
+    assert service.overview(db, paper.assignment_id)["ready_count"] == 0
+    with pytest.raises(AssessmentProblem, match="暂无可批改"):
+        start(real_context)
+
+
+@pytest.mark.parametrize("review_status", ["incorrect", "uncertain"])
+def test_known_bad_recognition_feedback_is_not_automatically_accepted(real_context, review_status):
+    from app.models import PaperRecognitionReview
+    from app.schemas.answer_transcription import MergeTranscription
+    from app.services import answer_transcription, paper_recognition_review
+    from app.services.assessment_protocol import input_hash
+    db, _, paper, _, _ = real_context
+    artifact, view = photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context)
+    answer_transcription.merge(db, paper.id, artifact.id, MergeTranscription(expected_revision_no=0,
+        expected_collection_revision=view["revision_no"], expected_input_sha256=view["effective_input_sha256"],
+        reviewer="fixture-teacher", reason="人工检查识别质量"))
+    _, _, collection = vision_pages._context(db, paper.id, artifact.id)
+    head = answer_transcription._head(db, collection)
+    evidence = paper_recognition_review._snapshot(paper, artifact, collection, head)
+    db.add(PaperRecognitionReview(collection_id=collection.id, recognition_sha256=input_hash(evidence),
+        revision_no=1, evidence=evidence, current={"review_status": review_status}))
+    db.commit(); tick(real_context)
+    result = read(real_context, run_id)
+    assert result["jobs"][0]["error_code"] == "RECOGNITION_QUALITY_BLOCKED"
+    assert result["graded_count"] == 0
+
+
+def test_real_page_worker_result_flows_directly_into_automatic_grading(real_context):
+    from app.services import vision_page_worker
+    from app.services.assessment_protocol import canonical_json
+    from app.services.vision_bailian import VisionProviderResult
+    db, factory, _, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context)
+    task = db.scalar(select(VisionPageTask))
+    parsed = response_for(task)
+    for answer, slot in zip(parsed["answers"], task.snapshot["slots"], strict=True):
+        answer["answer"] = {1: "一样", 2: "负数", 3: "+30"}[slot["subquestion_no"]]
+    db.commit()
+    class Adapter:
+        def invoke(self, request, **kwargs):
+            assert set(request) == {"schema_version", "request_id", "page_token", "page_size_pt", "slots"}
+            assert "observed_identity" not in request and "reference_answer" not in str(request)
+            return VisionProviderResult(raw="offline HTTP fixture", content=canonical_json(parsed), error=None,
+                usage={"synthetic": False, "usage_status": "known", "cost_cny": 0})
+    assert vision_page_worker.process_one(factory, Adapter())
+    db.expire_all(); finish(real_context)
+    assert read(real_context, run_id)["status"] == "completed"

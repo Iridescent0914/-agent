@@ -1,4 +1,4 @@
-"""Whole-paper scheduling; only explicit teacher adoption writes grading evidence."""
+"""Whole-paper scheduling and audited teacher or authorized automatic adoption."""
 from collections import defaultdict
 from uuid import UUID
 
@@ -81,6 +81,7 @@ def preview(db, paper_id):
         AssessmentTask.snapshot["paper_instance_id"].astext == str(paper.id))
         .order_by(AssessmentTask.created_at.desc(), AssessmentTask.id.desc())))
     by_unit = defaultdict(list)
+    superseded = {task.rerun_of for task in tasks if task.rerun_of is not None}
     for task in tasks:
         by_unit[(task.snapshot["paper_instance_item_id"], task.snapshot["item_id"])].append(task)
     units, bindings = [], []
@@ -109,9 +110,12 @@ def preview(db, paper_id):
             except assessment.AssessmentProblem as exc:
                 candidate = {"eligible": False, "reason_code": exc.code, "message": str(exc), "input_revision": 0}
             if item_id in adopted:
-                candidate.update(eligible=False, reason_code="teacher_adopted", message="本空建议已经教师采用")
+                automatic = previous.get("adoption_mode") == "automatic"
+                candidate.update(eligible=False, reason_code="automatically_adopted" if automatic else "teacher_adopted",
+                                 message="本空已经自动批改" if automatic else "本空建议已经教师采用")
             current = next((t for t in by_unit[(str(item.id), item_id)]
-                            if t.status not in {"stale"} and assessment.binding_error(db, t) is None), None)
+                            if t.id not in superseded and t.status not in {"stale"}
+                            and assessment.binding_error(db, t) is None), None)
             blocker = _result_blocker(db, current) if current else None
             summary = None if current is None else {"id": str(current.id), "status": current.status,
                 "synthetic": current.provider == "fake", "result": current.result,
@@ -156,15 +160,17 @@ def schedule(db, paper_id, request):
     return {**preview(db, paper_id), "created_count": created, "reused_count": reused}
 
 
-def adopt(db, paper_id, request):
+def adopt(db, paper_id, request, *, automatic_run_id=None):
     paper, _, attempts = _context(db, paper_id, writing=True)
     tasks = list(db.scalars(select(AssessmentTask).where(AssessmentTask.id.in_(request.task_ids))
                            .order_by(AssessmentTask.id).with_for_update().execution_options(populate_existing=True)))
     if len(tasks) != len(request.task_ids) or any(t.snapshot["paper_instance_id"] != str(paper.id) for t in tasks):
         _problem("TASK_SCOPE_MISMATCH", "建议记录不属于当前试卷", 422)
+    action = "automatic_adopt" if automatic_run_id else "teacher_adopt"
     receipt = input_hash({"input": request.expected_input_sha256, "tasks": sorted(str(t.id) for t in tasks),
-                          "reviewer": request.reviewer, "reason": request.reason})
-    if all(any(e.get("action") == "teacher_adopt" and e.get("receipt") == receipt for e in t.action_history) for t in tasks):
+                          "reviewer": request.reviewer, "reason": request.reason,
+                          **({"grading_run_id": str(automatic_run_id)} if automatic_run_id else {})})
+    if all(any(e.get("action") == action and e.get("receipt") == receipt for e in t.action_history) for t in tasks):
         return grading.submission_view(db, paper.id, replayed=True)
     report = preview(db, paper_id)
     _check_input(report, request)
@@ -185,9 +191,11 @@ def adopt(db, paper_id, request):
             "input_sha256": task.snapshot["input_sha256"]}
     for item in grading._items(db, paper.id):
         if item.id in decisions:
-            grading.record_equivalence_review(db, attempts[item.id], item, decisions[item.id], request, receipt)
+            grading.record_equivalence_review(db, attempts[item.id], item, decisions[item.id], request, receipt,
+                                             automatic_run_id=automatic_run_id)
     for task in tasks:
-        task.action_history = [*task.action_history, {"action": "teacher_adopt", "receipt": receipt,
+        task.action_history = [*task.action_history, {"action": action, "receipt": receipt,
+            **({"grading_run_id": str(automatic_run_id)} if automatic_run_id else {}),
             "reviewer": request.reviewer, "reason": request.reason, "at": assessment.now().isoformat(),
             "attempt_revision_no": attempts[UUID(task.snapshot["paper_instance_item_id"])].revision_no}]
     db.flush()

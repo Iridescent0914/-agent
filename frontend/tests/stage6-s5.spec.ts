@@ -10,10 +10,10 @@ const reference = { kind: 'group', items: ['相等', '负', '30'].map((answer, i
   item_id: `sub_${i + 1}.blank_1`, subquestion_no: i + 1, blank_no: 1, answer, answer_match_type: i === 2 ? 'numeric' : 'exact',
 })) }
 
-async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 'mixed' | 'context_missing' | 'adopted_mixed' | 'historical' = 'real') {
+async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 'mixed' | 'context_missing' | 'adopted_mixed' | 'historical' | 'automatic' = 'real') {
   let started = mode === 'fake' || mode === 'uncertain' || mode === 'mixed'
   let running = false
-  const seededAdoption = mode === 'adopted_mixed' || mode === 'historical'
+  const seededAdoption = mode === 'adopted_mixed' || mode === 'historical' || mode === 'automatic'
   let adopted = seededAdoption
   const fixtureReference = seededAdoption ? { ...reference, items: reference.items.map((unit, i) => ({
     ...unit, item_id: ['sub_1.blank_2', 'sub_2.blank_4', 'sub_2.blank_5'][i],
@@ -39,14 +39,15 @@ async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 
         student_answer: { kind: 'group', items: answers.map((answer, i) => ({ item_id: fixtureReference.items[i].item_id, answer })) },
         normalized_answer: null, grading_details: { reason_code: 'mismatched', auto_status: 'auto_confirmed', recognition_reviewed: true,
           ...(adopted ? { equivalence_review: {
-            version: 'stage6-contextual-teacher-adoption-v2', judgment_mode: 'contextual', applied_revision_no: 2,
+            version: mode === 'automatic' ? 'stage6-contextual-auto-adoption-v1' : 'stage6-contextual-teacher-adoption-v2',
+            adoption_mode: mode === 'automatic' ? 'automatic' : 'teacher', judgment_mode: 'contextual', applied_revision_no: 2,
             item_ids: fixtureReference.items.slice(0, 2).map(unit => unit.item_id),
             decisions: Object.fromEntries([1, 0].map(i => [fixtureReference.items[i].item_id, {
               task_id: taskIds[i], verdict: seededAdoption && i === 1 ? 'not_equivalent' : 'equivalent',
             }])), reviewer: '测试教师', reason: '对照原图及标答核对',
           } } : {}),
         },
-        grade_status: mode === 'historical' ? 'needs_review' : adopted ? 'teacher_confirmed' : 'auto_confirmed',
+        grade_status: mode === 'historical' ? 'needs_review' : adopted && mode !== 'automatic' ? 'teacher_confirmed' : 'auto_confirmed',
         is_correct: mode === 'historical' ? null : adopted && !seededAdoption, manual_override: adopted,
         revision_no: mode === 'historical' ? 3 : adopted ? 2 : 1, used_in_profile: mode !== 'historical',
         answered_at: '2026-11-20T00:00:00Z', reviewed_at: null,
@@ -168,6 +169,17 @@ test('persisted adoption identifies exact blanks and both verdicts without anoth
   expect(observed.schedules).toEqual([])
   expect(observed.unexpected).toEqual([])
   expect(await drawer.evaluate(e => e.scrollWidth <= e.clientWidth + 1)).toBeTruthy()
+})
+
+test('automatic grading is labeled as model output without claiming teacher confirmation', async ({ page }) => {
+  const observed = await mock(page, 'automatic')
+  await page.goto(`/paper-instances/${paper}/grading`)
+  await expect(page.getByText('模型自动批改', { exact: true })).toBeVisible()
+  await expect(page.getByText('判分方式：模型自动批改', { exact: true })).toBeVisible()
+  await expect(page.getByText('核对人：测试教师')).toHaveCount(0)
+  await expect(page.getByText('教师已确认', { exact: true })).toHaveCount(0)
+  expect(observed.adoptions).toEqual([])
+  expect(observed.schedules).toEqual([])
 })
 
 test('later grading revision labels retained adoption as history', async ({ page }) => {

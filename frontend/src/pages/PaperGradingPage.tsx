@@ -21,7 +21,10 @@ function gradeTag(attempt: AttemptResult) {
 
 function gradeSource(attempt: AttemptResult) {
   if (attempt.grade_status === 'needs_review') return '待教师复核'
-  if (attempt.grade_status === 'auto_confirmed') return '规则自动确认'
+  if (attempt.grade_status === 'auto_confirmed') {
+    const review = attempt.grading_details.equivalence_review as { adoption_mode?: string } | undefined
+    return review?.adoption_mode === 'automatic' ? '模型自动批改' : '规则自动确认'
+  }
   return '教师已确认'
 }
 

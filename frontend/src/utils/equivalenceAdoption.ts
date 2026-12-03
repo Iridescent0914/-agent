@@ -47,6 +47,7 @@ export function equivalenceAdoption(item: SubmissionPaperItem) {
   return {
     revision,
     current: revision === attempt.revision_no,
+    automatic: review.adoption_mode === 'automatic',
     reviewer: typeof review.reviewer === 'string' ? review.reviewer : '',
     reason: typeof review.reason === 'string' ? review.reason : '',
     leaves,

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { apiGet, apiPost, apiPostForm, apiUrl } from '../api/client'
 import type { AnswerUploadBatch, AnswerUploadImage, AnswerUploadOverview, AnswerUploadStudent } from '../types/answerUploads'
+import { AssignmentBatchGradingPanel } from '../components/AssignmentBatchGradingPanel'
 
 interface UploadSession {
   operation_id: string
@@ -267,6 +268,8 @@ export function AssignmentAnswerUploadPage() {
         </> : <Typography.Text type="secondary">尚无上传批次</Typography.Text>}
       </Space>
     </Card>
+    {assignmentId && <AssignmentBatchGradingPanel key={assignmentId} assignmentId={assignmentId}
+      refreshKey={`${overview?.collected_student_count}:${batch?.status}:${refreshVersion}`} />}
     <Card title={`全班答题卡收齐情况 · ${overview?.collected_student_count ?? 0} / ${overview?.students.length ?? 0} 人`}>
       <Table rowKey="paper_instance_id" columns={studentColumns} dataSource={overview?.students ?? []}
         pagination={{ defaultPageSize: 20, showSizeChanger: true }} scroll={{ x: 650 }} />
