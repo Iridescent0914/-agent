@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Question
 from app.schemas.questions import QuestionAnswerItemInput, QuestionReviewRequest, QuestionWithdrawRequest
+from app.services.grading.normalize import EXACT_ANSWER_MAX_LENGTH
 from app.services.literacy_catalog import normalize_literacy_label
 from app.services.question_pool_quality import pool_answer_issues
 from app.services.profile_evidence import PROFILE_QUESTION_TYPES
@@ -55,6 +56,12 @@ def validate_review_items(question_type: str, items: list[dict[str, Any]], *, fi
         answer = item["answer"].strip()
         candidate_answers = [answer, *item.get("accepted_answers", [])]
         match_type = item["answer_match_type"]
+        if match_type in {"exact", "latex_exact"} and any(
+            len(candidate) > EXACT_ANSWER_MAX_LENGTH for candidate in candidate_answers
+        ):
+            raise QuestionReviewValidation(
+                f"答案项 {item['item_id']} 的精确文本或公式答案最多 {EXACT_ANSWER_MAX_LENGTH} 个字符；请按空位拆分或缩短答案"
+            )
         if any("[ASSET:" in candidate for candidate in candidate_answers):
             raise QuestionReviewValidation(
                 f"答案项 {item['item_id']} 仍引用原始图片，请改为文字、数值或 LaTeX 公式"

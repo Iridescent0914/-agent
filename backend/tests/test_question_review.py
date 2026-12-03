@@ -15,10 +15,10 @@ from app.services.question_review import QuestionReviewValidation, prepare_pool_
 
 
 def test_self_grade_failure_is_explained_in_chinese():
-    long_answer = QuestionAnswerItemInput(item_id="answer-1", answer="甲" * 129, answer_match_type="exact")
+    long_answer = QuestionAnswerItemInput(item_id="answer-1", answer="甲" * 513, answer_match_type="exact")
     with pytest.raises(QuestionReviewValidation) as caught:
         prepare_pool_review("fill_blank", [long_answer])
-    assert "标准答案按当前判分方式自检未通过" in str(caught.value)
+    assert "最多 512 个字符" in str(caught.value)
     assert "standard_answer_does_not_self_grade" not in str(caught.value)
 
 

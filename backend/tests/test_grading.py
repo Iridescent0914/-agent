@@ -46,6 +46,22 @@ def test_exact_only_applies_explicit_normalization():
     assert equivalent_but_different.is_correct is False
 
 
+@pytest.mark.parametrize("match_type", ["exact", "latex_exact"])
+def test_exact_text_and_formula_allow_up_to_512_characters(match_type):
+    for length in (149, 512):
+        answer = "甲" * length
+        result = grade_answer(answer, answer, rule(match_type), response_status="answered")
+        assert result.is_correct is True
+    too_long = "甲" * 513
+    result = grade_answer(too_long, too_long, rule(match_type), response_status="answered")
+    assert result.grade_status == "needs_review"
+
+
+def test_numeric_still_rejects_answers_longer_than_128_characters():
+    result = grade_answer("1" * 129, "1", rule("numeric"), response_status="answered")
+    assert result.grade_status == "needs_review"
+
+
 def test_latex_exact_matches_canonical_source_and_defers_other_forms():
     matched = grade_answer(
         r"\frac{1}{2}", r"\frac{1}{2}",

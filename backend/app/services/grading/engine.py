@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.services.grading.contracts import GradeResult
-from app.services.grading.normalize import NormalizationError, normalize_choice, normalize_text
+from app.services.grading.normalize import EXACT_ANSWER_MAX_LENGTH, NormalizationError, normalize_choice, normalize_text
 from app.services.grading.numeric import NumericParseError, parse_numeric
 
 
@@ -33,8 +33,8 @@ def _grade_choice(student_answer: Any, expected: Any, rule: dict[str, Any]) -> G
 
 def _grade_exact(student_answer: Any, expected: Any, rule: dict[str, Any]) -> GradeResult:
     try:
-        normalized = normalize_text(student_answer, rule)
-        normalized_expected = normalize_text(expected, rule)
+        normalized = normalize_text(student_answer, rule, max_length=EXACT_ANSWER_MAX_LENGTH)
+        normalized_expected = normalize_text(expected, rule, max_length=EXACT_ANSWER_MAX_LENGTH)
     except NormalizationError:
         return _pending("exact", "invalid_answer_type", rule)
     correct = normalized == normalized_expected
@@ -44,8 +44,8 @@ def _grade_exact(student_answer: Any, expected: Any, rule: dict[str, Any]) -> Gr
 
 def _grade_latex_exact(student_answer: Any, expected: Any, rule: dict[str, Any]) -> GradeResult:
     try:
-        normalized = normalize_text(student_answer, rule)
-        normalized_expected = normalize_text(expected, rule)
+        normalized = normalize_text(student_answer, rule, max_length=EXACT_ANSWER_MAX_LENGTH)
+        normalized_expected = normalize_text(expected, rule, max_length=EXACT_ANSWER_MAX_LENGTH)
     except NormalizationError:
         return _pending("latex_exact", "invalid_answer_type", rule)
     if normalized == normalized_expected:

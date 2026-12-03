@@ -8,6 +8,9 @@ class NormalizationError(ValueError):
     pass
 
 
+EXACT_ANSWER_MAX_LENGTH = 512
+
+
 def normalize_text(value: Any, rule: dict[str, Any], *, max_length: int = 128) -> str:
     if not isinstance(value, str):
         raise NormalizationError("answer must be text")
