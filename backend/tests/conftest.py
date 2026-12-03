@@ -1,0 +1,21 @@
+"""Keep pytest file retention jobs away from the running app's data volume.
+
+TestClient starts the application maintenance loop. Its orphan scan compares
+on-disk batch folders with the test database, so a test database must never
+share the live application's upload directories.
+"""
+
+from pathlib import Path
+import os
+import tempfile
+
+
+_test_storage = tempfile.TemporaryDirectory(prefix="math-agent-pytest-")
+_root = Path(_test_storage.name)
+for _name, _path in {
+    "WEB_ASSET_DIR": _root / "web",
+    "TEACHER_ASSET_DIR": _root / "web" / "teacher",
+    "RECOGNITION_UPLOAD_DIR": _root / "uploads" / "m6",
+    "QUESTION_IMPORT_DIR": _root / "uploads" / "question_imports",
+}.items():
+    os.environ[_name] = str(_path)
