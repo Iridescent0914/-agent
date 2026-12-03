@@ -177,6 +177,34 @@ def test_single_choice_rejects_unneeded_answer_coordinates(db):
     assert "小题号和空号请留空" in result["items"][0]["blockers"][0]["message"]
 
 
+def test_single_fill_blank_rejects_arbitrary_answer_coordinates(db):
+    batch, item, check = _case(db)
+    item.payload = {**item.payload,
+                    "content": {**item.payload["content"], "question_text": "结果是____。", "options": []},
+                    "tags": {**item.payload["tags"], "question_type": "fill_blank"},
+                    "selected_answer_id": "a1", "answer_match_status": "matched",
+                    "answers": [{"answer_id": "a1", "text": "5", "teacher_confirmed": False}]}
+    db.flush()
+    check.candidate_signature = _candidate_signature(db, batch.id, item)
+    db.flush()
+    answer = {"item_id": "answer-1", "answer": "5", "answer_match_type": "exact"}
+    assert preflight_import(db, batch.id, _request(item, route="direct_pool",
+                                                  answer_review_items=[answer]))["items"][0]["batch_eligible"]
+    for coordinate in ({"subquestion_no": 7}, {"blank_no": 3}, {"subquestion_no": 7, "blank_no": 3}):
+        result = preflight_import(db, batch.id, _request(item, route="direct_pool",
+                                                     answer_review_items=[{**answer, **coordinate}]))
+        assert "ANSWER_REVIEW_INVALID" in _codes(result)
+        assert "小题号和空号请留空" in result["items"][0]["blockers"][0]["message"]
+    two_answers = [
+        {**answer, "subquestion_no": 1, "blank_no": 1},
+        {**answer, "item_id": "answer-2", "subquestion_no": 1, "blank_no": 2},
+    ]
+    result = preflight_import(db, batch.id, _request(item, route="direct_pool",
+                                                 answer_review_items=two_answers))
+    assert "ANSWER_REVIEW_INVALID" in _codes(result)
+    assert "答案项数量与题干中的空位数量不一致" in result["items"][0]["blockers"][0]["message"]
+
+
 def test_multiple_answer_items_need_explicit_correct_coordinates_for_direct_pool(db):
     batch, item, check = _case(db)
     item.payload = {**item.payload,

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models import QuestionImportItem
 from app.schemas.question_import_s5 import S5PreflightRequest, S5PreflightSelection
-from app.services.answer_units import _expected_coordinates, _prefix_subquestion_markers
+from app.services.answer_units import _BLANK_RE, _expected_coordinates, _prefix_subquestion_markers
 from app.services.knowledge_catalog import CATALOG_PATH
 from app.services.profile_evidence import PROFILE_QUESTION_TYPES
 from app.services.question_import import active_candidate, get_batch, import_batch_expired
@@ -163,10 +163,10 @@ def _answer_issues(selection: S5PreflightSelection, item: QuestionImportItem,
     elif question_type in PROFILE_QUESTION_TYPES:
         try:
             review_items = selection.answer_review_items
-            if question_type == "choice" and len(review_items) == 1:
+            if len(review_items) == 1:
                 only_answer = review_items[0]
                 if only_answer.subquestion_no is not None or only_answer.blank_no is not None:
-                    raise QuestionReviewValidation("单道选择题的小题号和空号请留空；有多个小题时请分别添加答案项")
+                    raise QuestionReviewValidation("只有一个答案项时，小题号和空号请留空；有多个小题或空时请分别添加答案项")
             if len(review_items) > 1 and any(
                 row.subquestion_no is None or row.blank_no is None for row in review_items
             ):
@@ -187,6 +187,8 @@ def _answer_issues(selection: S5PreflightSelection, item: QuestionImportItem,
                 if len(review_items) != len(expected) or set(actual) != set(expected):
                     raise QuestionReviewValidation("答案项与题干中识别到的小题或空位不一致；请核对编号，或选择仅题目入库")
             elif len(review_items) > 1:
+                if question_type == "fill_blank" and _BLANK_RE.search(question_text):
+                    raise QuestionReviewValidation("答案项数量与题干中的空位数量不一致；请按每个空位分别填写")
                 coordinates = {(row.subquestion_no, row.blank_no) for row in review_items}
                 subquestions = {sub for sub, _ in coordinates}
                 if subquestions != set(range(1, max(subquestions) + 1)) or any(

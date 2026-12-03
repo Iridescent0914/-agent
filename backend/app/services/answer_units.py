@@ -14,7 +14,7 @@ MANUAL_QUESTION_TYPES = frozenset({"calculation", "solution"})
 
 _MARKER_RE = re.compile(r"(?<![/^_])[（(]\s*(\d{1,2})\s*[）)](?!\s*/)")
 _LINE_MARKER_TEMPLATE = r"(?m)^\s*[（(]\s*{number}\s*[）)]\s*"
-_BLANK_RE = re.compile(r"_{2,}")
+_BLANK_RE = re.compile(r"_{2,}|(?<![\^_])\{\s*\}")
 
 
 @dataclass(frozen=True)

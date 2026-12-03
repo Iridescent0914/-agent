@@ -9,8 +9,28 @@ from sqlalchemy import select
 from app.core.database import SessionLocal, get_db
 from app.main import app
 from app.models import Assignment, PaperInstance, Question, Student
+from app.schemas.questions import QuestionAnswerItemInput
 from app.services.paper_snapshots import new_item, snapshot_payload
-from app.services.question_review import QuestionReviewValidation, validate_review_items
+from app.services.question_review import QuestionReviewValidation, prepare_pool_review, validate_review_items
+
+
+def test_self_grade_failure_is_explained_in_chinese():
+    long_answer = QuestionAnswerItemInput(item_id="answer-1", answer="甲" * 129, answer_match_type="exact")
+    with pytest.raises(QuestionReviewValidation) as caught:
+        prepare_pool_review("fill_blank", [long_answer])
+    assert "标准答案按当前判分方式自检未通过" in str(caught.value)
+    assert "standard_answer_does_not_self_grade" not in str(caught.value)
+
+
+def test_four_set_answers_can_be_reviewed_as_separate_units():
+    answers = ["5, 125.73, 0.3, +5\\frac{1}{4}", "5, -1, 0, -6",
+               "-1, -6, -3\\frac{1}{2}, -0.72",
+               "125.73, 0.3, -3\\frac{1}{2}, +5\\frac{1}{4}, -0.72"]
+    items = [QuestionAnswerItemInput(item_id=f"answer-{number}", subquestion_no=1,
+                                     blank_no=number, answer=value, answer_match_type="exact")
+             for number, value in enumerate(answers, start=1)]
+    answer, _ = prepare_pool_review("fill_blank", items)
+    assert len(answer["items"]) == 4
 from app.services.seed_importer import _preserve_reviewed_answer
 
 

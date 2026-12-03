@@ -211,8 +211,11 @@ function choiceOptionKeys(item: Candidate): string {
 }
 
 function answerUnitsPayload(units: AnswerUnitDraft[]) {
-  return units.map((unit) => ({ item_id: unit.item_id, subquestion_no: unit.subquestion_no,
-    blank_no: unit.blank_no, answer: unit.answer.trim(),
+  // Let preflight report an incomplete answer as a per-question blocker instead of
+  // failing the whole request at schema validation when one draft is empty.
+  if (units.some((unit) => !unit.answer.trim())) return []
+  return units.map((unit) => ({ item_id: unit.item_id, subquestion_no: units.length === 1 ? null : unit.subquestion_no,
+    blank_no: units.length === 1 ? null : unit.blank_no, answer: unit.answer.trim(),
     accepted_answers: unit.accepted_answers.split(/[\n；;]/).map((value) => value.trim()).filter(Boolean),
     answer_match_type: unit.answer_match_type }))
 }
@@ -1697,13 +1700,13 @@ export function QuestionImportPage() {
             <Typography.Paragraph>{selectedAnswer ? '当前答案' : linkedAnswer ? '已关联但未选定的答案' : '来源答案'}：{selectedAnswer?.text || linkedAnswer?.text || '无'}</Typography.Paragraph>
             <Typography.Paragraph type="secondary">查重：{!catalog ? '尚未检查' : catalog.candidate_stale || catalog.catalog_stale ? '检查已过期' : catalog.matches.length ? catalog.matches.map((match) => `${match.kind === 'exact' ? '相同' : '相似'} ${match.original_qid}（${match.decision === 'pending' ? '待决定' : match.decision}）`).join('；') : '未发现需人工决定的匹配'}</Typography.Paragraph>
             {bulkDraft.route === 'direct_pool' && <Card size="small" title="逐题答案审核草稿">
-              <Typography.Paragraph type="secondary">单道选择题无需填写编号。多个小题或空须逐项填写小题号、空号并核对答案；未填好不能拟直接入池，请改选“仅题目入库”，后续补齐答案再审核入池。</Typography.Paragraph>
+              <Typography.Paragraph type="secondary">只有一个答案项时无需填写小题号和空号。多个小题或空须逐项添加答案项、填写编号并核对答案；未填好时可先选“仅题目入库”。</Typography.Paragraph>
               {item.payload.tags?.question_type === 'choice' && <Typography.Paragraph type="secondary">选择题按选项字母判分；本题有效选项：{choiceOptionKeys(item)}。</Typography.Paragraph>}
               {units.map((unit, index) => <Space key={unit.item_id} wrap style={{ marginBottom: 8 }}>
-                <InputNumber aria-label={`第 ${item.ordinal} 题答案项 ${index + 1} 小题号`} min={1} max={99} placeholder="小题号" value={unit.subquestion_no} disabled={item.payload.tags?.question_type === 'choice' && units.length === 1 && unit.subquestion_no === null && unit.blank_no === null}
+                <InputNumber aria-label={`第 ${item.ordinal} 题答案项 ${index + 1} 小题号`} min={1} max={99} placeholder="小题号" value={units.length === 1 ? null : unit.subquestion_no} disabled={units.length === 1}
                   onChange={(value) => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null, units: { ...current.units,
                     [id]: units.map((row) => row.item_id === unit.item_id ? { ...row, subquestion_no: value } : row) } } : current)} />
-                <InputNumber aria-label={`第 ${item.ordinal} 题答案项 ${index + 1} 空号`} min={1} max={99} placeholder="空号" value={unit.blank_no} disabled={item.payload.tags?.question_type === 'choice' && units.length === 1 && unit.subquestion_no === null && unit.blank_no === null}
+                <InputNumber aria-label={`第 ${item.ordinal} 题答案项 ${index + 1} 空号`} min={1} max={99} placeholder="空号" value={units.length === 1 ? null : unit.blank_no} disabled={units.length === 1}
                   onChange={(value) => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null, units: { ...current.units,
                     [id]: units.map((row) => row.item_id === unit.item_id ? { ...row, blank_no: value } : row) } } : current)} />
                 <Input aria-label={`第 ${item.ordinal} 题答案项 ${index + 1}`} style={{ width: 220 }} placeholder="标准答案" value={unit.answer}
@@ -1717,7 +1720,7 @@ export function QuestionImportPage() {
                   onChange={(event) => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null, units: { ...current.units,
                     [id]: units.map((row) => row.item_id === unit.item_id ? { ...row, accepted_answers: event.target.value } : row) } } : current)} />
                 <Button size="small" danger disabled={units.length === 1} onClick={() => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null,
-                  units: { ...current.units, [id]: units.filter((row) => row.item_id !== unit.item_id) } } : current)}>删除答案项</Button>
+                  units: { ...current.units, [id]: units.filter((row) => row.item_id !== unit.item_id).map((row) => units.length === 2 ? { ...row, subquestion_no: null, blank_no: null } : row) } } : current)}>删除答案项</Button>
               </Space>)}
               <Button size="small" disabled={units.length >= 50} onClick={() => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null,
                 units: { ...current.units, [id]: [...units, { ...defaultAnswerUnit(item), item_id: `answer-${crypto.randomUUID().slice(0, 8)}`, answer: '' }] } } : current)}>添加答案项</Button>
@@ -1853,13 +1856,13 @@ export function QuestionImportPage() {
           onChange={(route: 'library_only' | 'direct_pool') => setReviewDraft((current) => current ? { ...current, route, preflight: null } : current)}
           options={[{ value: 'library_only', label: '仅题目入库，答案后续审核' }, { value: 'direct_pool', label: '题目和答案拟直接入池' }]} /></Space>
         {reviewDraft.route === 'direct_pool' && <Card size="small" title="逐小题／空的答案审核">
-          <Typography.Paragraph type="secondary">请核对每项答案。单道选择题无需填写编号；多个小题或空须逐项填写小题号、空号，未填好请改选“仅题目入库”，后续补齐答案再审核入池。只有点击“确认审核意向”才会保存教师决定。</Typography.Paragraph>
+          <Typography.Paragraph type="secondary">请核对每项答案。只有一个答案项时无需填写小题号和空号；多个小题或空须逐项添加答案项并填写编号。未填好时可先选“仅题目入库”。只有点击“确认审核意向”才会保存教师决定。</Typography.Paragraph>
           {activeReviewItem.payload.tags?.question_type === 'choice' && <Typography.Paragraph type="secondary">选择题按选项字母判分；本题有效选项：{choiceOptionKeys(activeReviewItem)}。</Typography.Paragraph>}
           {reviewDraft.units.map((unit, index) => <Card key={unit.item_id} size="small" style={{ marginBottom: 8 }} title={`答案项 ${index + 1}`}
-            extra={reviewDraft.units.length > 1 && <Button size="small" danger onClick={() => setReviewDraft((current) => current ? { ...current, units: current.units.filter((row) => row.item_id !== unit.item_id), preflight: null } : current)}>删除</Button>}>
+            extra={reviewDraft.units.length > 1 && <Button size="small" danger onClick={() => setReviewDraft((current) => current ? { ...current, units: current.units.filter((row) => row.item_id !== unit.item_id).map((row) => current.units.length === 2 ? { ...row, subquestion_no: null, blank_no: null } : row), preflight: null } : current)}>删除</Button>}>
             <Space wrap>
-              <label>小题号 <InputNumber min={1} max={99} value={unit.subquestion_no} disabled={activeReviewItem.payload.tags?.question_type === 'choice' && reviewDraft.units.length === 1 && unit.subquestion_no === null && unit.blank_no === null} onChange={(value) => setReviewDraft((current) => current ? { ...current, units: current.units.map((row) => row.item_id === unit.item_id ? { ...row, subquestion_no: value } : row), preflight: null } : current)} /></label>
-              <label>空号 <InputNumber min={1} max={99} value={unit.blank_no} disabled={activeReviewItem.payload.tags?.question_type === 'choice' && reviewDraft.units.length === 1 && unit.subquestion_no === null && unit.blank_no === null} onChange={(value) => setReviewDraft((current) => current ? { ...current, units: current.units.map((row) => row.item_id === unit.item_id ? { ...row, blank_no: value } : row), preflight: null } : current)} /></label>
+              <label>小题号 <InputNumber min={1} max={99} value={reviewDraft.units.length === 1 ? null : unit.subquestion_no} disabled={reviewDraft.units.length === 1} onChange={(value) => setReviewDraft((current) => current ? { ...current, units: current.units.map((row) => row.item_id === unit.item_id ? { ...row, subquestion_no: value } : row), preflight: null } : current)} /></label>
+              <label>空号 <InputNumber min={1} max={99} value={reviewDraft.units.length === 1 ? null : unit.blank_no} disabled={reviewDraft.units.length === 1} onChange={(value) => setReviewDraft((current) => current ? { ...current, units: current.units.map((row) => row.item_id === unit.item_id ? { ...row, blank_no: value } : row), preflight: null } : current)} /></label>
               <label>判分方式 <Select style={{ width: 150 }} value={unit.answer_match_type}
                 options={answerMatchOptions(activeReviewItem.payload.tags?.question_type)}
                 onChange={(value: AnswerUnitDraft['answer_match_type']) => setReviewDraft((current) => current ? { ...current, units: current.units.map((row) => row.item_id === unit.item_id ? { ...row, answer_match_type: value } : row), preflight: null } : current)} /></label>
@@ -2008,7 +2011,7 @@ export function QuestionImportPage() {
       </div>}
       {incompleteS2UnitCount > 0 && <Alert type="info" showIcon style={{ marginBottom: 12 }}
         message={`${incompleteS2UnitCount} 个页段有未确定内容，已保留识别出的题目`}
-        description="下方列出了未确定片段，供你对照原 PDF 查看；如发现漏题，可补录。无需记录处理决定，此提示不影响题目入库或批次完成。" />}
+        description="下方列出了未确定片段，供你对照原 PDF 查看；如发现漏题，可补录。" />}
       {selectedBatch?.stage === 's2_completed' && candidates.some((item) => !hasImportLabels(item)) && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={`还有 ${candidates.filter((item) => !hasImportLabels(item)).length} 道题缺少完整入库标签，请人工打标签；所有题都有标签后才能入库。`} />}
       {selectedBatch?.stage === 's2_completed' && <Card size="small" style={{ marginBottom: 16 }}><details>
         <summary>无法匹配到题目的图片（{unmatchedImages.length}）</summary>

@@ -26,6 +26,15 @@ class QuestionReviewValidation(ValueError):
 _CHOICE_RE = re.compile(r"^[A-H]$")
 _NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 
+_POOL_ANSWER_ISSUE_MESSAGES = {
+    "invalid_answer_structure": "答案项结构不完整，请重新核对",
+    "missing_answer_units": "请填写每个答案项的标准答案",
+    "non_automatic_answer_units": "当前判分方式不能自动判分，请更换判分方式",
+    "image_in_structured_answer": "答案中仍含图片引用，请改为文字、数值或公式",
+    "placeholder_in_answer": "答案中仍含待补充内容，请核对标准答案",
+    "standard_answer_does_not_self_grade": "标准答案按当前判分方式自检未通过；请检查答案项是否过长、是否需要按空拆分，以及判分方式是否合适",
+}
+
 
 def validate_review_items(question_type: str, items: list[dict[str, Any]], *, final_answer_only: bool = False) -> None:
     if question_type not in {
@@ -165,7 +174,9 @@ def prepare_pool_review(question_type: str, items: list[QuestionAnswerItemInput]
     rules = _normalization_rules(items)
     issues = pool_answer_issues(answer, "group", rules)
     if issues:
-        raise QuestionReviewValidation("答案尚不能可靠自动判分：" + "、".join(issues))
+        raise QuestionReviewValidation("答案尚不能可靠自动判分：" + "；".join(
+            _POOL_ANSWER_ISSUE_MESSAGES.get(issue, "答案格式需核对") for issue in issues
+        ))
     return answer, rules
 
 

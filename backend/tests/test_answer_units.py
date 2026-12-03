@@ -1,8 +1,17 @@
 from app.services.answer_units import (
     ANSWER_SCHEMA_VERSION,
+    _expected_coordinates,
     is_canonical_answer_structure,
     normalize_answer_structure,
 )
+
+
+def test_empty_set_braces_are_counted_as_fill_blank_answer_slots():
+    text = "正数集合{ }；整数集合{ }；负数集合{ }；分数集合{ }。"
+    assert _expected_coordinates("fill_blank", text, grouped_answer=True) == [
+        (1, 1), (1, 2), (1, 3), (1, 4),
+    ]
+    assert _expected_coordinates("fill_blank", "求 x^{ } 的值，再填____", grouped_answer=True) == [(1, 1)]
 
 
 def normalize(question_type, text, answer, match_type="group", reference=""):
