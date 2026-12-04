@@ -5,7 +5,8 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.database import engine
@@ -324,6 +325,36 @@ def test_fill_in_line_spacing_is_exact_and_auto_skipped(db):
             for match in review["items"][0]["matches"]] == [
                 (str(formal.id), "exact", "skip_existing")]
     assert item.payload["teacher_decision"] == "skipped_duplicate"
+
+
+def test_s4_review_blocks_concurrent_catalog_writes_until_transaction_finishes(db):
+    source = db.scalar(select(Question).where(Question.archived_at.is_(None)))
+    assert source is not None
+    batch = QuestionImportBatch(
+        id=uuid.uuid4(), owner_scope="internal-demo", request_fingerprint=uuid.uuid4().hex,
+        catalog_snapshot_sha256=hashlib.sha256(CATALOG_PATH.read_bytes()).hexdigest(),
+        source_mode="questions_only", status="review_pending", stage="s2_completed", files=[],
+        checkpoint={"s3": {"global_dedupe": {"status": "completed"}}},
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    db.add(batch)
+    db.flush()
+    db.add(QuestionImportItem(
+        batch_id=batch.id, ordinal=1, revision=1, is_fake=False,
+        payload={"content": {"question_text": "并发检查用的独立题干", "options": [],
+                             "asset_ids": []}, "teacher_decision": "pending", "revision": 1},
+    ))
+    db.flush()
+
+    run_catalog_review(db, batch.id)
+    with Session(engine) as contender:
+        contender.execute(text("SET LOCAL lock_timeout = '200ms'"))
+        with pytest.raises(OperationalError) as blocked:
+            contender.execute(text(
+                "UPDATE questions SET question_text = question_text WHERE id = :id"
+            ), {"id": source.id})
+        assert blocked.value.orig.sqlstate == "55P03"
+        contender.rollback()
 
 
 def test_near_not_duplicate_reason_optional_and_formal_content_change_invalidates(db):

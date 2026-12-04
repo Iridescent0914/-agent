@@ -291,7 +291,9 @@ def read_catalog_matches(batch_id: UUID, db: Session = Depends(get_db)):
 
 @router.post("/{batch_id}/s4/review")
 def check_and_save_catalog_matches(batch_id: UUID, db: Session = Depends(get_db)):
-    return run_catalog_review(db, batch_id)
+    result = run_catalog_review(db, batch_id)
+    db.commit()
+    return result
 
 
 @router.get("/{batch_id}/s4/review")
@@ -402,6 +404,7 @@ def save_figure_text_confirmation(batch_id: UUID, item_id: UUID,
                                         expected_revision=request.expected_revision,
                                         confirmed=request.confirmed)
     run_catalog_review(db, batch_id)
+    db.commit()
     return item
 
 

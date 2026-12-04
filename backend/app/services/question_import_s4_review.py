@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -89,6 +89,10 @@ def run_catalog_review(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
     require_unexpired_import_batch(batch)
     if batch.status != "review_pending" or batch.stage != "s2_completed":
         raise ImportProblem("COMMIT_CONFLICT", "当前批次不可检查题库重复", 409)
+    # Keep the catalog stable until exact/near results and their saved decisions
+    # are committed. SHARE permits reviews of other batches but blocks catalog
+    # INSERT/UPDATE/DELETE and S6's stronger commit lock.
+    db.execute(text("LOCK TABLE questions IN SHARE MODE"))
     result = catalog_near_matches(db, batch_id)
     items = {item.id: item for item in db.scalars(select(QuestionImportItem).where(
         QuestionImportItem.batch_id == batch_id
@@ -299,7 +303,9 @@ def decide_catalog_match(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
     ).with_for_update())
     if match is None:
         raise ImportProblem("NOT_FOUND", "查重记录不存在或已被新结果替换", 404)
-    question = db.get(Question, match.question_id)
+    question = db.scalar(select(Question).where(
+        Question.id == match.question_id
+    ).with_for_update(read=True).execution_options(populate_existing=True))
     if (question is None or question.archived_at is not None
             or (match.catalog_signature is not None
                 and _catalog_signature(question) != match.catalog_signature)
