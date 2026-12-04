@@ -119,7 +119,8 @@ def test_new_near_match_blocks_commit_until_s4_decision_and_s5_reapproval(db, no
                                               Question.archived_at.is_(None)))
     assert source is not None
     values = {column.name: getattr(source, column.name) for column in Question.__table__.columns
-              if column.name not in {"id", "original_qid", "created_at", "updated_at"}}
+              if column.name not in {"id", "original_qid", "created_at", "updated_at",
+                                     "import_batch_id", "import_item_id"}}
     formal = Question(id=uuid.uuid4(), original_qid="s6-near-" + uuid.uuid4().hex, **values)
     formal.question_text = "计算以下算式的结果是多少？"
     formal.options = item.payload["content"]["options"]

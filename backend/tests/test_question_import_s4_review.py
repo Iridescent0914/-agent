@@ -36,7 +36,8 @@ def _scenario(db: Session, *, candidate_text: str, catalog_text: str):
                                              Question.archived_at.is_(None)))
     assert source is not None
     values = {column.name: getattr(source, column.name) for column in Question.__table__.columns
-              if column.name not in {"id", "original_qid", "created_at", "updated_at"}}
+              if column.name not in {"id", "original_qid", "created_at", "updated_at",
+                                     "import_batch_id", "import_item_id"}}
     question = Question(id=uuid.uuid4(), original_qid="s4-review-" + uuid.uuid4().hex, **values)
     question.question_text = catalog_text
     question.options = []
@@ -79,6 +80,37 @@ def test_shared_choice_values_do_not_make_unrelated_stems_near(db, candidate_tex
         "asset_ids": [],
     }}
     db.flush()
+
+    result = catalog_near_matches(db, batch_id)
+    assert all(match["question_id"] != str(formal.id)
+               for match in result["results"][0]["near_matches"])
+
+
+@pytest.mark.parametrize("candidate_text, catalog_text", [
+    ("如果 $|a|=2$，$|b|=3$，且 $ab>0$，那么 $a-b=$ ________.",
+     "9、如果定义运算a⊗b=(a×b，a>b，a÷b，a<b，)那么(−3)⊗2×(2⊗(−3))= ."),
+    ("计算：$\\left(\\frac{3}{4}\\right)^{2024} \\cdot "
+     "\\left(-\\frac{4}{3}\\right)^{2025} =$______",
+     "（2026·河北）计算：4-(-6)= ___．"),
+    ("计算：$\\frac{1}{4} \\div (-2^2) = $______；"
+     "$\\left(-\\frac{1}{4}\\right)^3 \\div "
+     "\\left(-\\frac{1}{2}\\right)^2 = $______；",
+     "3、计算−16÷(−2)^(3)−2^(2)×(−(1)/(2))，结果应是（ ）"),
+    ("计算：（1）$1-\\frac{1}{3}+\\frac{1}{6}-\\frac{1}{12}$；"
+     "（2）$-0.875-\\left(-1 \\frac{2}{5}\\right)+\\frac{3}{5}+1 \\frac{7}{8}$；"
+     "（3）$4\\frac{5}{6}+2\\frac{1}{7}-\\left(12\\frac{1}{7}-7\\frac{1}{6}\\right)$；"
+     "（4）$2^{2}-\\left[-(-5)-(-1)^{2}\\right] \\times \\frac{3}{4}$；"
+     "（5）$\\left(-3 \\frac{1}{3}\\right)^{2}-\\frac{4}{13} \\times(-6.5)+(-2)^{4} \\div(-6)$；"
+     "（6）$(-3)^{2}-\\left(1 \\frac{1}{2}\\right)^{3} \\times \\frac{2}{9}$；"
+     "（7）$(-1)^{1}+(-1)^{2}+(-1)^{3}+\\cdots+(-1)^{2024}$；"
+     "（8）$2^{2025} - 2^{2024} - 2^{2023} - \\cdots - 2 - 1$",
+     "8、计算：（1）(−2)^(2)−(−7)+3−2×(−(1)/(2)) "
+     "（2）−1^(4)+(1−(3)/(8))+[9−(−2)^(2)]×(−(1)/(2)) "
+     "（3）(−3(1)/(3))^(2)−(4)/(13)×(−6.5)+(−2)^(4)÷(−6) "
+     "4）(−3)^(2)−(1(1)/(2))^(3)×(2)/(9)−‖(−2)^(3)‖÷(−(2)/(3))^(3)"),
+])
+def test_shared_math_symbols_do_not_make_unrelated_questions_near(db, candidate_text, catalog_text):
+    batch_id, _, formal = _scenario(db, candidate_text=candidate_text, catalog_text=catalog_text)
 
     result = catalog_near_matches(db, batch_id)
     assert all(match["question_id"] != str(formal.id)
@@ -264,7 +296,8 @@ def test_exact_match_hides_new_and_previously_decided_near_matches(db):
 
     values = {column.name: getattr(near_question, column.name)
               for column in Question.__table__.columns
-              if column.name not in {"id", "original_qid", "created_at", "updated_at"}}
+              if column.name not in {"id", "original_qid", "created_at", "updated_at",
+                                     "import_batch_id", "import_item_id"}}
     exact_question = Question(id=uuid.uuid4(), original_qid="s4-exact-" + uuid.uuid4().hex, **values)
     exact_question.question_text = candidate_text
     exact_question.exact_fingerprint_v2 = fingerprint(catalog_content_key(candidate_text, [], []))
@@ -278,6 +311,18 @@ def test_exact_match_hides_new_and_previously_decided_near_matches(db):
     assert [(match["question_id"], match["kind"], match["decision"])
             for match in refreshed["items"][0]["matches"]] == [
                 (str(exact_question.id), "exact", "skip_existing")]
+    assert item.payload["teacher_decision"] == "skipped_duplicate"
+
+
+def test_fill_in_line_spacing_is_exact_and_auto_skipped(db):
+    candidate = "有理数混合运算顺序：先 ________，后 ________，再 ________."
+    catalog = "1、有理数混合运算顺序：先________，后________，再________."
+    batch_id, item, formal = _scenario(db, candidate_text=candidate, catalog_text=catalog)
+
+    review = run_catalog_review(db, batch_id)
+    assert [(match["question_id"], match["kind"], match["decision"])
+            for match in review["items"][0]["matches"]] == [
+                (str(formal.id), "exact", "skip_existing")]
     assert item.payload["teacher_decision"] == "skipped_duplicate"
 
 

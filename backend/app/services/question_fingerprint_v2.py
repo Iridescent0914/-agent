@@ -13,7 +13,7 @@ from app.core.config import get_settings
 from app.services.assets import _manifest_entry, _teacher_asset_filename
 
 
-VERSION = "s4-exact-v4"
+VERSION = "s4-exact-v5"
 _ASSET_MARKER = re.compile(r"\[ASSET:[^\]]+\]")
 _LEADING_NUMBER = re.compile(r"^\s*(?:第\s*\d+\s*题\s*[.．、:：]?|\d+\s*[、．]|\d+\s*\.\s*(?!\d))\s*")
 _FIGURE_CUE = re.compile(r"(?:如图|下图|图中|见图|如下图|右图|左图)")
@@ -86,6 +86,10 @@ def normalized_text(value: str, *, strip_question_number: bool = False) -> str:
     value = _MATH_DOLLARS.sub(_unbox_clear_math, value)
     value = re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[A-Za-z0-9])|"
                    r"(?<=[A-Za-z0-9])[ \t]+(?=[\u3400-\u9fff])", "", value)
+    # Spaces around a fill-in line are layout, but spaces between two separate
+    # fill-in lines must remain so that distinct blanks do not merge.
+    value = re.sub(r"(?<=[^\s_])\s+(?=_{2,})", "", value)
+    value = re.sub(r"(?<=_{2})\s+(?=[^\s_])", "", value)
     return re.sub(r"\s+", " ", value).strip()
 
 

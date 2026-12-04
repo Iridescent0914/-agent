@@ -69,6 +69,18 @@ def test_exact_fingerprint_accepts_only_safe_math_notation_variants():
     assert value("计算 1×2") != value("计算 1+2")
 
 
+def test_fill_in_line_spacing_is_layout_not_question_content():
+    candidate = ("有理数混合运算顺序：先 ________，后 ________，再 ________；"
+                 "同级运算从 ________ 到 ________；如果有括号，先算 ________，"
+                 "后算 ________，再算 ________.")
+    catalog = ("1、有理数混合运算顺序：先________，后________，再________；"
+               "同级运算从\n________到________；如果有括号，先算________，"
+               "后算________，再算________.")
+    assert fingerprint(content_key(candidate, [], [])) == fingerprint(content_key(catalog, [], []))
+    assert fingerprint(content_key("先 ________ 后 ________", [], [])) != fingerprint(
+        content_key("先 ________________ 后", [], []))
+
+
 def test_same_uploaded_question_ocr_formatting_has_one_exact_fingerprint():
     old_stem = ("（2026•遂宁）2025年11月5日，我国第一艘电磁弹射型航空母舰福建舰入列．"
                 "已知单次弹射需要释放的能量约为120兆焦耳（MJ），120MJ=120000000J．"
@@ -161,7 +173,8 @@ def test_s4_returns_all_indexed_catalog_matches_and_revisions(db):
     db.add(item)
     db.flush()
     values = {column.name: getattr(source, column.name) for column in Question.__table__.columns
-              if column.name not in {"id", "original_qid", "created_at", "updated_at"}}
+              if column.name not in {"id", "original_qid", "created_at", "updated_at",
+                                     "import_batch_id", "import_item_id"}}
     duplicate = Question(id=uuid.uuid4(), original_qid="s4-test-" + uuid.uuid4().hex, **values)
     duplicate.reference_answer_raw = "另一种答案"
     db.add(duplicate)
@@ -188,7 +201,8 @@ def test_s4_near_returns_numeric_variant_without_calling_it_exact(db, monkeypatc
                                              Question.archived_at.is_(None)))
     assert source is not None
     values = {column.name: getattr(source, column.name) for column in Question.__table__.columns
-              if column.name not in {"id", "original_qid", "created_at", "updated_at"}}
+              if column.name not in {"id", "original_qid", "created_at", "updated_at",
+                                     "import_batch_id", "import_item_id"}}
     formal = Question(id=uuid.uuid4(), original_qid="s4-near-" + uuid.uuid4().hex, **values)
     formal.question_text = "计算 1+2 米，结果是多少？"
     formal.options = []
