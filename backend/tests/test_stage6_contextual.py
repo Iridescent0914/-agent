@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from app.models import AssessmentTask
 from app.schemas.assessment import ContextualEquivalenceRequest, ContextualEquivalenceResponse
 from app.services import assessment, paper_equivalence
-from app.services.answer_context import build_context, ContextUnavailable
+from app.services.answer_context import build_context, build_automatic_context, ContextUnavailable
 from app.services.assessment_protocol import FakeEquivalenceAdapter, canonical_json, parse_response
 from app.services.equivalence_bailian import payload_for
 from tests.test_stage6_s5 import context, base_context, submit, audit_request, complete, adoption
@@ -78,6 +78,32 @@ def test_incomplete_or_ambiguous_context_blocks_instead_of_guessing(text, assets
     with pytest.raises(ContextUnavailable) as exc:
         build_context(item(text, assets), coords, "a")
     assert exc.value.code == reason
+
+
+def test_automatic_equivalence_can_compare_answers_when_stem_contains_a_figure():
+    q = item("如图[ASSET:assets/PRIVATE_FIGURE.svg]，化简________。", [{"path": "assets/PRIVATE_FIGURE.svg"}])
+    binding = build_automatic_context(q, {"answer": (1, 1)}, "answer", "9x/2-6",
+        {"answer_match_type": "latex_exact", "answer_normalization_rule": {"require_simplified_fraction": True}})
+    context = binding["answer_context"]
+    assert context["scope"] == "answer_pair" and binding["context_limitation"] == "context_incomplete"
+    assert context["question_text"].count("【本空】") == 1
+    assert '"require_simplified_fraction":true' in context["question_text"]
+    assert "PRIVATE_" not in canonical_json(context)
+
+
+def test_automatic_context_preserves_only_this_blanks_aliases_and_format_requirements():
+    q = item("（1）填写________。\n（2）化简________。")
+    reference = {"kind": "group", "items": [
+        {"item_id": "a", "answer": "PRIVATE_OTHER_ANSWER", "answer_match_type": "exact"},
+        {"item_id": "b", "answer": "9x/2-6", "answer_match_type": "latex_exact", "accepted_answers": ["4.5x-6"]}]}
+    binding = build_automatic_context(q, {"a": (1, 1), "b": (2, 1)}, "b", reference,
+        {"answer_match_type": "group", "answer_normalization_rule": {
+            "allow_fraction_decimal_equivalence": False, "latex_source_exact": True}})
+    context = binding["answer_context"]
+    assert context["scope"] == "subquestion" and "4.5x-6" in context["question_text"]
+    assert '"allow_fraction_decimal_equivalence":false' in context["question_text"]
+    assert "latex_source_exact" not in context["question_text"]
+    assert "PRIVATE_" not in canonical_json(context)
 
 
 def test_assets_in_unrelated_part_do_not_disable_text_only_context():

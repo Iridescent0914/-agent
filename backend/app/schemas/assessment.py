@@ -34,7 +34,7 @@ Verdict = Literal["equivalent", "not_equivalent", "uncertain"]
 
 
 class AnswerContext(StrictModel):
-    scope: Literal["subquestion", "question_group"]
+    scope: Literal["subquestion", "question_group", "answer_pair"]
     question_text: str = Field(min_length=1, max_length=12000)
     target_subquestion_no: int = Field(ge=1, le=1000)
     target_blank_no: int = Field(ge=1, le=1000)

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.api.routes.assessment import internal_only
 from app.core.database import get_db
-from app.schemas.assignment_grading import AssignmentGradingAction, StartAssignmentGrading
+from app.schemas.assignment_grading import AssignmentGradingAction, StartAssignmentGrading, RetryExtractionPage
 from app.services import assignment_grading as service
 
 router = APIRouter(prefix="/internal/stage6/assignments/{assignment_id}/grading", tags=["assignment-grading"],
@@ -32,3 +32,9 @@ def detail(assignment_id: UUID, run_id: UUID, db: Session = Depends(get_db)):
 def action(assignment_id: UUID, run_id: UUID, action: Literal["retry", "cancel"],
            request: AssignmentGradingAction, db: Session = Depends(get_db)):
     return service.action(db, assignment_id, run_id, action, request)
+
+
+@router.post("/runs/{run_id}/jobs/{job_id}/pages/{page_no}/retry-extraction")
+def retry_page(assignment_id: UUID, run_id: UUID, job_id: UUID, page_no: int,
+               request: RetryExtractionPage, db: Session = Depends(get_db)):
+    return service.retry_page(db, assignment_id, run_id, job_id, page_no, request)

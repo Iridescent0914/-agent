@@ -5,7 +5,7 @@ No current question table, answer values, solutions, identity or asset URLs.
 import re
 
 from app.schemas.assessment import AnswerContext
-from app.services.assessment_protocol import input_hash
+from app.services.assessment_protocol import canonical_json, input_hash
 
 CONTEXT_VERSION = "published-answer-context-v2"
 _MARKER = re.compile(r"(?<![/^_])[（(]\s*(\d{1,3})\s*[）)](?!\s*/)")
@@ -105,3 +105,46 @@ def build_context(item, coordinates, item_id):
         "context_sha256": input_hash(context),
         "source_sha256": input_hash({"question_text": source_text, "assets": snapshot.get("assets") or [],
                                       "coordinates": coordinates})}
+
+
+def build_automatic_context(item, coordinates, item_id, reference, rule):
+    """Use answer-pair comparison when a text-only stem cannot locate the blank.
+
+    The model sees the limitation explicitly. It can compare algebraic forms
+    without inventing a missing figure or rewriting either answer.
+    """
+    if isinstance(reference, dict) and reference.get("kind") == "group":
+        leaf = next(value for value in reference["items"] if value["item_id"] == item_id)
+    else:
+        leaf = {"answer_match_type": rule.get("answer_match_type")}
+    normalization = rule.get("answer_normalization_rule") or {}
+    metadata = {"latex_source_exact", "unparsed_items_use_reference_answer_raw", "answer_schema_version",
+                "item_order_matters", "partial_credit"}
+    constraints = {"answer_match_type": leaf.get("answer_match_type"),
+                   "normalization": {key: value for key, value in normalization.items() if key not in metadata}}
+    if leaf.get("accepted_answers"):
+        constraints["accepted_answers"] = leaf["accepted_answers"]
+    extra = "\n本空评分要求（写法限制只以明确配置和题干为准）：" + canonical_json(constraints)
+    if len(extra) > 2000:
+        raise ContextUnavailable("grading_constraints_too_long", "本空评分要求过长，暂不能完成模型判分")
+    try:
+        binding = build_context(item, coordinates, item_id)
+        if len(binding["answer_context"]["question_text"] + extra) > 12000:
+            raise ContextUnavailable("context_too_long", "题干超长")
+        context = {**binding["answer_context"], "question_text": binding["answer_context"]["question_text"] + extra}
+        limitation = None
+    except ContextUnavailable as exc:
+        snapshot = item.question_snapshot or {}
+        text = snapshot.get("question_text") or "（题干未提供）"
+        text = re.sub(r"\[ASSET:[^\]]*\]|<img\b[^>]*>|!\[[^\]]*\]\([^)]*\)", "（题图未提供）", text, flags=re.I)
+        text = text.replace("【本空】", "（原题占位）")[:9000]
+        sub, blank = coordinates[item_id]
+        context = {"scope": "answer_pair", "target_subquestion_no": sub, "target_blank_no": blank,
+            "question_text": f"仅比较第{sub}小题第{blank}空的标准答案和学生答案：【本空】。\n"
+                f"题干参考可能缺图或不能精确定位，请优先比较两份答案本身的数学含义：\n{text}{extra}"}
+        limitation = exc.code
+    context = AnswerContext.model_validate(context).model_dump()
+    return {"version": "automatic-answer-context-v1", "answer_context": context,
+            "context_sha256": input_hash(context), "context_limitation": limitation,
+            "source_sha256": input_hash({"question_snapshot": item.question_snapshot,
+                "coordinates": coordinates, "grading_constraints": constraints})}

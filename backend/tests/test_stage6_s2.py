@@ -91,6 +91,28 @@ def test_plus_sign_is_numeric_equality_without_model():
     assert "数值规则" in result["message"]
 
 
+@pytest.mark.parametrize("student,reference,match_type,normalization", [
+    (r"-6+\frac92x", "9x/2-6", "latex_exact", {}),
+    ("4y+2x-6", "2x+4y-6", "latex_exact", {"latex_source_exact": True}),
+    (r"\frac52", "2.5", "numeric", {}),
+    ("x=1", "1", "latex_exact", {}),
+    ("x+", "x+x", "latex_exact", {}),
+    ("2x", "x+x", "latex_exact", {"require_unit": True}),
+    ("0.5", "1/2", "latex_exact", {"allow_fraction_decimal_equivalence": False}),
+])
+def test_automatic_grading_routes_every_unresolved_answer_without_formula_allowlist(student, reference, match_type, normalization):
+    result = route(student, reference, match_type, normalization, automatic=True)
+    assert result["eligible"] and result["reason_code"] == "automatic_pending_candidate"
+    assert result["rule_result"]["is_correct"] is None
+
+
+@pytest.mark.parametrize("options,reason", [({"input_confirmed": False}, "input_unconfirmed"),
+    ({"teacher_confirmed": True}, "teacher_confirmed")])
+def test_automatic_candidate_preserves_input_and_teacher_decisions(options, reason):
+    result = route(r"-6+\frac92x", "9x/2-6", automatic=True, **options)
+    assert not result["eligible"] and result["reason_code"] == reason
+
+
 @pytest.mark.parametrize("student,expected", [("零", "0"), ("负一", "-1"), ("二分之一", "1/2"), ("一", "2")])
 def test_numeric_parser_unknown_writing_becomes_contextual_candidate_not_a_verdict(student, expected):
     result = route(student, expected, "numeric")

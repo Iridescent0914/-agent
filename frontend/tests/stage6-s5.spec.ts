@@ -10,7 +10,7 @@ const reference = { kind: 'group', items: ['相等', '负', '30'].map((answer, i
   item_id: `sub_${i + 1}.blank_1`, subquestion_no: i + 1, blank_no: 1, answer, answer_match_type: i === 2 ? 'numeric' : 'exact',
 })) }
 
-async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 'mixed' | 'context_missing' | 'adopted_mixed' | 'historical' | 'automatic' = 'real') {
+async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 'mixed' | 'context_missing' | 'adopted_mixed' | 'historical' | 'automatic' | 'automatic_pending' = 'real') {
   let started = mode === 'fake' || mode === 'uncertain' || mode === 'mixed'
   let running = false
   const seededAdoption = mode === 'adopted_mixed' || mode === 'historical' || mode === 'automatic'
@@ -28,7 +28,8 @@ async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 
     paper_status: 'published', is_active: true, can_submit: false, student_id: 'fixture', student_code: 'S001',
     student_name: '测试学生', source: 'image', submitted_at: '2026-11-20T00:00:00Z',
     summary: { total_count: 1, correct_count: adopted && !seededAdoption ? 1 : 0,
-      incorrect_count: mode === 'historical' || adopted && !seededAdoption ? 0 : 1, needs_review_count: mode === 'historical' ? 1 : 0 },
+      incorrect_count: mode === 'historical' || mode === 'automatic_pending' || adopted && !seededAdoption ? 0 : 1,
+      needs_review_count: mode === 'historical' || mode === 'automatic_pending' && !adopted ? 1 : 0 },
     answer_key_update_count: 0, items: [{ id: item, question_id: 'fixture', order_no: 3,
       question_snapshot: { question_type: 'fill_blank', question_text: '填写短答案', original_qid: 'S5-fixture' },
       answer_snapshot: fixtureReference, grading_answer_snapshot: fixtureReference, options_snapshot: null,
@@ -38,17 +39,20 @@ async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 
         id: 'attempt-fixture', paper_instance_item_id: item, order_no: 3,
         student_answer: { kind: 'group', items: answers.map((answer, i) => ({ item_id: fixtureReference.items[i].item_id, answer })) },
         normalized_answer: null, grading_details: { reason_code: 'mismatched', auto_status: 'auto_confirmed', recognition_reviewed: true,
+          ...(mode === 'automatic_pending' ? { recognition_accepted_automatically: true, recognition_reviewed: false } : {}),
           ...(adopted ? { equivalence_review: {
-            version: mode === 'automatic' ? 'stage6-contextual-auto-adoption-v1' : 'stage6-contextual-teacher-adoption-v2',
-            adoption_mode: mode === 'automatic' ? 'automatic' : 'teacher', judgment_mode: 'contextual', applied_revision_no: 2,
+            version: mode === 'automatic' || mode === 'automatic_pending' ? 'stage6-contextual-auto-adoption-v1' : 'stage6-contextual-teacher-adoption-v2',
+            adoption_mode: mode === 'automatic' || mode === 'automatic_pending' ? 'automatic' : 'teacher', judgment_mode: 'contextual', applied_revision_no: 2,
             item_ids: fixtureReference.items.slice(0, 2).map(unit => unit.item_id),
             decisions: Object.fromEntries([1, 0].map(i => [fixtureReference.items[i].item_id, {
               task_id: taskIds[i], verdict: seededAdoption && i === 1 ? 'not_equivalent' : 'equivalent',
             }])), reviewer: '测试教师', reason: '对照原图及标答核对',
           } } : {}),
         },
-        grade_status: mode === 'historical' ? 'needs_review' : adopted && mode !== 'automatic' ? 'teacher_confirmed' : 'auto_confirmed',
-        is_correct: mode === 'historical' ? null : adopted && !seededAdoption, manual_override: adopted,
+        grade_status: mode === 'automatic_pending' ? adopted ? 'auto_confirmed' : 'needs_review'
+          : mode === 'historical' ? 'needs_review' : adopted && mode !== 'automatic' ? 'teacher_confirmed' : 'auto_confirmed',
+        is_correct: mode === 'historical' || mode === 'automatic_pending' && !adopted ? null : adopted && !seededAdoption,
+        manual_override: mode === 'automatic_pending' ? false : adopted,
         revision_no: mode === 'historical' ? 3 : adopted ? 2 : 1, used_in_profile: mode !== 'historical',
         answered_at: '2026-11-20T00:00:00Z', reviewed_at: null,
       } }],
@@ -92,7 +96,7 @@ async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 
     unexpected.push(`${method} ${path}`)
     return json({ message: 'unexpected offline fixture request' }, 404)
   })
-  return { schedules, adoptions, unexpected }
+  return { schedules, adoptions, unexpected, completeModel: () => { adopted = true } }
 }
 
 async function open(page: Page) {
@@ -242,4 +246,20 @@ test('incomplete question context is explained without scheduling model tasks', 
   await expect(drawer.getByText('本空上下文包含未文本化的题图或公式', { exact: false })).toHaveCount(2)
   await expect(drawer.getByRole('button', { name: '统一发起等价判断（调用模型）' })).toBeDisabled()
   expect(observed.schedules).toEqual([])
+})
+
+test('automatic pending answers use the model and refresh results without teacher confirmation', async ({ page }) => {
+  const observed = await mock(page, 'automatic_pending')
+  await page.goto(`/paper-instances/${paper}/grading`)
+  await expect(page.getByText('由等价模型自动判断', { exact: true })).toBeVisible()
+  await expect(page.getByText('待教师复核', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '确认正确', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '确认错误', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '整卷等价判断', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '答案等价建议', exact: true })).toHaveCount(0)
+  observed.completeModel()
+  await expect(page.getByText('模型自动批改', { exact: true })).toBeVisible()
+  expect(observed.schedules).toEqual([])
+  expect(observed.adoptions).toEqual([])
+  expect(observed.unexpected).toEqual([])
 })

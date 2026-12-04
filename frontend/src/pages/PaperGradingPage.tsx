@@ -14,13 +14,19 @@ import { PaperAccuracyComparison } from '../components/PaperAccuracyComparison'
 import type { AnswerDraft, AttemptResult, AttemptRevision, SubmissionDetail, SubmissionPaperItem } from '../types/submission'
 import { answerMatchTypeLabel } from '../utils/gradingLabels'
 
+function automaticGrading(attempt: AttemptResult) {
+  return attempt.grading_details.recognition_accepted_automatically === true
+    || !!attempt.grading_details.automatic_grading_pending
+}
+
 function gradeTag(attempt: AttemptResult) {
-  if (attempt.grade_status === 'needs_review') return <Tag color="orange">待复核</Tag>
+  if (attempt.grade_status === 'needs_review') return automaticGrading(attempt)
+    ? <Tag color="processing">等价模型判分</Tag> : <Tag color="orange">待复核</Tag>
   return attempt.is_correct ? <Tag color="green">正确</Tag> : <Tag color="red">错误</Tag>
 }
 
 function gradeSource(attempt: AttemptResult) {
-  if (attempt.grade_status === 'needs_review') return '待教师复核'
+  if (attempt.grade_status === 'needs_review') return automaticGrading(attempt) ? '由等价模型自动判断' : '待教师复核'
   if (attempt.grade_status === 'auto_confirmed') {
     const review = attempt.grading_details.equivalence_review as { adoption_mode?: string } | undefined
     return review?.adoption_mode === 'automatic' ? '模型自动批改' : '规则自动确认'
@@ -56,6 +62,27 @@ export function PaperGradingPage() {
   const [correctionSaving, setCorrectionSaving] = useState(false)
   const [regrading, setRegrading] = useState(false)
   const [equivalenceEnabled, setEquivalenceEnabled] = useState(false)
+  const automaticSubmission = !!data?.items.some(item => item.attempt && automaticGrading(item.attempt))
+  const modelPending = !!data?.items.some(item => item.attempt?.grade_status === 'needs_review' && automaticGrading(item.attempt))
+  useEffect(() => {
+    if (!modelPending || !paperInstanceId) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    let reads = 0, failures = 0
+    const poll = async () => {
+      try {
+        const value = await apiGet<SubmissionDetail>(`/paper-instances/${paperInstanceId}/submission`, controller.signal)
+        if (controller.signal.aborted) return
+        setData(value); failures = 0
+        if (++reads >= 20 || !value.items.some(item => item.attempt?.grade_status === 'needs_review' && automaticGrading(item.attempt))) return
+      } catch {
+        if (controller.signal.aborted || ++failures >= 3) return
+      }
+      timer = setTimeout(poll, 3000)
+    }
+    timer = setTimeout(poll, 3000)
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [modelPending, paperInstanceId])
   useEffect(() => {
     const controller = new AbortController()
     apiGet<{ enabled: boolean }>('/internal/stage6/status', controller.signal)
@@ -235,7 +262,7 @@ export function PaperGradingPage() {
     {error && <Alert type="error" showIcon message="操作失败" description={error} action={<Button onClick={load}>刷新</Button>} />}
     {data && <><div className="student-heading"><div><Typography.Title level={2}>{data.student_code} · {data.student_name}</Typography.Title><Typography.Text type="secondary">{data.assignment_title} · v{data.version_no} · {data.instance_code}</Typography.Text></div><Space wrap>{data.can_submit && <Button type="primary" loading={loading} onClick={submit}>提交并自动判分</Button>}{data.submission_id && data.answer_key_update_count > 0 && <Button type="primary" danger loading={regrading} onClick={regrade}>重新评分（{data.answer_key_update_count} 题）</Button>}</Space></div>
       {equivalenceEnabled && <Button><Link to={`/paper-instances/${paperInstanceId}/recognize`}>管理答题页照片</Link></Button>}
-      {equivalenceEnabled && data.submission_id && <PaperEquivalenceReview data={data} onAdopted={setData} />}
+      {equivalenceEnabled && data.submission_id && !automaticSubmission && <PaperEquivalenceReview data={data} onAdopted={setData} />}
       {!data.is_active && <Alert type="warning" showIcon message="历史失效版本" description={data.submission_id ? '已有提交仍可查看和复核，但不能创建新提交。' : '该版本不能创建新提交。'} />}
       {data.answer_key_update_count > 0 && <Alert type="warning" showIcon message="题库标准答案已重新发布" description="当前结果仍按原评分标准保留。请点击“重新评分”，确认后系统才会追加修订并更新画像。" />}
       {data.source === 'image' && data.recognition_image_url && <Card title="答题区原图"><div className="recognition-source-grid"><Image src={apiUrl(data.recognition_image_url)} /><Descriptions size="small" column={1}><Descriptions.Item label="来源">图片识别，教师确认前不进入画像</Descriptions.Item><Descriptions.Item label="模型">{data.recognition_provider} · {data.recognition_model}</Descriptions.Item><Descriptions.Item label="提示版本">{data.recognition_prompt_version}</Descriptions.Item></Descriptions></div></Card>}
@@ -245,10 +272,10 @@ export function PaperGradingPage() {
           <Typography.Paragraph>答题页 {p.page_no} · {p.provider} · {p.model}</Typography.Paragraph>
           {p.image_url ? <Image width={200} src={apiUrl(p.image_url)} alt={`答题页 ${p.page_no} 提交原图`} /> : <Tag>原图已按保留策略清理</Tag>}
         </div>)}</Space></Image.PreviewGroup>
-        <Button><Link to={`/paper-instances/${paperInstanceId}/recognize`}>查看整卷核对记录</Link></Button>
+        <Button><Link to={`/paper-instances/${paperInstanceId}/recognize`}>查看答题卡记录</Link></Button>
       </Space></Card>}
       {data.source === 'image' && !data.recognition_image_url && !data.answer_transcription && <Alert type="info" showIcon message="答题原图已清理" description="识别结果、教师修订和评分证据仍保留；原图已按保留策略删除。" />}
-      {data.submission_id && <Card><Space size="large" wrap><Statistic title="题目" value={data.summary.total_count} /><Statistic title="正确" value={data.summary.correct_count} valueStyle={{ color: '#389e0d' }} /><Statistic title="错误" value={data.summary.incorrect_count} valueStyle={{ color: '#cf1322' }} /><Statistic title="待复核" value={data.summary.needs_review_count} valueStyle={{ color: '#d46b08' }} />{data.recognition_run_id && data.summary.needs_review_count > 0 && <Button type="primary" loading={loading} onClick={confirmAllRecognition}>批量确认清晰抄读项</Button>}<Button><Link to={`/students/${data.student_id}`}>查看最新画像</Link></Button></Space></Card>}
+      {data.submission_id && <Card><Space size="large" wrap><Statistic title="题目" value={data.summary.total_count} /><Statistic title="正确" value={data.summary.correct_count} valueStyle={{ color: '#389e0d' }} /><Statistic title="错误" value={data.summary.incorrect_count} valueStyle={{ color: '#cf1322' }} /><Statistic title={data.items.some(item => item.attempt && automaticGrading(item.attempt)) ? '等价模型判分' : '待复核'} value={data.summary.needs_review_count} valueStyle={{ color: '#d46b08' }} />{data.recognition_run_id && data.summary.needs_review_count > 0 && <Button type="primary" loading={loading} onClick={confirmAllRecognition}>批量确认清晰抄读项</Button>}<Button><Link to={`/students/${data.student_id}`}>查看最新画像</Link></Button></Space></Card>}
       <PaperAccuracyComparison data={data} />
       {data.items.map((item) => <Card key={item.id} title={`第 ${item.order_no} 题 · ${item.question_snapshot.original_qid ?? ''}`} extra={item.attempt && gradeTag(item.attempt)}>
         <Space wrap><Tag>{item.question_snapshot.question_type === 'choice' ? '选择题' : item.question_snapshot.question_type === 'true_false' ? '判断题' : '填空题'}</Tag><Tag>{item.knowledge_point_snapshot.name}</Tag><Tag>规则：{answerMatchTypeLabel(item.grading_answer_rule_snapshot.answer_match_type)}</Tag>{item.answer_key_update_available && <Tag color="orange">标准答案待更新</Tag>}</Space>
@@ -269,7 +296,7 @@ export function PaperGradingPage() {
           </Descriptions>
           <Input.TextArea value={reasons[item.attempt.id] ?? ''} onChange={(event) => setReasons((current) => ({ ...current, [item.attempt!.id]: event.target.value }))} placeholder="复核或改判原因（至少 2 个字）" rows={2} />
           <Space wrap>
-            {item.attempt.grade_status === 'needs_review' && (data.recognition_run_id && !item.attempt.grading_details.recognition_reviewed ? <>
+            {item.attempt.grade_status === 'needs_review' && !automaticGrading(item.attempt) && (data.recognition_run_id && !item.attempt.grading_details.recognition_reviewed ? <>
               {['readable', 'blank'].includes(item.attempt.recognition_status ?? '') && <Button type="primary" icon={<CheckOutlined />} onClick={() => confirmRecognition(item.attempt!)}>确认抄读并规则判分</Button>}
               {!['readable', 'blank'].includes(item.attempt.recognition_status ?? '') && <Tag color="orange">请对照原图修正答案</Tag>}
             </> : <><Button type="primary" icon={<CheckOutlined />} onClick={() => review(item.attempt!, 'confirm', true)}>确认正确</Button><Button danger icon={<CloseOutlined />} onClick={() => review(item.attempt!, 'confirm', false)}>确认错误</Button></>)}
@@ -290,7 +317,8 @@ export function PaperGradingPage() {
             <Button icon={<HistoryOutlined />} onClick={() => showHistory(item.attempt!)}>修订历史</Button>
           </Space>
         </Space>}
-        {equivalenceEnabled && <EquivalenceReview item={item} draft={drafts[item.id]} active={data.is_active} />}
+        {equivalenceEnabled && !(item.attempt && automaticGrading(item.attempt))
+          && <EquivalenceReview item={item} draft={drafts[item.id]} active={data.is_active} />}
       </Card>)}
     </>}
     <Drawer title="判分修订历史" width={720} open={revisions !== null} onClose={() => setRevisions(null)}>

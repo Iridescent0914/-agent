@@ -14,7 +14,7 @@ from app.schemas.assessment import ContextualEquivalenceRequest, ContextualEquiv
 from app.services.assessment_protocol import FAKE_MODEL, PROMPT_VERSION, canonical_json
 
 
-REAL_PROMPT_VERSION = "stage6-contextual-bailian-v2"
+REAL_PROMPT_VERSION = "stage6-contextual-bailian-v3"
 # Beijing short-context list prices checked 2026-11-18; estimates, not invoices.
 PRICES = {
     "qwen3.7-flash": ("0.2", "0.8"),
@@ -27,6 +27,8 @@ equivalent表示在已给题干中本空可接受，reason_code为contextual_mat
 允许不改变数学含义的口语表达和自然语法成分增减。对于“较大/大”“较小/小的”应使用相同标准：题干已明确比较对象和取大/取小关系、意思不变时可接受，不得仅因少了“较”或多了“的”就拒绝；题干未明确比较关系时不得自行假定语境。
 对称示例：题干“从两个数中选择一个，用词语描述所选的数：【本空】”，标答“较大”、学生“大”可接受；相同句式标答“较小”、学生“小的”也可接受。这不是无条件同义词表，实际任务必须依据实际题干。
 不得忽略改变正负、严格/非严格大小关系、数量、单位、顺序、定义域或最简形式的限定。“负/非正”“大于/大于等于”不能仅因词语相近就判断等价。
+对于代数式、分式，直接判断数学等价，不要求项顺序、系数位置或LaTeX写法相同。LaTeX的\\frac92x表示(9/2)x，-6+\\frac92x与9x/2-6等价；分数、小数、项交换或展开形式在数学含义及明确写法要求相同时可接受，不要把这些排版差异返回为无法解析。
+当answer_context.scope为answer_pair，题干参考可能缺图或定位不完整。此时优先比较标准答案和学生答案本身；可独立确定的代数等价不因缺图而返回uncertain。仍须遵守本空明确评分要求；若结论确实依赖缺失条件或题图则返回uncertain，不能猜测。
 题干条件不足、依赖未提供的图或公式、无法解析或标答疑似矛盾时返回uncertain，分别使用context_required、context_incomplete、unparseable_answer或reference_issue；超出任务范围使用unsupported_answer。不得自行修正标答。
 仅输出规定JSON，原样回传request_id，schema_version为stage6-equivalence-response-v2。
 explanation用简短中文说明本空的实际题干依据，建议不超过120字，不输出隐藏推理过程。"""

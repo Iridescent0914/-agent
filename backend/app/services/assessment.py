@@ -26,7 +26,7 @@ from app.services.submission_workflow import _grading_reference, _initial_gradin
 from app.services.equivalence_candidates import classify_unit
 from app.services.recognition_acceptance import recognition_accepted
 from app.services.equivalence_bailian import configuration
-from app.services.answer_context import build_context, ContextUnavailable
+from app.services.answer_context import build_context, build_automatic_context, ContextUnavailable
 
 
 class AssessmentProblem(Exception):
@@ -130,15 +130,18 @@ def create_task(db: Session, request: CreateAssessmentTask, *, rerun_of=None, re
     submission = db.get(Submission, attempt.submission_id) if attempt else None
     image_input = submission is not None and submission.source == "image"
     confirmed = not image_input or recognition_accepted(attempt.grading_details)
+    automatic = bool(attempt and confirmed and (attempt.grading_details or {}).get("recognition_accepted_automatically"))
     candidate = classify_unit(
         question_type=question_type, reference=reference, rule=rule, item_id=request.item_id,
         student_answer=student_answer, input_confirmed=confirmed,
         teacher_confirmed=attempt is not None and attempt.grade_status == "teacher_confirmed",
+        automatic=automatic,
     )
     context_binding = None
     if candidate["eligible"]:
         try:
-            context_binding = build_context(item, coordinates, request.item_id)
+            context_binding = (build_automatic_context(item, coordinates, request.item_id, reference, rule)
+                if automatic else build_context(item, coordinates, request.item_id))
         except ContextUnavailable as exc:
             candidate.update(eligible=False, reason_code=exc.code, message=str(exc))
     if preview_only:
@@ -261,7 +264,11 @@ def binding_error(db, task):
     try:
         if json.loads(canonical_json(_units(item.answer_snapshot, item.question_snapshot.get("question_type")))) != frozen["published_structure"]:
             return "REFERENCE_STRUCTURE_CHANGED"
-        context = build_context(item, _units(item.answer_snapshot, item.question_snapshot.get("question_type")), frozen["item_id"])
+        coordinates = _units(item.answer_snapshot, item.question_snapshot.get("question_type"))
+        context = (build_automatic_context(item, coordinates, frozen["item_id"],
+            frozen["reference_answer"], frozen["reference_rule"])
+            if (frozen.get("context_binding") or {}).get("version") == "automatic-answer-context-v1"
+            else build_context(item, coordinates, frozen["item_id"]))
         if (context != frozen.get("context_binding")
                 or task.request_payload.get("schema_version") != "stage6-equivalence-request-v2"
                 or task.request_payload.get("answer_context") != context["answer_context"]):
