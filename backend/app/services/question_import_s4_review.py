@@ -125,9 +125,10 @@ def run_catalog_review(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
         db.add(check)
         db.flush()
         exact_rows = [("exact", row) for row in exact_by_item[item_id]["matches"]]
-        near_rows = [("nearby", row) for row in near_by_item[item_id]["near_matches"]]
+        near_rows = ([] if exact_rows else
+                     [("nearby", row) for row in near_by_item[item_id]["near_matches"]])
         current_ids = {uuid.UUID(row["question_id"]) for _, row in [*exact_rows, *near_rows]}
-        if old is not None and old.candidate_signature == signature:
+        if not exact_rows and old is not None and old.candidate_signature == signature:
             for old_match in prior_matches.get(old.id, {}).values():
                 question = questions.get(old_match.question_id)
                 if (old_match.kind != "nearby" or old_match.decision == "pending"

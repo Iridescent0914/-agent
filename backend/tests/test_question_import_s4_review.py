@@ -249,6 +249,38 @@ def test_exact_decision_is_saved_and_content_change_invalidates_it(db):
     assert item.payload["teacher_decision"] == "pending"
 
 
+def test_exact_match_hides_new_and_previously_decided_near_matches(db):
+    candidate_text = "计算 1+3 米，结果是多少？"
+    batch_id, item, near_question = _scenario(
+        db, candidate_text=candidate_text,
+        catalog_text="计算 1+2 米，结果是多少？",
+    )
+    first = run_catalog_review(db, batch_id)
+    near_match = next(row for row in first["items"][0]["matches"]
+                      if row["question_id"] == str(near_question.id))
+    assert near_match["kind"] == "nearby"
+    decide_catalog_match(db, batch_id, item.id, uuid.UUID(near_match["id"]),
+                         expected_revision=item.revision, decision="not_duplicate", reason=None)
+
+    values = {column.name: getattr(near_question, column.name)
+              for column in Question.__table__.columns
+              if column.name not in {"id", "original_qid", "created_at", "updated_at"}}
+    exact_question = Question(id=uuid.uuid4(), original_qid="s4-exact-" + uuid.uuid4().hex, **values)
+    exact_question.question_text = candidate_text
+    exact_question.exact_fingerprint_v2 = fingerprint(catalog_content_key(candidate_text, [], []))
+    db.add(exact_question)
+    db.flush()
+
+    lookup = catalog_near_matches(db, batch_id)
+    assert lookup["results"][0]["near_matches"] == []
+    assert lookup["results"][0]["query_ms"] == 0
+    refreshed = run_catalog_review(db, batch_id)
+    assert [(match["question_id"], match["kind"], match["decision"])
+            for match in refreshed["items"][0]["matches"]] == [
+                (str(exact_question.id), "exact", "skip_existing")]
+    assert item.payload["teacher_decision"] == "skipped_duplicate"
+
+
 def test_near_not_duplicate_reason_optional_and_formal_content_change_invalidates(db):
     batch_id, item, question = _scenario(db, candidate_text="计算 1+3 米，结果是多少？",
                                          catalog_text="计算 1+2 米，结果是多少？")

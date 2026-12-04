@@ -19,7 +19,7 @@ from app.services.question_import import active_candidate
 from app.services.question_import_s4_exact import _candidate_key, exact_catalog_matches
 
 
-VERSION = "s4-near-v8"
+VERSION = "s4-near-v9"
 RECALL_LIMIT = 32
 DISPLAY_LIMIT = 6
 NEAR_REVIEW_MIN_SIMILARITY = 0.30
@@ -122,6 +122,10 @@ def catalog_near_matches(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
     formal_keys: dict[uuid.UUID, dict[str, Any] | None] = {}
     for item_id, exact_row in exact_by_item.items():
         item = items[item_id]
+        if exact_row["matches"]:
+            results.append({"item_id": item_id, "revision": item.revision,
+                            "near_matches": [], "query_ms": 0})
+            continue
         payload = item.payload or {}
         content = payload.get("content") or {}
         query_text = _search_text(content.get("question_text") or "", content.get("options"))
