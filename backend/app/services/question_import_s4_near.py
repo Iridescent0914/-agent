@@ -19,7 +19,7 @@ from app.services.question_import import active_candidate
 from app.services.question_import_s4_exact import _candidate_key, exact_catalog_matches
 
 
-VERSION = "s4-near-v7"
+VERSION = "s4-near-v8"
 RECALL_LIMIT = 32
 DISPLAY_LIMIT = 6
 NEAR_REVIEW_MIN_SIMILARITY = 0.30

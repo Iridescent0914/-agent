@@ -162,8 +162,9 @@ def run_catalog_review(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
                              or (catalog_signature is None and old_match.catalog_signature is None
                                  and (old_match.evidence or {}).get("manual_signature")
                                  == _catalog_snapshot_signature(question))))
-            decision = old_match.decision if preserve else "pending"
+            decision = "skip_existing" if kind == "exact" else (old_match.decision if preserve else "pending")
             preserved_skip |= decision == "skip_existing"
+            preserved_decision = preserve and old_match.decision == decision
             evidence = {"differences": row.get("differences") or [],
                         "image_relation": row.get("image_relation"),
                         "answer_text_differs": row.get("answer_text_differs")}
@@ -176,11 +177,18 @@ def run_catalog_review(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
                 catalog_signature=catalog_signature, kind=kind,
                 similarity=1.0 if kind == "exact" else row["trigram_similarity"],
                 evidence=evidence, decision=decision,
-                reason=old_match.reason if preserve else None,
-                decided_at=old_match.decided_at if preserve else None,
-                decision_scope=old_match.decision_scope if preserve else None,
+                reason=old_match.reason if preserved_decision else None,
+                decided_at=(old_match.decided_at if preserved_decision else
+                            datetime.now(timezone.utc) if kind == "exact" else None),
+                decision_scope=(old_match.decision_scope if preserved_decision else
+                                "system_exact" if kind == "exact" else None),
             ))
-        if (item.payload or {}).get("teacher_decision") == "skipped_duplicate" and not preserved_skip:
+        current_decision = (item.payload or {}).get("teacher_decision")
+        if preserved_skip and current_decision != "skipped_duplicate":
+            item.revision += 1
+            item.payload = {**item.payload, "teacher_decision": "skipped_duplicate", "revision": item.revision}
+            check.candidate_revision = item.revision
+        elif not preserved_skip and current_decision == "skipped_duplicate":
             item.revision += 1
             item.payload = {**item.payload, "teacher_decision": "pending", "revision": item.revision}
             check.candidate_revision = item.revision
@@ -301,8 +309,8 @@ def decide_catalog_match(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
         raise ImportProblem("CATALOG_CHANGED", "正式题已变化，请重新检查", 409)
     if decision not in {"pending", "skip_existing", *NON_DUPLICATE_DECISIONS}:
         raise ImportProblem("INVALID_CANDIDATE", "查重决定无效")
-    if match.kind == "exact" and decision in NON_DUPLICATE_DECISIONS:
-        raise ImportProblem("EXACT_DUPLICATE", "精确重复题只能跳过或保持待决定", 409)
+    if match.kind == "exact" and decision != "skip_existing":
+        raise ImportProblem("EXACT_DUPLICATE", "相同题已自动按题库已有题跳过，不能撤销或改判", 409)
     reason = reason.strip() if isinstance(reason, str) else None
     reason = reason or None
     if reason and len(reason) > 500:

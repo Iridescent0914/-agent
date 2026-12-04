@@ -76,6 +76,14 @@ def test_new_catalog_exact_match_blocks_after_s5_approval(db):
     assert "EXACT_DUPLICATE" in _codes(result["items"][0])
     assert result["summary"]["blocked"] == 1
 
+    run_catalog_review(db, batch.id)
+    assert item.payload["teacher_decision"] == "skipped_duplicate"
+    assert not next(row for row in read_item_reviews(db, batch.id)["items"]
+                    if row["item_id"] == str(item.id))["valid"]
+    refreshed = preflight_commit(db, batch.id, S6PreflightRequest(items=[
+        _selection(item, saved["question_event_id"])]))
+    assert "EXACT_DUPLICATE" in _codes(refreshed["items"][0])
+
 
 def test_expired_batch_without_images_cannot_commit_or_complete(db):
     batch, item, _ = _case(db)

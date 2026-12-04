@@ -22,11 +22,13 @@ from app.services.question_import import ImportProblem, update_candidate
 from app.services.question_import_s3_review import list_review_issues
 from app.services.question_import_figure_review import figure_text_confirmed
 from app.services.knowledge_catalog import CATALOG_PATH
-from app.services.question_fingerprint_v2 import VERSION as EXACT_VERSION
+from app.services.question_fingerprint_v2 import VERSION as EXACT_VERSION, fingerprint
 from app.services.question_import_s3_labels import _allowed_kps
+from app.services.question_import_s4_exact import _candidate_key
 from app.services.question_import_s4_near import VERSION as NEAR_VERSION
 from app.services.question_import_s4_review import (
     _candidate_signature, _catalog_signature, _catalog_snapshot_signature, read_catalog_review,
+    run_catalog_review,
 )
 from app.services.question_import_s5_preflight import import_review_summary, preflight_import
 from app.services.question_import_s5_review import (
@@ -323,6 +325,26 @@ def test_missing_key_figure_and_pending_near_match_block_confirmation(db):
     result = preflight_import(db, batch.id, _request(item))
     assert {"ASSET_UNASSIGNED", "DUPLICATE_DECISION_REQUIRED"} <= _codes(result)
     assert result["items"][0]["batch_eligible"] is False
+
+
+def test_exact_catalog_match_skips_candidate_without_teacher_action(db):
+    batch, item, _ = _case(db)
+    formal = db.scalar(select(Question).where(Question.has_image.is_(False),
+                                              Question.archived_at.is_(None)))
+    assert formal is not None
+    formal.question_text = item.payload["content"]["question_text"]
+    formal.options = item.payload["content"]["options"]
+    formal.assets = []
+    formal.has_image = False
+    formal.exact_fingerprint_v2 = fingerprint(_candidate_key(db, batch.id, item))
+    db.flush()
+
+    result = run_catalog_review(db, batch.id)
+    exact = next(match for match in result["items"][0]["matches"] if match["kind"] == "exact")
+    assert exact["decision"] == "skip_existing"
+    assert item.payload["teacher_decision"] == "skipped_duplicate"
+    assert "SKIPPED_DUPLICATE" in _codes(preflight_import(db, batch.id, _request(item)))
+    assert import_review_summary(db, batch.id)["counts"]["skipped_duplicate"] == 1
 
 
 def test_teacher_can_confirm_transcribed_table_and_content_edit_invalidates_it(db):

@@ -211,13 +211,16 @@ def test_exact_decision_is_saved_and_content_change_invalidates_it(db):
     review = run_catalog_review(db, batch_id)
     row = review["items"][0]
     match = next(value for value in row["matches"] if value["question_id"] == str(question.id))
-    assert match["kind"] == "exact" and match["decision"] == "pending"
+    assert match["kind"] == "exact" and match["decision"] == "skip_existing"
+    assert item.payload["teacher_decision"] == "skipped_duplicate"
+    assert item.revision == 2 and row["current_revision"] == 2
     assert not row["candidate_stale"] and not row["catalog_stale"]
 
-    with pytest.raises(ImportProblem) as invalid:
-        decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
-                             expected_revision=item.revision, decision="not_duplicate", reason="不同")
-    assert invalid.value.code == "EXACT_DUPLICATE"
+    for decision in ("not_duplicate", "pending"):
+        with pytest.raises(ImportProblem) as invalid:
+            decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
+                                 expected_revision=item.revision, decision=decision, reason="不同")
+        assert invalid.value.code == "EXACT_DUPLICATE"
 
     saved = decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
                                  expected_revision=item.revision, decision="skip_existing", reason=None)
@@ -229,6 +232,7 @@ def test_exact_decision_is_saved_and_content_change_invalidates_it(db):
     assert bypass.value.code == "INVALID_CANDIDATE"
     again = run_catalog_review(db, batch_id)
     assert again["items"][0]["matches"][0]["decision"] == "skip_existing"
+    assert item.revision == 2
 
     item.payload = {**item.payload, "content": {"question_text": "计算 1+3 米，结果是多少？",
                                                  "options": [], "asset_ids": []}}

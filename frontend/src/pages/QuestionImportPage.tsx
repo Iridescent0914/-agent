@@ -1459,7 +1459,7 @@ export function QuestionImportPage() {
         {catalogStale && <Typography.Text type="warning">候选题或正式题内容已变化，查重决定暂不可用；请重新检查题库重复。</Typography.Text>}
         <div><Tag color={catalogRow.matches.some((match) => match.kind === 'exact') ? 'warning' : 'default'}>
           相同题 {catalogRow.matches.filter((match) => match.kind === 'exact').length} 道
-        </Tag><Typography.Text type="secondary">可能相似的题 {catalogRow.matches.filter((match) => match.kind === 'nearby').length} 道</Typography.Text></div>
+        </Tag><Typography.Text type="secondary">可能相似的题 {catalogRow.matches.filter((match) => match.kind === 'nearby').length} 道；相同题自动按题库已有题跳过</Typography.Text></div>
         {!catalogStale && catalogRow.matches.length === 0 && catalogRow.near_review_min_similarity != null &&
           <Typography.Text type="secondary">这次没有找出需要核对的题，可以按新题继续审核。如果题目主要靠图片表达，或题干文字很少，请人工再核对。</Typography.Text>}
         {catalogRow.matches.length > 0 && <details>
@@ -1468,7 +1468,7 @@ export function QuestionImportPage() {
             <Space wrap><Typography.Text strong>题库编号 {match.original_qid}</Typography.Text>
               {match.question_id && <a href={`/questions/${match.question_id}`} target="_blank" rel="noopener noreferrer">打开正式题详情核对</a>}
               <Tag color={match.kind === 'exact' ? 'warning' : 'blue'}>{match.kind === 'exact' ? '相同题' : '可能相似'}</Tag>
-              <Tag color={match.decision === 'pending' ? 'default' : 'green'}>{match.decision === 'skip_existing' ? '题库已有此题，不再入库' : isNotDuplicateDecision(match.decision) ? '已确认不是重复题' : '待决定'}</Tag>
+              <Tag color={match.decision === 'pending' ? 'default' : 'green'}>{match.decision === 'skip_existing' ? '题库已有此题，不再入库' : isNotDuplicateDecision(match.decision) ? '已确认不是重复题' : match.kind === 'exact' ? '请重新检查题库重复' : '待决定'}</Tag>
               {(match.catalog_stale || match.catalog_unverifiable) && <Tag color="warning">{match.catalog_stale ? '正式题内容已变化' : '正式题内容无法自动核验，请人工核对'}</Tag>}
             </Space>
             {match.question_text && <div><Typography.Text>题干：{match.question_text.replace(/\[ASSET:[^\]]+\]/g, '[题图]').slice(0, 300)}</Typography.Text></div>}
@@ -1478,9 +1478,9 @@ export function QuestionImportPage() {
             {!!match.evidence.differences?.length && <div><Typography.Text type="warning">差异：{match.evidence.differences.join('；')}</Typography.Text></div>}
             {match.kind === 'nearby' && <div><Typography.Text type="secondary">题图：{match.evidence.image_relation || '未比较'}；题干文字相近度 {Math.round((match.similarity || 0) * 100)}%（仅作筛选和排序参考，不是重复概率）</Typography.Text></div>}
             {match.reason && <div><Typography.Text type="secondary">判断理由：{match.reason}</Typography.Text></div>}
-            {canEditCandidates && !catalogStale && <Space wrap style={{ marginTop: 8 }}>
+            {canEditCandidates && !catalogStale && match.kind === 'nearby' && <Space wrap style={{ marginTop: 8 }}>
               {match.decision !== 'skip_existing' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'skip_existing')}>题库已有此题，不再入库</Button>}
-              {match.kind === 'nearby' && !isNotDuplicateDecision(match.decision) && <Button size="small" onClick={() => openCatalogDecision(item, match, 'not_duplicate')}>不是重复题，继续审核</Button>}
+              {!isNotDuplicateDecision(match.decision) && <Button size="small" onClick={() => openCatalogDecision(item, match, 'not_duplicate')}>不是重复题，继续审核</Button>}
               {match.decision !== 'pending' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'pending')}>撤销决定</Button>}
             </Space>}
           </Card>)}
