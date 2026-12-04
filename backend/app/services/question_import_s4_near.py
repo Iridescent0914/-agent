@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 import uuid
+from collections import Counter
 from typing import Any
 
 from sqlalchemy import Integer, String, column, func, literal_column, select, values
@@ -18,11 +19,16 @@ from app.services.question_import import active_candidate
 from app.services.question_import_s4_exact import _candidate_key, exact_catalog_matches
 
 
-VERSION = "s4-near-v5"
+VERSION = "s4-near-v7"
 RECALL_LIMIT = 32
 DISPLAY_LIMIT = 6
 NEAR_REVIEW_MIN_SIMILARITY = 0.30
+COMPOSITE_CONTENT_MIN_SIMILARITY = 0.10
+COMPOSITE_STRUCTURE_MIN_SIMILARITY = 0.65
 _NUMBER = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?(?:\^[-+]?\d+)?")
+_SUBQUESTION_NUMBER = re.compile(r"(?:^|[\s:：;；])\(\s*\d{1,2}\s*\)")
+_MATH_PUNCTUATION = re.compile(r"[\s()\[\]{}（）【】、，。；;：:．.,$\\]")
+_LATEX_COMMAND = re.compile(r"\\[A-Za-z]+\b")
 _OPTION_START = re.compile(r"(?:^|\s)(?:\(\s*A\s*\)|A[.．、:：])(?=\s*\S)", re.IGNORECASE)
 _SEARCH_EXPRESSION = literal_column("(questions.question_text || ' ' || coalesce(questions.options::text, ''))")
 
@@ -40,6 +46,34 @@ def _stem_text(question_text: str, options: Any) -> str:
         if embedded_options:
             stem = stem[:embedded_options.start()].strip()
     return stem
+
+
+def _calculation_content(stem: str) -> str | None:
+    """Keep operands and operators while removing shared exercise formatting."""
+    content = re.sub(r"\\(?:dfrac|tfrac|frac)\b", "/", stem)
+    content = re.sub(r"\\(?:times|cdot)\b", "×", content)
+    content = re.sub(r"\\div\b", "÷", content)
+    content = _LATEX_COMMAND.sub("", content)
+    content = _MATH_PUNCTUATION.sub("", content)
+    return content if len(content) >= 10 else None
+
+
+def _has_subquestions(stem: str) -> bool:
+    return len(_SUBQUESTION_NUMBER.findall(stem)) >= 2
+
+
+def _shared_fourgram_similarity(left: str, right: str) -> float:
+    """Multiset Dice score; shared punctuation alone cannot raise this score."""
+    left_grams = Counter(left[index:index + 4] for index in range(len(left) - 3))
+    right_grams = Counter(right[index:index + 4] for index in range(len(right) - 3))
+    shared = sum((left_grams & right_grams).values())
+    return 2 * shared / (sum(left_grams.values()) + sum(right_grams.values()))
+
+
+def _shared_calculation_structure(left: str, right: str) -> float:
+    left = re.sub(r"\d+", "#", left)
+    right = re.sub(r"\d+", "#", right)
+    return _shared_fourgram_similarity(left, right)
 
 
 def _differences(candidate: dict[str, Any], question: Question,
@@ -92,6 +126,8 @@ def catalog_near_matches(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
         content = payload.get("content") or {}
         query_text = _search_text(content.get("question_text") or "", content.get("options"))
         query_stem = _stem_text(content.get("question_text") or "", content.get("options"))
+        query_calculation_content = _calculation_content(query_stem)
+        query_has_subquestions = _has_subquestions(query_stem)
         candidate_key = _candidate_key(db, batch_id, item)
         if not query_text:
             results.append({"item_id": item_id, "revision": item.revision,
@@ -120,6 +156,15 @@ def catalog_near_matches(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
             if (raw_similarity < NEAR_REVIEW_MIN_SIMILARITY
                     or stem_similarity < NEAR_REVIEW_MIN_SIMILARITY):
                 continue
+            formal_stem = _stem_text(question.question_text, question.options)
+            if query_calculation_content is not None and (query_has_subquestions or _has_subquestions(formal_stem)):
+                formal_calculation_content = _calculation_content(formal_stem)
+                if (formal_calculation_content is not None
+                        and _shared_fourgram_similarity(query_calculation_content, formal_calculation_content)
+                        < COMPOSITE_CONTENT_MIN_SIMILARITY
+                        and _shared_calculation_structure(query_calculation_content, formal_calculation_content)
+                        < COMPOSITE_STRUCTURE_MIN_SIMILARITY):
+                    continue
             trigram_similarity = round(stem_similarity, 3)
             if question.id not in formal_keys:
                 formal_keys[question.id] = catalog_content_key(

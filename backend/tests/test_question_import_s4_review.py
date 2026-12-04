@@ -103,6 +103,88 @@ def test_numeric_variant_remains_near_when_old_stem_embeds_choices(db):
                for match in result["results"][0]["near_matches"])
 
 
+_LONG_COMPOSITE_FORMAL = (
+    "8、计算： （1）(−2)^(2)−(−7)+3−2×(−(1)/(2)) "
+    "（2）−1^(4)+(1−(3)/(8))+[9−(−2)^(2)]×(−(1)/(2)) "
+    "（3）(−3(1)/(3))^(2)−(4)/(13)×(−6.5)+(−2)^(4)÷(−6) "
+    "（4）(−3)^(2)−(1(1)/(2))^(3)×(2)/(9)−‖(−2)^(3)‖÷(−(2)/(3))^(3)"
+)
+
+
+@pytest.mark.parametrize("candidate_text", [
+    "计算： （1）(-5)×4；（2）1×(-7)；（3）(-2/5)×(-1/4)；",
+    "计算：（1）5^{3}；（2）(-6)^{2}；（3）0^{4}；（4）(-1)^{5}；",
+])
+def test_unrelated_composite_calculations_do_not_match_long_formal(db, candidate_text):
+    batch_id, _, formal = _scenario(db, candidate_text=candidate_text,
+                                    catalog_text=_LONG_COMPOSITE_FORMAL)
+
+    result = catalog_near_matches(db, batch_id)
+    assert all(match["question_id"] != str(formal.id)
+               for match in result["results"][0]["near_matches"])
+
+
+def test_composite_calculation_does_not_match_single_expression_with_exponents(db):
+    candidate_text = "计算：（1）(-5)×4；（2）1×(-7)；（3）(-2/5)×(-1/4)；"
+    formal_text = "3、计算−16÷(−2)^(3)−2^(2)×(−(1)/(2))，结果应是（ ）\n（A）0；（B）-4；（C）-3；（D）4."
+    batch_id, _, formal = _scenario(db, candidate_text=candidate_text,
+                                    catalog_text=formal_text)
+    formal.options = {"A": "0", "B": "-4", "C": "-3", "D": "4."}
+    formal.exact_fingerprint_v2 = fingerprint(catalog_content_key(formal_text, formal.options, []))
+    db.flush()
+
+    result = catalog_near_matches(db, batch_id)
+    assert all(match["question_id"] != str(formal.id)
+               for match in result["results"][0]["near_matches"])
+
+
+def test_composite_calculation_does_not_match_short_equation(db):
+    batch_id, _, formal = _scenario(
+        db,
+        candidate_text="计算：（1）(-5)×4；（2）1×(-7)；（3）(-2/5)×(-1/4)；",
+        catalog_text="5、解方程：x÷(−4)=1(7)/(8)×(−2).",
+    )
+
+    result = catalog_near_matches(db, batch_id)
+    assert all(match["question_id"] != str(formal.id)
+               for match in result["results"][0]["near_matches"])
+
+
+def test_long_composite_calculation_with_one_changed_operand_remains_near(db):
+    candidate_text = _LONG_COMPOSITE_FORMAL.replace("(−7)+3", "(−8)+3")
+    batch_id, _, formal = _scenario(db, candidate_text=candidate_text,
+                                    catalog_text=_LONG_COMPOSITE_FORMAL)
+
+    result = catalog_near_matches(db, batch_id)
+    assert any(match["question_id"] == str(formal.id)
+               for match in result["results"][0]["near_matches"])
+
+
+def test_same_composite_calculation_structure_with_changed_numbers_remains_near(db):
+    candidate_text = _LONG_COMPOSITE_FORMAL.translate(
+        str.maketrans("0123456789", "1234567890")
+    )
+    batch_id, _, formal = _scenario(db, candidate_text=candidate_text,
+                                    catalog_text=_LONG_COMPOSITE_FORMAL)
+
+    result = catalog_near_matches(db, batch_id)
+    assert any(match["question_id"] == str(formal.id)
+               for match in result["results"][0]["near_matches"])
+
+
+def test_composite_fraction_variant_with_latex_notation_remains_near(db):
+    batch_id, _, formal = _scenario(
+        db,
+        candidate_text="计算：（1）(-3)^2+5/6×(-7)；（2）(-2/3)^3-8/9÷(-4)。",
+        catalog_text=("计算：（1）(-2)^{2}+\\frac{3}{4}×(-5)；"
+                      "（2）(-\\frac{1}{2})^{3}-\\frac{4}{5}÷(-6)。"),
+    )
+
+    result = catalog_near_matches(db, batch_id)
+    assert any(match["question_id"] == str(formal.id)
+               for match in result["results"][0]["near_matches"])
+
+
 def test_expired_batch_cannot_save_catalog_review_or_decision(db):
     batch_id, item, question = _scenario(
         db, candidate_text="计算 1+2 米，结果是多少？",
