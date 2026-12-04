@@ -19,6 +19,7 @@ from app.schemas.vision_pages import CreatePageVisionTasks, PageVisionAction
 from app.services import answer_pages, answer_transcription, assessment, paper_equivalence, vision_pages
 from app.services.assessment import AssessmentProblem, enabled, now
 from app.services.equivalence_bailian import configuration as equivalence_configuration
+from app.services.page_extraction import automatic_result, recover_routed_result
 
 ACTIVE = {"queued", "extracting", "equivalence"}
 REVIEWER = "system:assignment-grading"
@@ -134,9 +135,44 @@ def run_view(db, assignment_id, run_id):
             "artifact_id": str(j.artifact_id) if j.artifact_id else None,
             "submission_id": str(j.submission_id) if j.submission_id else None,
             "error_code": j.error_code, "error_message": j.error_message, "summary": j.summary,
+            "pages": extraction_pages(db, j),
             "grading_url": f"/paper-instances/{j.paper_instance_id}/grading",
             "recognition_url": f"/paper-instances/{j.paper_instance_id}/recognize" + (f"?artifact_id={j.artifact_id}" if j.artifact_id else "")}
             for j in jobs]}
+
+
+def extraction_pages(db, job):
+    if not job.artifact_id:
+        return []
+    paper, artifact, collection = vision_pages._context(db, job.paper_instance_id, job.artifact_id)
+    bindings = vision_pages.page_bindings(db, artifact, collection)
+    result = []
+    for number in range(1, artifact.total_pages + 1):
+        binding = bindings.get(number)
+        task = vision_pages._latest(db, collection.id, binding["sha256"]) if binding else None
+        status, code, message = "waiting", None, None
+        if not binding:
+            status, code, message = "missing", "COLLECTION_INCOMPLETE", "尚未上传有效照片"
+        elif task:
+            error = vision_pages.binding_error(db, task, paper, artifact, collection, bindings)
+            if error:
+                status, code, message = "failed", error, "照片或配置已变化，请更新照片后重试批改"
+            elif task.status in {"queued", "running"}:
+                status = "extracting"
+            elif task.status == "needs_review":
+                try:
+                    automatic_result(db, task)
+                    status = "extracted"
+                except AssessmentProblem as exc:
+                    status, code, message = "failed", exc.code, str(exc)
+            else:
+                status, code, message = "failed", task.error_code, "本页提取未完成，可重新提取"
+        result.append({"page_no": number, "status": status, "error_code": code, "error_message": message,
+            "task_id": str(task.id) if task else None, "task_revision_no": task.revision_no if task else None,
+            "can_retry": bool(task and status == "failed" and not job.submission_id
+                and not vision_pages.binding_error(db, task, paper, artifact, collection, bindings)
+                and task.generation < vision_pages.MAX_GENERATIONS)})
+    return result
 
 
 def overview(db, assignment_id):
@@ -244,12 +280,14 @@ def advance(db, job, run):
             [UUID(value) for value in job.snapshot["vision_task_ids"]]))))
         if len(tasks) != artifact.total_pages:
             raise AssessmentProblem("PAGE_RESULT_INCOMPLETE", "提取任务未完整覆盖所有答题页")
+        for task in tasks:
+            recover_routed_result(db, task)
         if any(task.status in {"failed", "stale", "cancelled"} for task in tasks):
             error = next(task.error_code for task in tasks if task.status in {"failed", "stale", "cancelled"})
             message = {
                 "VISION_BUDGET_EXHAUSTED": "视觉识别次数或费用额度已用完，请调整额度后重试异常批改",
                 "MODEL_USAGE_UNKNOWN": "上次识别用量未知，已暂停；可点击重试异常批改继续",
-                "PAGE_IDENTITY_MISMATCH": "答题页纸面编号不一致，请检查照片归属",
+                "PAGE_IDENTITY_MISMATCH": "部分答题页未提取成功，请点击对应页的重新提取",
             }.get(error, "部分答题页提取失败，请查看异常或重试")
             raise AssessmentProblem(error or "PAGE_EXTRACTION_FAILED", message)
         if any(task.status in {"queued", "running"} for task in tasks):
@@ -290,10 +328,8 @@ def advance(db, job, run):
         job.snapshot = {**job.snapshot, "attempt_revisions": _attempt_revisions(db, job.submission_id)}
     if len(ready) != len(candidates):
         _finish_job(db, job, attention=True)
-        blockers = [unit["task"].get("adoption_blocker") for unit in candidates
-                    if unit["task"] and not unit["task"]["adoptable"]]
         job.error_code = "MODEL_RESULT_UNCERTAIN"
-        job.error_message = next((blocker["message"] for blocker in blockers if blocker), "部分模型判断未能确定，请查看异常题目")
+        job.error_message = "等价模型未能完成部分答案判分，点击全部批改可重新判断"
         codes = {unit["task"]["error_code"] for unit in candidates if unit["task"] and unit["task"].get("error_code")}
         if codes & {"BUDGET_EXHAUSTED", "MODEL_USAGE_UNKNOWN"}:
             job.error_code = "BUDGET_EXHAUSTED" if "BUDGET_EXHAUSTED" in codes else "MODEL_USAGE_UNKNOWN"
@@ -330,7 +366,7 @@ def _finish_job(db, job, *, attention=False):
     job.summary = result.summary.model_dump()
     needs_review = result.summary.needs_review_count > 0
     _terminal(job, "needs_attention" if attention or needs_review else "completed",
-              "UNRESOLVED_ANSWERS" if needs_review else None, "部分题目暂不能自动判定，请查看异常题目" if needs_review else None)
+              "UNRESOLVED_ANSWERS" if needs_review else None, "等价模型尚未完成判分，点击全部批改可继续" if needs_review else None)
 
 
 def update_run(db, run_id):
@@ -400,14 +436,78 @@ def action(db, assignment_id, run_id, action, request):
     return run_view(db, assignment_id, run.id)
 
 
+def retry_page(db, assignment_id, run_id, job_id, page_no, request):
+    enabled()
+    _assignment(db, assignment_id, lock=True)
+    run = _run(db, assignment_id, run_id, lock=True)
+    job = db.scalar(select(AssignmentGradingJob).where(AssignmentGradingJob.id == job_id,
+        AssignmentGradingJob.run_id == run.id).with_for_update().execution_options(populate_existing=True))
+    if job is None:
+        raise AssessmentProblem("NOT_FOUND", "该学生不属于本次批改", 404)
+    previous = next((event for event in job.action_history
+                     if event.get("operation_id") == str(request.operation_id)), None)
+    if previous:
+        if previous.get("page_no") != page_no or previous.get("task_id") != str(request.expected_task_id):
+            raise AssessmentProblem("OPERATION_SCOPE_MISMATCH", "该操作编号已用于其他答题页")
+        return run_view(db, assignment_id, run.id)
+    if job.submission_id or db.scalar(select(Submission.id).where(Submission.paper_instance_id == job.paper_instance_id)):
+        raise AssessmentProblem("ALREADY_SUBMITTED", "已有成绩，重新提取不会覆盖原成绩")
+    other = db.scalar(select(AssignmentGradingRun.id).where(AssignmentGradingRun.assignment_id == assignment_id,
+        AssignmentGradingRun.id != run.id, AssignmentGradingRun.status.in_(["queued", "running"])))
+    if other or _matching(db, assignment_id):
+        raise AssessmentProblem("GRADING_IN_PROGRESS", "请等待当前上传匹配或另一批改任务结束")
+    if _configs()["vision"] != run.provider_config["vision"]:
+        raise AssessmentProblem("CONFIG_CHANGED", "视觉配置已变化，请重新发起批改")
+    paper, artifact, collection, _ = _bound_context(db, job)
+    page = next((value for value in extraction_pages(db, job) if value["page_no"] == page_no), None)
+    if not page:
+        raise AssessmentProblem("NOT_FOUND", "答题页不存在", 404)
+    if page["task_id"] != str(request.expected_task_id) or page["task_revision_no"] != request.expected_task_revision_no:
+        raise AssessmentProblem("REVISION_CONFLICT", "本页提取状态已变化，请刷新后操作")
+    if not page["can_retry"]:
+        raise AssessmentProblem("PAGE_NOT_RETRYABLE", "本页已提取成功、正在提取或照片已失效，无需重复提取")
+    task = db.scalar(select(VisionPageTask).where(VisionPageTask.id == request.expected_task_id)
+                     .with_for_update().execution_options(populate_existing=True))
+    recovered = recover_routed_result(db, task)
+    if recovered:
+        try:
+            automatic_result(db, task)
+        except AssessmentProblem:
+            recovered = False
+    if not recovered:
+        # This click authorizes only the selected page; other results stay intact.
+        vision_pages.task_action(db, paper.id, artifact.id, task.id, "rerun",
+            PageVisionAction(expected_revision_no=task.revision_no, reviewer=REVIEWER, reason=f"教师重新提取答题页 {page_no}"),
+            automatic_authorization={"grading_run_id": str(run.id), "authorized_at": now().isoformat(), "mode": "automatic_grading"})
+    current = vision_pages.list_tasks(db, paper.id, artifact.id)["current_tasks"]
+    job.snapshot = {**job.snapshot, "vision_task_ids": [value["id"] for value in current]}
+    job.status, job.error_code, job.error_message = "extracting", None, None
+    job.completed_at, job.next_poll_at = None, now()
+    _event(job, "retry_page", operation_id=str(request.operation_id), page_no=page_no,
+           task_id=str(request.expected_task_id), reused_result=recovered)
+    run.status, run.completed_at, run.revision_no = "running", None, run.revision_no + 1
+    _event(run, "retry_page", job_id=str(job.id), page_no=page_no,
+           external_processing_authorized=True, automatic_grading_authorized=True)
+    db.flush()
+    return run_view(db, assignment_id, run.id)
+
+
 def _retry_tasks(db, job, *, vision):
     if vision and job.artifact_id:
         report = vision_pages.list_tasks(db, job.paper_instance_id, job.artifact_id)
         for task in report["current_tasks"]:
-            if task["status"] in {"failed", "cancelled", "needs_review"}:
-                action = "rerun" if task["status"] == "needs_review" or task["attempt_count"] >= task["max_attempts"] else "retry"
-                vision_pages.task_action(db, job.paper_instance_id, job.artifact_id, UUID(task["id"]), action,
-                    PageVisionAction(expected_revision_no=task["revision_no"], reviewer=REVIEWER, reason="教师点击重试异常批改"))
+            row = db.get(VisionPageTask, UUID(task["id"]))
+            recover_routed_result(db, row)
+            if row.status == "needs_review":
+                try:
+                    automatic_result(db, row)
+                    continue
+                except AssessmentProblem:
+                    pass
+            if row.status in {"failed", "cancelled", "needs_review"}:
+                action = "rerun" if row.status == "needs_review" or row.attempt_count >= row.max_attempts else "retry"
+                vision_pages.task_action(db, job.paper_instance_id, job.artifact_id, row.id, action,
+                    PageVisionAction(expected_revision_no=row.revision_no, reviewer=REVIEWER, reason="教师点击重试异常批改"))
     elif not vision:
         report = paper_equivalence.preview(db, job.paper_instance_id)
         for unit in report["units"]:

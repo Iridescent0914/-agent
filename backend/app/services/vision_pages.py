@@ -260,7 +260,7 @@ def task_detail(db, paper_id, artifact_id, task_id):
                        "started_at": c.started_at, "completed_at": c.completed_at} for c in calls]}
 
 
-def task_action(db, paper_id, artifact_id, task_id, action, request):
+def task_action(db, paper_id, artifact_id, task_id, action, request, *, automatic_authorization=None):
     enabled(); configuration()
     task, paper, artifact, collection = get_task(db, paper_id, artifact_id, task_id, lock=True)
     if task.revision_no != request.expected_revision_no:
@@ -276,6 +276,8 @@ def task_action(db, paper_id, artifact_id, task_id, action, request):
         view = answer_pages.collection_view(db, paper_id, artifact_id)
         binding = page_bindings(db, artifact, collection)[task.page_no]
         snapshot, payload = _prepare(artifact, collection, binding, view)
+        if automatic_authorization:
+            snapshot["external_processing_authorization"] = automatic_authorization
         task = _new_task(db, collection, binding["sha256"], snapshot, payload, request.reviewer, request.reason, predecessor=task)
     elif action == "retry":
         if task.status not in {"failed", "cancelled"} or task.attempt_count >= task.max_attempts:

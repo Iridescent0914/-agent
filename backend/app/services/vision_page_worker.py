@@ -14,7 +14,7 @@ from app.models import VisionPageCall, VisionPageTask
 from app.services.assessment import AssessmentProblem, now
 from app.services.vision_pages import _context, binding_error, configuration
 from app.services.vision_page_protocol import (
-    FakePageVisionAdapter, MAX_RESPONSE_CHARS, identity_check, parse_page_response,
+    FakePageVisionAdapter, MAX_RESPONSE_CHARS, parse_page_response,
 )
 from app.services.vision_bailian import BailianPageVisionAdapter, VisionProviderResult, reservation
 from app.services.vision_budget import budget_state
@@ -130,7 +130,9 @@ def finish(claim, raw, parsed, error, session_factory=SessionLocal, *, truncated
             call.status, call.error_code, call.late_response = "late", error or "LEASE_EXPIRED_OR_CANCELLED", True
             return
         stale = binding_error(db, task, paper, artifact, collection)
-        checked = identity_check(parsed, task.snapshot["expected_identity"]) if parsed else None
+        from app.services.page_extraction import checked_identity
+        checked = checked_identity(db, task, parsed,
+            automatic=bool(task.snapshot.get("external_processing_authorization"))) if parsed else None
         if checked and checked["status"] == "mismatch":
             error = "PAGE_IDENTITY_MISMATCH"
         call.status, call.error_code = ("failed", error) if error else ("succeeded", None)

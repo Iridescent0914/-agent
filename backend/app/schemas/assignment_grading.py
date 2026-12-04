@@ -20,3 +20,10 @@ class StartAssignmentGrading(BaseModel):
 class AssignmentGradingAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision_no: int = Field(ge=1, strict=True)
+
+
+class RetryExtractionPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    operation_id: UUID
+    expected_task_id: UUID
+    expected_task_revision_no: int = Field(ge=1, strict=True)

@@ -110,7 +110,7 @@ def _expression_form(value) -> bool:
 
 
 def classify_unit(*, question_type, reference, rule, item_id, student_answer,
-                  input_confirmed=True, teacher_confirmed=False):
+                  input_confirmed=True, teacher_confirmed=False, automatic=False):
     grouped = isinstance(reference, dict) and reference.get("kind") == "group"
     if grouped:
         parts = [part for part in reference["items"] if str(part["item_id"]) == item_id]
@@ -148,6 +148,17 @@ def classify_unit(*, question_type, reference, rule, item_id, student_answer,
         if match_type == "numeric":
             return blocked("rule_correct", "本空按数值规则计算结果相等；无需模型建议")
         return blocked("rule_correct", "规则已确认本空正确（含已登记的答案别名）")
+    # Automatic class grading sends every unresolved short answer to the model.
+    # Syntax allowlists belong to the original opt-in suggestion workflow; they
+    # cannot decide whether a formula such as \\frac92x is mathematically wrong.
+    if automatic and details["is_correct"] is None and question_type in {"choice", "fill_blank", "true_false"}:
+        if type(expected) not in (str, int, float, bool) or not str(expected).strip():
+            return blocked("invalid_rule", "本空缺少有效标准答案，无法进行等价判断")
+        if len(student_answer) > 16000 or len(str(expected)) > 16000:
+            return blocked("invalid_answer_length", "本空答案超过模型输入长度限制")
+        return {**base, "eligible": True, "reason_code": "automatic_pending_candidate",
+                "routing_version": "stage6-automatic-pending-v1",
+                "message": "规则尚未确定，自动交由等价模型判断并保存成绩"}
     if details["is_correct"] is False:
         if match_type == "exact":
             text_candidate = (_short_text(expected) or _short_text(student_answer)) and _text_or_expression(expected) and _text_or_expression(student_answer)

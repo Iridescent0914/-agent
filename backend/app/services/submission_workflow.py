@@ -519,6 +519,11 @@ def review_attempt(db: Session, attempt_id: UUID,
 def record_equivalence_review(db, attempt, item, decisions, request, receipt, *, automatic_run_id=None):
     """Called only after S5 validates all current candidate leaves for this item."""
     before = deepcopy(_attempt_state(attempt))
+    previous = (attempt.grading_details or {}).get("equivalence_review") or {}
+    if previous.get("applied_revision_no") == attempt.revision_no:
+        # A later model pass for formerly unsupported blanks must preserve
+        # already adopted decisions on the other blanks in the same question.
+        decisions = {**deepcopy(previous.get("decisions") or {}), **decisions}
     reference, rule, _ = _grading_reference(item, attempt)
     result = grade_answer(attempt.student_answer, reference, rule,
                           response_status="blank" if attempt.student_answer is None else "answered")

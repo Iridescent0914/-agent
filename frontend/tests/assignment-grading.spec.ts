@@ -4,10 +4,12 @@ const assignmentId = '00000000-0000-4000-8000-000000000251'
 const runId = '00000000-0000-4000-8000-000000000252'
 const prefix = `/api/v1/internal/stage6/assignments/${assignmentId}/grading`
 
-async function workspace(page: Page, options: { matching?: boolean; loseReply?: boolean; pollFails?: boolean; students?: number } = {}) {
+async function workspace(page: Page, options: { matching?: boolean; loseReply?: boolean; pollFails?: boolean; students?: number;
+  pageFailure?: boolean; losePageReply?: boolean } = {}) {
   let exists = false, status = 'running', operation = '', revision = 2
   let posts = 0, polls = 0, retries = 0, cancels = 0
   let failedReply = false
+  let pageRetries = 0, pageRetryOperation = '', pageFailedReply = false
   const students = options.students ?? 3
   const unexpected: string[] = []
   const run = () => ({
@@ -19,12 +21,18 @@ async function workspace(page: Page, options: { matching?: boolean; loseReply?: 
     pending_count: ['running', 'queued'].includes(status) ? students : 0,
     jobs: Array.from({ length: students }, (_, index) => ({
       id: `job-${index}`, paper_instance_id: `paper-${index}`, student_code: `S${String(index + 1).padStart(3, '0')}`,
-      student_name: `示例学生${index + 1}`, status: status === 'completed' ? 'completed'
+      student_name: `示例学生${index + 1}`, status: options.pageFailure && index === 0 && !pageRetries ? 'needs_attention' : status === 'completed' ? 'completed'
         : status === 'needs_attention' ? index === 0 ? 'needs_attention' : 'completed' : status === 'cancelled' ? 'cancelled' : 'extracting',
       submission_id: status === 'completed' || (status === 'needs_attention' && index > 0) ? `submission-${index}` : null,
       error_message: status === 'needs_attention' && index === 0 ? '部分答案无法辨认，请处理异常答题页后重试' : null,
       grading_url: `/paper-instances/paper-${index}/grading`, recognition_url: `/paper-instances/paper-${index}/recognize?artifact_id=fixture`,
       summary: { correct_count: 3, incorrect_count: 1, needs_review_count: 0 },
+      pages: options.pageFailure ? [
+        { page_no: 1, status: 'extracted', task_id: `task-${index}-good`, task_revision_no: 3, can_retry: false, error_message: null },
+        { page_no: 2, status: index === 0 && !pageRetries ? 'failed' : status === 'completed' ? 'extracted' : 'extracting',
+          task_id: index === 0 && pageRetries ? 'task-retry' : `task-${index}-bad`, task_revision_no: 4,
+          can_retry: index === 0 && !pageRetries, error_message: index === 0 && !pageRetries ? '本页部分答案未提取成功，请重新提取' : null },
+      ] : undefined,
     })),
   })
   const overview = () => ({
@@ -65,6 +73,19 @@ async function workspace(page: Page, options: { matching?: boolean; loseReply?: 
       status = 'running'; revision++
       return route.fulfill({ json: run() })
     }
+    if (path === `${prefix}/runs/${runId}/jobs/job-0/pages/2/retry-extraction` && req.method() === 'POST') {
+      const body = req.postDataJSON()
+      expect(body.expected_task_id).toBe('task-0-bad')
+      expect(body.expected_task_revision_no).toBe(4)
+      if (pageRetryOperation) expect(body.operation_id).toBe(pageRetryOperation)
+      pageRetryOperation = body.operation_id
+      pageRetries = 1
+      if (options.losePageReply && !pageFailedReply) {
+        pageFailedReply = true
+        return route.fulfill({ status: 503, json: { message: '重新提取请求结果暂未知' } })
+      }
+      return route.fulfill({ json: run() })
+    }
     if (path === `${prefix}/runs/${runId}/cancel` && req.method() === 'POST') {
       cancels++; expect(req.postDataJSON().expected_revision_no).toBe(revision)
       status = 'cancelled'; revision++
@@ -76,7 +97,7 @@ async function workspace(page: Page, options: { matching?: boolean; loseReply?: 
   await page.goto(`/assignments/${assignmentId}/answer-uploads`)
   await expect(page.getByRole('heading', { name: '整班自动批改检查 · 批量上传答题卡' })).toBeVisible()
   return {
-    counts: () => ({ posts, polls, retries, cancels }), unexpected,
+    counts: () => ({ posts, polls, retries, cancels, pageRetries }), unexpected,
     complete: (needsAttention = false) => { status = needsAttention ? 'needs_attention' : 'completed'; revision++ },
   }
 }
@@ -117,7 +138,7 @@ test('a lost start response retries the same operation and only exceptions need 
   await button.click()
   state.complete(true)
   await expect(page.getByText('部分答案无法辨认，请处理异常答题页后重试')).toBeVisible()
-  await page.getByRole('button', { name: '重试异常批改' }).click()
+  await page.getByRole('button', { name: '全部批改', exact: true }).click()
   await expect(page.getByText('正在后台批改，进度会自动更新。可离开页面，稍后回来查看结果。')).toBeVisible()
   state.complete()
   await expect(page.getByText('完成 3 人', { exact: true })).toBeVisible()
@@ -142,4 +163,34 @@ test('progress errors stop polling without repeating paid actions', async ({ pag
   await expect(page.getByText('批改进度暂时无法读取，后台会继续处理，请稍后刷新。')).toBeVisible()
   expect(state.counts().posts).toBe(1)
   expect(state.counts().polls).toBe(3)
+})
+
+test('failed page can be reextracted while classmates run and successful pages have no review action', async ({ page }, testInfo) => {
+  const state = await workspace(page, { pageFailure: true })
+  await page.getByRole('button', { name: '全部批改', exact: true }).click()
+  await expect(page.getByText('答题页 1 · 提取完成').first()).toBeVisible()
+  const retry = page.getByRole('button', { name: '重新提取 S001 第 2 页' })
+  await expect(retry).toBeEnabled()
+  await expect(page.getByRole('button', { name: /重新提取/ })).toHaveCount(1)
+  await expect(page.getByRole('link', { name: '查看答题卡' })).toHaveCount(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy()
+  await page.locator('.ant-card').filter({ has: retry }).screenshot({ path: testInfo.outputPath('page-retry.png') })
+  await retry.click()
+  await expect(retry).toHaveCount(0)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  state.complete()
+  await expect(page.getByText('完成 3 人', { exact: true })).toBeVisible()
+  expect(state.counts()).toMatchObject({ posts: 1, retries: 0, pageRetries: 1 })
+  expect(state.unexpected).toEqual([])
+})
+
+test('a lost page retry reply refreshes progress without repeating extraction', async ({ page }) => {
+  const state = await workspace(page, { pageFailure: true, losePageReply: true })
+  await page.getByRole('button', { name: '全部批改', exact: true }).click()
+  await page.getByRole('button', { name: '重新提取 S001 第 2 页' }).click()
+  await expect(page.getByText('答题页 2 · 提取中').first()).toBeVisible()
+  await expect(page.getByRole('button', { name: /重新提取/ })).toHaveCount(0)
+  await page.reload()
+  expect(state.counts().pageRetries).toBe(1)
+  expect(state.counts().posts).toBe(1)
 })

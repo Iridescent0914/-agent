@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.models import (
     AnswerTranscription, AnswerTranscriptionRevision, PaperInstance, Question,
-    Student, Submission, VisionPageCall, VisionPageTask, PaperRecognitionReview,
+    Student, Submission, PaperRecognitionReview,
 )
 from app.schemas.submissions import ManualAnswerIn, ManualSubmissionRequest
 from app.services import answer_pages, submission_workflow, vision_pages
@@ -31,7 +31,7 @@ def _head(db, collection, *, lock=False):
     return db.scalar(query)
 
 
-def _capture(db, paper, artifact, collection, *, lock=False):
+def _capture(db, paper, artifact, collection, *, lock=False, automatic=False):
     view = answer_pages.collection_view(db, paper.id, artifact.id)
     if not view["collection_ready"]:
         _problem("COLLECTION_INCOMPLETE", "照片缺页、过期或试卷失效，请先补齐有效答题页")
@@ -52,7 +52,11 @@ def _capture(db, paper, artifact, collection, *, lock=False):
                 "schema_version", "request_id", "page_token", "observed_identity", "answers")}), task.request_payload)
         except (ValueError, KeyError, TypeError):
             _problem("MODEL_SCHEMA_INVALID", "提取结果结构无效，请重新提取")
-        identity = identity_check(parsed, task.snapshot["expected_identity"])
+        if automatic:
+            from app.services.page_extraction import automatic_result
+            parsed, identity = automatic_result(db, task)
+        else:
+            identity = identity_check(parsed, task.snapshot["expected_identity"])
         if identity["status"] == "mismatch":
             _problem("PAGE_IDENTITY_MISMATCH", f"答题页 {number} 的纸面编号不一致，请检查照片归属")
         by_token = {a["slot_token"]: a for a in parsed["answers"]}
@@ -243,21 +247,10 @@ def submit_automatic(db, paper_id, artifact_id, request, *, grading_run_id):
     paper, artifact, collection = vision_pages._context(db, paper_id, artifact_id, lock=True)
     if db.scalar(select(Submission.id).where(Submission.paper_instance_id == paper.id)):
         _problem("ALREADY_SUBMITTED", "已有成绩或作答记录，已跳过，不能覆盖")
-    evidence, units = _capture(db, paper, artifact, collection, lock=True)
+    evidence, units = _capture(db, paper, artifact, collection, lock=True, automatic=True)
     if (request.expected_collection_revision != collection.revision_no
             or request.expected_input_sha256 != evidence["collection_input_sha256"]):
         _problem("INPUT_STALE", "照片已变化，请重新发起批改")
-    for page in evidence["pages"]:
-        if page["synthetic"] or page["identity_check"]["status"] != "verified":
-            _problem("PAGE_RESULT_UNVERIFIED", "纸面编号未完整核实或为模拟结果，请检查对应答题页")
-        task = db.get(VisionPageTask, UUID(page["task_id"]))
-        parsed = {key: task.result[key] for key in (
-            "schema_version", "request_id", "page_token", "observed_identity", "answers")}
-        verified = any(call.status == "succeeded" and not call.late_response
-            and call.usage.get("synthetic") is False and call.parsed_response == parsed
-            for call in db.scalars(select(VisionPageCall).where(VisionPageCall.task_id == task.id)))
-        if not verified:
-            _problem("PAGE_RESULT_UNVERIFIED", "提取结果缺少有效真实调用依据，请重新提取")
     if any(unit["recognition_status"] not in {"readable", "blank"} for unit in units):
         _problem("ANSWERS_UNREADABLE", "部分答案无法辨认或有歧义，请处理异常答题页后重试")
     head = _head(db, collection, lock=True)

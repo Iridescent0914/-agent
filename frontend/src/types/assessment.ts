@@ -2,7 +2,7 @@ export type EquivalenceVerdict = 'equivalent' | 'not_equivalent' | 'uncertain'
 export type AssessmentStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'stale'
 
 export interface AnswerContext {
-  scope: 'subquestion' | 'question_group'
+  scope: 'subquestion' | 'question_group' | 'answer_pair'
   question_text: string
   target_subquestion_no: number
   target_blank_no: number
