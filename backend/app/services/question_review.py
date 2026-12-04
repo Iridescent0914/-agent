@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -10,7 +11,9 @@ from sqlalchemy.orm import Session
 
 from app.models import Question
 from app.schemas.questions import QuestionAnswerItemInput, QuestionReviewRequest, QuestionWithdrawRequest
+from app.services.grading.engine import grade_answer
 from app.services.grading.normalize import EXACT_ANSWER_MAX_LENGTH
+from app.services.grading.numeric import NumericComplexityError, NumericParseError, parse_numeric
 from app.services.literacy_catalog import normalize_literacy_label
 from app.services.question_pool_quality import pool_answer_issues
 from app.services.profile_evidence import PROFILE_QUESTION_TYPES
@@ -24,6 +27,9 @@ class QuestionReviewValidation(ValueError):
     pass
 
 
+logger = logging.getLogger(__name__)
+
+
 _CHOICE_RE = re.compile(r"^[A-H]$")
 _NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 
@@ -33,8 +39,43 @@ _POOL_ANSWER_ISSUE_MESSAGES = {
     "non_automatic_answer_units": "当前判分方式不能自动判分，请更换判分方式",
     "image_in_structured_answer": "答案中仍含图片引用，请改为文字、数值或公式",
     "placeholder_in_answer": "答案中仍含待补充内容，请核对标准答案",
-    "standard_answer_does_not_self_grade": "标准答案按当前判分方式自检未通过；请检查答案项是否过长、是否需要按空拆分，以及判分方式是否合适",
 }
+
+
+def _self_grade_failure_messages(answer: dict[str, Any], rules: dict[str, Any]) -> list[str]:
+    result = grade_answer(answer, answer, {
+        "answer_match_type": "group", "answer_normalization_rule": rules,
+    }, response_status="answered")
+    items_by_id = {
+        item["item_id"]: (index, item)
+        for index, item in enumerate(answer["items"], start=1)
+    }
+    failures = [row for row in result.item_results if row["is_correct"] is not True]
+    if not failures:
+        logger.error("Answer self-grade failed without item details: reason=%s", result.reason_code)
+        return ["判分校验异常，请稍后重试；若仍无法通过，可选择仅题目入库"]
+
+    messages = []
+    for row in failures:
+        index, item = items_by_id.get(row["item_id"], (None, None))
+        label = f"答案项 {index}" if index is not None else "答案项"
+        reason = row["reason_code"]
+        if item is not None and item["answer_match_type"] == "numeric":
+            try:
+                parse_numeric(item["answer"], rules)
+            except NumericComplexityError:
+                messages.append(f"{label}：数值超过当前判分器的计算范围；请缩短答案或改用精确文字判分")
+                continue
+            except NumericParseError:
+                if len(item["answer"]) > 128:
+                    messages.append(f"{label}：数值答案超过 128 个字符，当前数值判分无法解析；请缩短答案或改用精确文字判分")
+                else:
+                    messages.append(f"{label}：数值答案无法解析；请核对答案或改用精确文字判分")
+                continue
+        logger.error("Answer self-grade inconsistency: item_id=%s, match_type=%s, reason=%s",
+                     row["item_id"], item["answer_match_type"] if item else None, reason)
+        messages.append(f"{label}：判分校验异常，请稍后重试；若仍无法通过，可选择仅题目入库")
+    return messages
 
 
 def validate_review_items(question_type: str, items: list[dict[str, Any]], *, final_answer_only: bool = False) -> None:
@@ -181,9 +222,13 @@ def prepare_pool_review(question_type: str, items: list[QuestionAnswerItemInput]
     rules = _normalization_rules(items)
     issues = pool_answer_issues(answer, "group", rules)
     if issues:
-        raise QuestionReviewValidation("答案尚不能可靠自动判分：" + "；".join(
-            _POOL_ANSWER_ISSUE_MESSAGES.get(issue, "答案格式需核对") for issue in issues
-        ))
+        messages = [
+            _POOL_ANSWER_ISSUE_MESSAGES.get(issue, "答案格式需核对")
+            for issue in issues if issue != "standard_answer_does_not_self_grade"
+        ]
+        if "standard_answer_does_not_self_grade" in issues:
+            messages.extend(_self_grade_failure_messages(answer, rules))
+        raise QuestionReviewValidation("答案审核未通过：" + "；".join(messages))
     return answer, rules
 
 

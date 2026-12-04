@@ -164,6 +164,35 @@ def test_direct_pool_reuses_answer_review_rules_without_confirming(db):
     assert "实际存在的选项字母" in missing_option["items"][0]["blockers"][0]["message"]
 
 
+def test_numeric_self_grade_error_identifies_item_and_library_only_remains_available(db):
+    batch, item, check = _case(db)
+    item.payload = {
+        **item.payload,
+        "content": {"question_text": "填写结果：____", "options": [], "asset_ids": []},
+        "tags": {**item.payload["tags"], "question_type": "fill_blank"},
+        "selected_answer_id": "a1",
+        "answer_match_status": "matched",
+        "answers": [{"answer_id": "a1", "text": "7" * 129, "teacher_confirmed": True}],
+    }
+    db.flush()
+    check.candidate_signature = _candidate_signature(db, batch.id, item)
+    db.flush()
+
+    direct = preflight_import(db, batch.id, _request(
+        item, route="direct_pool", answer_review_items=[
+            {"item_id": "answer-1", "answer": "7" * 129, "answer_match_type": "numeric"},
+        ],
+    ))
+    issue = next(row for row in direct["items"][0]["blockers"]
+                 if row["code"] == "ANSWER_REVIEW_INVALID")
+    assert "答案项 1" in issue["message"]
+    assert "超过 128 个字符" in issue["message"]
+    assert "invalid_rule_snapshot" not in issue["message"]
+
+    library = preflight_import(db, batch.id, _request(item, route="library_only"))
+    assert library["items"][0]["batch_eligible"] is True
+
+
 def test_single_choice_rejects_unneeded_answer_coordinates(db):
     batch, item, _ = _case(db)
     item.payload = {**item.payload, "selected_answer_id": "a1", "answer_match_status": "matched",

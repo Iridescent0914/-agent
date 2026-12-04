@@ -10,6 +10,7 @@ from app.core.database import SessionLocal, get_db
 from app.main import app
 from app.models import Assignment, PaperInstance, Question, Student
 from app.schemas.questions import QuestionAnswerItemInput
+from app.services.grading.contracts import GradeResult
 from app.services.paper_snapshots import new_item, snapshot_payload
 from app.services.question_review import QuestionReviewValidation, prepare_pool_review, validate_review_items
 
@@ -20,6 +21,40 @@ def test_self_grade_failure_is_explained_in_chinese():
         prepare_pool_review("fill_blank", [long_answer])
     assert "最多 512 个字符" in str(caught.value)
     assert "standard_answer_does_not_self_grade" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [("7" * 129, "超过 128 个字符"), ("7" * 121, "超过当前判分器的计算范围")],
+)
+def test_numeric_self_grade_failure_identifies_answer_item(answer, expected):
+    items = [
+        QuestionAnswerItemInput(item_id="first", answer="3", answer_match_type="numeric"),
+        QuestionAnswerItemInput(item_id="second", answer=answer, answer_match_type="numeric"),
+    ]
+    with pytest.raises(QuestionReviewValidation) as caught:
+        prepare_pool_review("fill_blank", items)
+    assert "答案项 2：数值" in str(caught.value)
+    assert expected in str(caught.value)
+    assert "standard_answer_does_not_self_grade" not in str(caught.value)
+
+
+def test_unexpected_self_grade_failure_is_reported_as_system_issue(monkeypatch):
+    from app.services import question_review
+
+    monkeypatch.setattr(question_review, "pool_answer_issues", lambda *_: ["standard_answer_does_not_self_grade"])
+    monkeypatch.setattr(question_review, "grade_answer", lambda *_args, **_kwargs: GradeResult(
+        None, "needs_review", None, "group_item_needs_review", "group", {},
+        ({"item_id": "sub_1.blank_1", "is_correct": None, "reason_code": "invalid_rule_snapshot"},),
+    ))
+    with pytest.raises(QuestionReviewValidation) as caught:
+        prepare_pool_review("fill_blank", [
+            QuestionAnswerItemInput(item_id="first", answer="3", answer_match_type="numeric"),
+        ])
+    assert "答案项 1：判分校验异常" in str(caught.value)
+    assert "可选择仅题目入库" in str(caught.value)
+    assert "联系维护人员" not in str(caught.value)
+    assert "invalid_rule_snapshot" not in str(caught.value)
 
 
 def test_four_set_answers_can_be_reviewed_as_separate_units():
