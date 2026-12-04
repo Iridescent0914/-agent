@@ -84,14 +84,15 @@ class Settings(BaseSettings):
     question_import_worker_interval_seconds: int = 15
     question_import_lease_seconds: int = 120
     question_import_max_attempts: int = 3
-    question_import_s1_workers: int = Field(default=2, ge=1, le=4)
-    question_import_s2_workers: int = Field(default=2, ge=1, le=4)
-    question_import_s3_dedupe_workers: int = Field(default=2, ge=1, le=4)
-    question_import_s3_separate_workers: int = Field(default=2, ge=1, le=4)
-    question_import_s3_match_workers: int = Field(default=2, ge=1, le=4)
-    question_import_s3_generation_workers: int = Field(default=2, ge=1, le=4)
-    question_import_s3_label_workers: int = Field(default=2, ge=1, le=4)
-    question_import_model_task_slots: int = Field(default=3, ge=1, le=8)
+    question_import_s1_workers: int = Field(default=3, ge=1, le=8)
+    question_import_s2_workers: int = Field(default=3, ge=1, le=8)
+    question_import_s3_dedupe_workers: int = Field(default=3, ge=1, le=8)
+    question_import_s3_separate_workers: int = Field(default=3, ge=1, le=8)
+    question_import_s3_match_workers: int = Field(default=3, ge=1, le=8)
+    question_import_s3_generation_workers: int = Field(default=3, ge=1, le=8)
+    question_import_s3_label_workers: int = Field(default=3, ge=1, le=8)
+    question_import_model_task_slots: int = Field(default=6, ge=1, le=16)
+    question_import_model_request_slots: int = Field(default=9, ge=3, le=24)
     question_import_s2_enabled: bool = False
     question_import_s2_api_key: str = ""
     question_import_s2_operator_token: str = ""

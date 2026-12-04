@@ -59,14 +59,15 @@ async def _maintenance_loop(stop: asyncio.Event) -> None:
             )
 
 
-async def _run_import_one(stop: asyncio.Event, process: Callable[[], bool], *, paid_model: bool) -> bool:
+async def _run_import_one(stop: asyncio.Event, process: Callable[[], bool], *, paid_model: bool,
+                          model_requests: int = 1) -> bool:
     if not paid_model:
         return await asyncio.to_thread(process)
     ticket = object()
     acquired = False
     try:
         while not stop.is_set():
-            if model_task_slots.try_acquire(ticket):
+            if model_task_slots.try_acquire(ticket, model_requests):
                 acquired = True
                 if stop.is_set():
                     return False
@@ -76,16 +77,17 @@ async def _run_import_one(stop: asyncio.Event, process: Callable[[], bool], *, p
         return False
     finally:
         if acquired:
-            model_task_slots.release()
+            model_task_slots.release(ticket)
         else:
             model_task_slots.cancel(ticket)
 
 
 async def _question_import_loop(stop: asyncio.Event, process: Callable[[], bool], lane: str,
-                                *, paid_model: bool = False) -> None:
+                                *, paid_model: bool = False, model_requests: int = 1) -> None:
     while not stop.is_set():
         try:
-            while not stop.is_set() and await _run_import_one(stop, process, paid_model=paid_model):
+            while not stop.is_set() and await _run_import_one(
+                    stop, process, paid_model=paid_model, model_requests=model_requests):
                 pass
         except Exception:
             logger.exception("question import %s worker failed", lane)
@@ -143,18 +145,21 @@ async def lifespan(_: FastAPI):
     stop = asyncio.Event()
     task = asyncio.create_task(_maintenance_loop(stop))
     import_lanes = (
-        ("S1", process_file_validation_one, settings.question_import_s1_workers, False),
-        ("S2", process_s2_one, settings.question_import_s2_workers, True),
-        ("S3/dedupe", process_global_dedupe_one, settings.question_import_s3_dedupe_workers, True),
-        ("S3/separate", process_separate_answers_one, settings.question_import_s3_separate_workers, True),
-        ("S3/match", process_answer_matching_one, settings.question_import_s3_match_workers, True),
-        ("S3/generation", process_answer_generation_one, settings.question_import_s3_generation_workers, True),
-        ("S3/labels", process_labels_one, settings.question_import_s3_label_workers, True),
+        ("S1", process_file_validation_one, settings.question_import_s1_workers, False, 1),
+        ("S2", process_s2_one, settings.question_import_s2_workers, True,
+         settings.question_import_s2_parallel_units),
+        ("S3/dedupe", process_global_dedupe_one, settings.question_import_s3_dedupe_workers, True, 1),
+        ("S3/separate", process_separate_answers_one, settings.question_import_s3_separate_workers, True,
+         settings.question_import_s2_parallel_units),
+        ("S3/match", process_answer_matching_one, settings.question_import_s3_match_workers, True, 1),
+        ("S3/generation", process_answer_generation_one, settings.question_import_s3_generation_workers, True, 1),
+        ("S3/labels", process_labels_one, settings.question_import_s3_label_workers, True,
+         settings.question_import_s3_label_parallel_groups),
     )
     import_tasks = [
         asyncio.create_task(_question_import_loop(stop, process, f"{lane}-{index + 1}",
-                                                  paid_model=paid_model))
-        for lane, process, count, paid_model in import_lanes for index in range(count)
+                                                  paid_model=paid_model, model_requests=model_requests))
+        for lane, process, count, paid_model, model_requests in import_lanes for index in range(count)
     ]
     assessment_task = asyncio.create_task(_assessment_loop(stop))
     vision_task = asyncio.create_task(_vision_page_loop(stop))

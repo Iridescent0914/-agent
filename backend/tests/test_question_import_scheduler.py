@@ -14,8 +14,8 @@ import_main = importlib.import_module("app.main")
 def test_lifespan_starts_separate_worker_pools(monkeypatch):
     seen = []
 
-    async def fake_import_loop(stop, process, lane, *, paid_model=False):
-        seen.append((lane.split("-")[0], process, paid_model))
+    async def fake_import_loop(stop, process, lane, *, paid_model=False, model_requests=1):
+        seen.append((lane.split("-")[0], process, paid_model, model_requests))
         await stop.wait()
 
     async def fake_other_loop(stop):
@@ -31,16 +31,19 @@ def test_lifespan_starts_separate_worker_pools(monkeypatch):
 
     asyncio.run(scenario())
     expected = {
-        "S1": (import_main.process_file_validation_one, import_main.settings.question_import_s1_workers, False),
-        "S2": (import_main.process_s2_one, import_main.settings.question_import_s2_workers, True),
-        "S3/dedupe": (import_main.process_global_dedupe_one, import_main.settings.question_import_s3_dedupe_workers, True),
-        "S3/separate": (import_main.process_separate_answers_one, import_main.settings.question_import_s3_separate_workers, True),
-        "S3/match": (import_main.process_answer_matching_one, import_main.settings.question_import_s3_match_workers, True),
-        "S3/generation": (import_main.process_answer_generation_one, import_main.settings.question_import_s3_generation_workers, True),
-        "S3/labels": (import_main.process_labels_one, import_main.settings.question_import_s3_label_workers, True),
+        "S1": (import_main.process_file_validation_one, import_main.settings.question_import_s1_workers, False, 1),
+        "S2": (import_main.process_s2_one, import_main.settings.question_import_s2_workers, True,
+               import_main.settings.question_import_s2_parallel_units),
+        "S3/dedupe": (import_main.process_global_dedupe_one, import_main.settings.question_import_s3_dedupe_workers, True, 1),
+        "S3/separate": (import_main.process_separate_answers_one, import_main.settings.question_import_s3_separate_workers, True,
+                        import_main.settings.question_import_s2_parallel_units),
+        "S3/match": (import_main.process_answer_matching_one, import_main.settings.question_import_s3_match_workers, True, 1),
+        "S3/generation": (import_main.process_answer_generation_one, import_main.settings.question_import_s3_generation_workers, True, 1),
+        "S3/labels": (import_main.process_labels_one, import_main.settings.question_import_s3_label_workers, True,
+                      import_main.settings.question_import_s3_label_parallel_groups),
     }
-    for lane, (process, count, paid_model) in expected.items():
-        assert seen.count((lane, process, paid_model)) == count
+    for lane, (process, count, paid_model, model_requests) in expected.items():
+        assert seen.count((lane, process, paid_model, model_requests)) == count
 
 
 def test_file_validation_and_s3_can_run_while_s2_model_call_is_blocked():
@@ -199,3 +202,62 @@ def test_manual_model_slot_shares_capacity_with_background(monkeypatch):
 
     asyncio.run(scenario())
     assert started.is_set()
+
+
+def test_model_capacity_reserves_peak_requests_before_claiming_batch(monkeypatch):
+    capacity = ModelTaskCapacity(6, request_limit=3)
+    monkeypatch.setattr(import_main, "model_task_slots", capacity)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+
+    def first_model():
+        first_started.set()
+        release_first.wait(timeout=3)
+        return False
+
+    async def scenario():
+        stop = asyncio.Event()
+        first = asyncio.create_task(_run_import_one(
+            stop, first_model, paid_model=True, model_requests=3))
+        second = None
+        try:
+            assert await asyncio.to_thread(first_started.wait, 2)
+            second = asyncio.create_task(_run_import_one(
+                stop, lambda: second_started.set() or False, paid_model=True, model_requests=1))
+            await asyncio.sleep(0.1)
+            assert not second_started.is_set()
+            assert capacity.waiting_count == 1
+            release_first.set()
+            assert await asyncio.wait_for(second, timeout=2) is False
+        finally:
+            release_first.set()
+            stop.set()
+            await asyncio.gather(*(task for task in (first, second) if task is not None))
+
+    asyncio.run(scenario())
+    assert second_started.is_set()
+
+
+def test_model_capacity_allows_mixed_stages_up_to_both_limits():
+    capacity = ModelTaskCapacity(3, request_limit=5)
+    first, second, third, fourth = (object() for _ in range(4))
+    assert capacity.try_acquire(first, 3)
+    assert capacity.try_acquire(second, 1)
+    assert capacity.try_acquire(third, 1)
+    assert not capacity.try_acquire(fourth, 1)
+    capacity.release(second)
+    assert capacity.try_acquire(fourth, 1)
+    capacity.release(first)
+    capacity.release(third)
+    capacity.release(fourth)
+
+
+def test_model_capacity_rejects_unreservable_task():
+    capacity = ModelTaskCapacity(6, request_limit=2)
+    try:
+        capacity.try_acquire(object(), 3)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an oversized reservation would wait forever")
