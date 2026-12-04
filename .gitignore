@@ -24,6 +24,7 @@ frontend/playwright-report/
 frontend/vite.config.js
 frontend/vite.config.d.ts
 data/uploads/
+data/*credentials*.txt
 data/web/teacher/
 data/eval/m6/private-images/
 data/eval/m6/results*.json

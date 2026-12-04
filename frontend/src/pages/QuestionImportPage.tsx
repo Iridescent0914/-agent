@@ -506,6 +506,7 @@ export function QuestionImportPage() {
     setProgress(0)
     const request = new XMLHttpRequest()
     request.open('POST', apiUrl('/question-imports'))
+    request.withCredentials = true
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) setProgress(Math.round(event.loaded / event.total * 100))
     }

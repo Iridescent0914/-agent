@@ -120,6 +120,25 @@ class Question(TimestampMixin, Base):
     main_knowledge_point: Mapped[KnowledgePoint] = relationship()
 
 
+class ImportTeacher(TimestampMixin, Base):
+    __tablename__ = "import_teachers"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    username: Mapped[str] = mapped_column(String(80), unique=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(200), nullable=False)
+    is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class ImportTeacherSession(TimestampMixin, Base):
+    __tablename__ = "import_teacher_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("import_teachers.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
 class QuestionImportBatch(TimestampMixin, Base):
     __tablename__ = "question_import_batches"
     __table_args__ = (
@@ -130,6 +149,8 @@ class QuestionImportBatch(TimestampMixin, Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     owner_scope: Mapped[str] = mapped_column(String(80), nullable=False, default="internal-demo")
+    teacher_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("import_teachers.id", ondelete="RESTRICT"), nullable=True, index=True)
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     catalog_snapshot_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     source_mode: Mapped[str] = mapped_column(String(32), nullable=False)

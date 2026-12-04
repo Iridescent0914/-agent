@@ -74,6 +74,8 @@ class Settings(BaseSettings):
         return self
 
     question_import_dir: Path = Path(__file__).resolve().parents[3] / "data" / "uploads" / "question_imports"
+    question_import_auth_enabled: bool = True
+    question_import_secure_cookies: bool = False
     question_import_max_file_bytes: int = 30 * 1024 * 1024
     question_import_max_batch_bytes: int = 60 * 1024 * 1024
     question_import_max_pdf_pages: int = 50

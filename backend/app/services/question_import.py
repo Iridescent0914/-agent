@@ -201,7 +201,7 @@ def _purge_files(db: Session, batch: QuestionImportBatch, *, now: datetime) -> N
 
 
 def create_batch(db: Session, *, source_mode: str,
-                 files: list[tuple[str, str, bytes]]) -> QuestionImportBatch:
+                 files: list[tuple[str, str, bytes]], teacher_id: uuid.UUID | None = None) -> QuestionImportBatch:
     settings = get_settings()
     if source_mode not in MODES:
         raise ImportProblem("INVALID_FILE", "文件场景无效")
@@ -217,15 +217,21 @@ def create_batch(db: Session, *, source_mode: str,
         "mode": source_mode, "catalog": catalog_hash,
         "files": [(role, hashlib.sha256(data).hexdigest()) for _, _, role, data in validated],
     }
+    if teacher_id is not None:
+        fingerprint_data["teacher_id"] = str(teacher_id)
     if any(role == "questions" and media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
            for (media_type, _), _, role, _ in validated):
         fingerprint_data["docx_conversion_version"] = DOCX_CONVERSION_VERSION
     request_hash = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
     # The transaction lock makes idempotency and the configured batch limit atomic across workers.
-    lock_key = 0x51494D504F5254  # One owner scope in the internal S1 deployment.
+    lock_key = (
+        int.from_bytes(hashlib.sha256(teacher_id.bytes).digest()[:8], "big", signed=True)
+        if teacher_id else 0x51494D504F5254
+    )
     db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
     existing = db.scalar(select(QuestionImportBatch).where(
         QuestionImportBatch.owner_scope == OWNER_SCOPE,
+        QuestionImportBatch.teacher_id == teacher_id,
         QuestionImportBatch.request_fingerprint == request_hash,
         QuestionImportBatch.files_purged_at.is_(None),
     ))
@@ -238,6 +244,7 @@ def create_batch(db: Session, *, source_mode: str,
         db.flush()
     retained = list(db.scalars(select(QuestionImportBatch).where(
         QuestionImportBatch.owner_scope == OWNER_SCOPE,
+        QuestionImportBatch.teacher_id == teacher_id,
         QuestionImportBatch.files_purged_at.is_(None),
     ).order_by(QuestionImportBatch.created_at, QuestionImportBatch.id).with_for_update()))
     if len(retained) >= settings.question_import_recent_batches:
@@ -251,7 +258,7 @@ def create_batch(db: Session, *, source_mode: str,
         _purge_files(db, removable, now=now)
         db.flush()
     batch = QuestionImportBatch(
-        id=uuid.uuid4(), owner_scope=OWNER_SCOPE, request_fingerprint=request_hash,
+        id=uuid.uuid4(), owner_scope=OWNER_SCOPE, teacher_id=teacher_id, request_fingerprint=request_hash,
         catalog_snapshot_sha256=catalog_hash, source_mode=source_mode,
         status="uploaded", stage="files_saved", files=[], checkpoint={},
         expires_at=now + timedelta(hours=settings.question_import_retention_hours),

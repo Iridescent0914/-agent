@@ -25,7 +25,7 @@ export class ApiError extends Error {
 }
 
 async function apiRequest<T>(path: string, options: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, options)
+  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, credentials: 'include' })
   if (!response.ok) {
     let message = `请求失败（${response.status}）`
     let code: string | undefined

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, Header, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -21,6 +21,7 @@ from app.services.question_import import (
     create_teacher_candidate, delete_cancelled_batch, delete_teacher_candidate, get_batch, require_s2_operator_token,
     retry_batch, update_candidate,
 )
+from app.services.import_teacher_auth import PrivateImportRoute, owned_batches
 from app.services.question_import_s2_worker import skip_incomplete_s2_page, start_s2
 from app.services.question_import_s3 import reconcile_source_answers
 from app.services.question_import_s3_global import dedupe_batch
@@ -49,7 +50,7 @@ from app.services.question_import_s6_commit import (
 )
 
 
-router = APIRouter(prefix="/question-imports", tags=["question-imports"])
+router = APIRouter(prefix="/question-imports", tags=["question-imports"], route_class=PrivateImportRoute)
 
 
 class BatchOut(BaseModel):
@@ -139,6 +140,7 @@ class ImageLinkRequest(BaseModel):
 
 @router.post("", response_model=BatchOut, status_code=201)
 async def upload_batch(
+    request: Request,
     response: Response,
     source_mode: str = Form(...),
     question_file: UploadFile = File(...),
@@ -155,24 +157,34 @@ async def upload_batch(
         if len(secondary) > limit:
             raise ImportProblem("FILE_LIMIT_EXCEEDED", "答案文件超过单文件上限", 413)
         files.append(("answers", answer_file.filename or "", secondary))
-    batch = create_batch(db, source_mode=source_mode, files=files)
+    teacher = getattr(request.state, "import_teacher", None)
+    batch = create_batch(db, source_mode=source_mode, files=files,
+                         teacher_id=teacher.id if teacher else None)
     if batch.reused_existing:
         response.status_code = 200
     return batch
 
 
 @router.get("", response_model=list[BatchOut])
-def list_batches(db: Session = Depends(get_db)):
-    return list(db.scalars(select(QuestionImportBatch).where(
-        QuestionImportBatch.owner_scope == OWNER_SCOPE
-    ).order_by(QuestionImportBatch.created_at.desc(), QuestionImportBatch.id.desc()).limit(100)))
+def list_batches(request: Request, db: Session = Depends(get_db)):
+    teacher = getattr(request.state, "import_teacher", None)
+    query = select(QuestionImportBatch).where(QuestionImportBatch.owner_scope == OWNER_SCOPE)
+    if teacher:
+        query = query.where(owned_batches(teacher))
+    return list(db.scalars(query.order_by(
+        QuestionImportBatch.created_at.desc(), QuestionImportBatch.id.desc(),
+    ).limit(100)))
 
 
 @router.get("/page", response_model=BatchPage)
-def page_batches(status_filter: str = Query("all", pattern="^(all|active|completed|ended_partial|cancelled|failed)$"),
+def page_batches(request: Request,
+                 status_filter: str = Query("all", pattern="^(all|active|completed|ended_partial|cancelled|failed)$"),
                  page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=50),
                  db: Session = Depends(get_db)):
     query = select(QuestionImportBatch).where(QuestionImportBatch.owner_scope == OWNER_SCOPE)
+    teacher = getattr(request.state, "import_teacher", None)
+    if teacher:
+        query = query.where(owned_batches(teacher))
     if status_filter == "active":
         query = query.where(QuestionImportBatch.status.not_in((
             "completed", "completed_with_unassigned", "ended_partial", "cancelled", "failed")))
