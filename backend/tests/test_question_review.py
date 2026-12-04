@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.core.database import SessionLocal, get_db
 from app.main import app
-from app.models import Assignment, PaperInstance, Question, Student
+from app.models import Assignment, PaperInstance, Question, SchoolClass, Student
 from app.schemas.questions import QuestionAnswerItemInput
 from app.services.grading.contracts import GradeResult
 from app.services.paper_snapshots import new_item, snapshot_payload
@@ -210,11 +210,15 @@ def test_question_cannot_enter_machine_ready_pool_with_unlabeled_literacy(client
 
 
 def test_paper_publish_rejects_invalid_literacy_snapshot(client, db):
-    student = db.scalar(
-        select(Student)
-        .where(Student.archived_at.is_(None), Student.class_id.is_not(None))
-        .order_by(Student.student_code)
+    school_class = SchoolClass(name="发布校验班-" + uuid4().hex[:12])
+    db.add(school_class)
+    db.flush()
+    student = Student(
+        student_code="PUB" + uuid4().hex[:20], display_name="发布校验学生",
+        class_id=school_class.id, class_name=school_class.name,
     )
+    db.add(student)
+    db.flush()
     question = db.scalar(
         select(Question)
         .where(
@@ -223,7 +227,7 @@ def test_paper_publish_rejects_invalid_literacy_snapshot(client, db):
         )
         .order_by(Question.original_qid)
     )
-    assert student is not None and question is not None
+    assert question is not None
     assignment = Assignment(
         title="非法素养快照发布测试",
         class_id=student.class_id,
