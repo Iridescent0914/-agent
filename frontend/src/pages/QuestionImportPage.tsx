@@ -123,7 +123,7 @@ type CatalogReviewMatch = {
   id: string; question_id: string | null; original_qid: string; kind: 'exact' | 'nearby'
   similarity: number | null; evidence: { differences?: string[]; image_relation?: string | null;
     answer_text_differs?: boolean | null }
-  decision: 'pending' | 'skip_existing' | 'keep_variant' | 'unrelated'; reason: string | null
+  decision: 'pending' | 'skip_existing' | 'not_duplicate' | 'keep_variant' | 'unrelated'; reason: string | null
   catalog_stale: boolean; catalog_unverifiable: boolean; question_text: string | null
   options: unknown; reference_answer_raw: string | null
 }
@@ -133,6 +133,9 @@ type CatalogReviewResult = { batch_id: string; items: Array<{
   near_review_min_similarity?: number | null;
   checked_at: string | null; matches: CatalogReviewMatch[]
 }> }
+
+const isNotDuplicateDecision = (decision: CatalogReviewMatch['decision']) =>
+  decision === 'not_duplicate' || decision === 'keep_variant' || decision === 'unrelated'
 
 type S5Problem = { code: string; message: string }
 type S5Summary = { counts: {
@@ -1465,7 +1468,7 @@ export function QuestionImportPage() {
             <Space wrap><Typography.Text strong>题库编号 {match.original_qid}</Typography.Text>
               {match.question_id && <a href={`/questions/${match.question_id}`} target="_blank" rel="noopener noreferrer">打开正式题详情核对</a>}
               <Tag color={match.kind === 'exact' ? 'warning' : 'blue'}>{match.kind === 'exact' ? '相同题' : '可能相似'}</Tag>
-              <Tag color={match.decision === 'pending' ? 'default' : 'green'}>{match.decision === 'skip_existing' ? '题库已有此题，不再入库' : match.decision === 'keep_variant' ? '已确认独立变式' : match.decision === 'unrelated' ? '已判为无关题' : '待决定'}</Tag>
+              <Tag color={match.decision === 'pending' ? 'default' : 'green'}>{match.decision === 'skip_existing' ? '题库已有此题，不再入库' : isNotDuplicateDecision(match.decision) ? '已确认不是重复题' : '待决定'}</Tag>
               {(match.catalog_stale || match.catalog_unverifiable) && <Tag color="warning">{match.catalog_stale ? '正式题内容已变化' : '正式题内容无法自动核验，请人工核对'}</Tag>}
             </Space>
             {match.question_text && <div><Typography.Text>题干：{match.question_text.replace(/\[ASSET:[^\]]+\]/g, '[题图]').slice(0, 300)}</Typography.Text></div>}
@@ -1477,8 +1480,7 @@ export function QuestionImportPage() {
             {match.reason && <div><Typography.Text type="secondary">判断理由：{match.reason}</Typography.Text></div>}
             {canEditCandidates && !catalogStale && <Space wrap style={{ marginTop: 8 }}>
               {match.decision !== 'skip_existing' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'skip_existing')}>题库已有此题，不再入库</Button>}
-              {match.kind === 'nearby' && match.decision !== 'keep_variant' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'keep_variant')}>确认独立变式</Button>}
-              {match.kind === 'nearby' && match.decision !== 'unrelated' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'unrelated')}>与此题无关</Button>}
+              {match.kind === 'nearby' && !isNotDuplicateDecision(match.decision) && <Button size="small" onClick={() => openCatalogDecision(item, match, 'not_duplicate')}>不是重复题，继续审核</Button>}
               {match.decision !== 'pending' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'pending')}>撤销决定</Button>}
             </Space>}
           </Card>)}
@@ -1638,7 +1640,7 @@ export function QuestionImportPage() {
       onOk={() => void saveCatalogDecision()}>
       {catalogDecisionDraft && <>
         <Typography.Paragraph>候选第 {catalogDecisionDraft.item.ordinal} 题与题库编号 {catalogDecisionDraft.match.original_qid}：
-          {catalogDecisionDraft.decision === 'skip_existing' ? '题库已有此题，本批候选题不再作为新题入库；题库中的原题继续保留。' : catalogDecisionDraft.decision === 'keep_variant' ? '确认作为独立变式' : catalogDecisionDraft.decision === 'unrelated' ? '判为无关题' : '撤销原决定'}</Typography.Paragraph>
+          {catalogDecisionDraft.decision === 'skip_existing' ? '题库已有此题，本批候选题不再作为新题入库；题库中的原题继续保留。' : isNotDuplicateDecision(catalogDecisionDraft.decision) ? '确认不是重复题，之后仍需完成入库审核和正式提交。' : '撤销原决定'}</Typography.Paragraph>
         {catalogDecisionDraft.decision !== 'pending' && <Input.TextArea value={catalogDecisionReason} maxLength={500}
           rows={3} placeholder="判断理由（可选）"
           onChange={(event) => setCatalogDecisionReason(event.target.value)} />}
@@ -1843,7 +1845,7 @@ export function QuestionImportPage() {
               {(activeReviewCatalog.candidate_stale || activeReviewCatalog.catalog_stale) && <Alert type="warning" showIcon message="查重记录已过期，请重新检查" />}
               {activeReviewCatalog.matches.length === 0 && <Typography.Text type="secondary">本次检查未发现需要人工决定的匹配。</Typography.Text>}
               {activeReviewCatalog.matches.map((match) => <Card key={match.id} size="small" style={{ marginBottom: 8 }}>
-                <Space wrap><Tag color={match.kind === 'exact' ? 'orange' : 'blue'}>{match.kind === 'exact' ? '相同题' : '可能相似'}</Tag><Typography.Text strong>{match.original_qid}</Typography.Text><Typography.Text type="secondary">{match.decision === 'pending' ? '待决定' : match.decision === 'skip_existing' ? '题库已有，不再入库' : match.decision === 'keep_variant' ? '独立变式' : '无关'}</Typography.Text></Space>
+                <Space wrap><Tag color={match.kind === 'exact' ? 'orange' : 'blue'}>{match.kind === 'exact' ? '相同题' : '可能相似'}</Tag><Typography.Text strong>{match.original_qid}</Typography.Text><Typography.Text type="secondary">{match.decision === 'pending' ? '待决定' : match.decision === 'skip_existing' ? '题库已有，不再入库' : '不是重复题'}</Typography.Text></Space>
                 {match.question_text && <RichQuestionText text={match.question_text.replace(/\[ASSET:[^\]]+\]/g, '[题图]')} assets={[]} />}
                 {catalogOptionRows(match.options).map((option) => <RichQuestionText key={option.key} text={`${option.key}. ${option.text}`} assets={[]} />)}
                 {match.question_id && <a href={`/questions/${match.question_id}`} target="_blank" rel="noopener noreferrer">打开正式题详情核对</a>}

@@ -26,6 +26,8 @@ from app.services.question_import_s4_near import (
     catalog_near_matches,
 )
 
+NON_DUPLICATE_DECISIONS = frozenset({"not_duplicate", "keep_variant", "unrelated"})
+
 
 def _candidate_signature(db: Session, batch_id: uuid.UUID, item: QuestionImportItem) -> str:
     key = _candidate_key(db, batch_id, item)
@@ -297,9 +299,9 @@ def decide_catalog_match(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
                      or (match.evidence or {}).get("manual_signature")
                      != _catalog_snapshot_signature(question)))):
         raise ImportProblem("CATALOG_CHANGED", "正式题已变化，请重新检查", 409)
-    if decision not in {"pending", "skip_existing", "keep_variant", "unrelated"}:
+    if decision not in {"pending", "skip_existing", *NON_DUPLICATE_DECISIONS}:
         raise ImportProblem("INVALID_CANDIDATE", "查重决定无效")
-    if match.kind == "exact" and decision in {"keep_variant", "unrelated"}:
+    if match.kind == "exact" and decision in NON_DUPLICATE_DECISIONS:
         raise ImportProblem("EXACT_DUPLICATE", "精确重复题只能跳过或保持待决定", 409)
     reason = reason.strip() if isinstance(reason, str) else None
     reason = reason or None

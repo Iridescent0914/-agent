@@ -98,7 +98,8 @@ def test_expired_batch_without_images_cannot_commit_or_complete(db):
     assert complete_import_batch(db, batch.id, automatic=True) is None
 
 
-def test_new_near_match_blocks_commit_until_s4_decision_and_s5_reapproval(db):
+@pytest.mark.parametrize("non_duplicate_decision", ["not_duplicate", "keep_variant", "unrelated"])
+def test_new_near_match_blocks_commit_until_s4_decision_and_s5_reapproval(db, non_duplicate_decision):
     batch, item, _ = _case(db)
     approval = decide_item(db, batch.id, item.id, S5ItemDecisionRequest(
         expected_revision=item.revision, decision="approved", route="library_only"))
@@ -135,7 +136,7 @@ def test_new_near_match_blocks_commit_until_s4_decision_and_s5_reapproval(db):
                     if row["question_id"] == str(formal.id))
     assert reviewed["decision"] == "pending"
     decide_catalog_match(db, batch.id, item.id, uuid.UUID(reviewed["id"]),
-                         expected_revision=item.revision, decision="unrelated", reason=None)
+                         expected_revision=item.revision, decision=non_duplicate_decision, reason=None)
     assert not next(row for row in read_item_reviews(db, batch.id)["items"]
                     if row["item_id"] == str(item.id))["valid"]
     approval = decide_item(db, batch.id, item.id, S5ItemDecisionRequest(

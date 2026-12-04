@@ -10,6 +10,7 @@ from app.models import Question
 from app.schemas.question_import_s6 import S6PreflightRequest
 from app.services.question_import import import_batch_expired
 from app.services.question_import_s4_near import catalog_near_matches
+from app.services.question_import_s4_review import NON_DUPLICATE_DECISIONS
 from app.services.question_import_s5_preflight import _context
 from app.services.question_import_s5_review import read_item_reviews
 
@@ -70,7 +71,7 @@ def preflight_commit(db: Session, batch_id: uuid.UUID,
         fresh_near = (near.get(str(selection.item_id)) or {}).get("near_matches") or []
         if any((record := reviewed_by_question.get(row["question_id"])) is None
                or record["kind"] != "nearby"
-               or record["decision"] not in {"keep_variant", "unrelated"}
+               or record["decision"] not in NON_DUPLICATE_DECISIONS
                or record["catalog_stale"] for row in fresh_near):
             blockers.append(_problem("NEW_NEAR_MATCH_REVIEW_REQUIRED",
                                      "正式题库出现尚未判断的相近题，请返回题库查重重新检查并判断，然后重新确认入库审核"))

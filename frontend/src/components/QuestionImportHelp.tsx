@@ -62,7 +62,7 @@ export function QuestionImportHelp() {
         },
         {
           key: 'catalog', label: '题库查重发现相同题，或提示查重结果已失效？',
-          children: <Typography.Paragraph>精确重复题只能跳过已有题；相似题需核对题目、答案与题图，再决定跳过、保留独立变式或判为无关。修改候选题、题图或题库内容变化后，旧查重决定可能失效，请重新点击“检查题库重复”。</Typography.Paragraph>,
+          children: <Typography.Paragraph>精确重复时，本批候选题只能决定不再入库；相似题需核对题目、答案与题图，再决定“题库已有此题，不再入库”或“不是重复题，继续审核”。修改候选题、题图或题库内容变化后，旧查重决定可能失效，请重新点击“检查题库重复”。</Typography.Paragraph>,
         },
         {
           key: 'route', label: '“仅题目入库”和“题目与答案直接入池”有什么区别？',

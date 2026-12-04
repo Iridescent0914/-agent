@@ -134,7 +134,7 @@ def test_exact_decision_is_saved_and_content_change_invalidates_it(db):
 
     with pytest.raises(ImportProblem) as invalid:
         decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
-                             expected_revision=item.revision, decision="keep_variant", reason="不同")
+                             expected_revision=item.revision, decision="not_duplicate", reason="不同")
     assert invalid.value.code == "EXACT_DUPLICATE"
 
     saved = decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
@@ -163,7 +163,7 @@ def test_exact_decision_is_saved_and_content_change_invalidates_it(db):
     assert item.payload["teacher_decision"] == "pending"
 
 
-def test_near_variant_reason_optional_and_formal_content_change_invalidates(db):
+def test_near_not_duplicate_reason_optional_and_formal_content_change_invalidates(db):
     batch_id, item, question = _scenario(db, candidate_text="计算 1+3 米，结果是多少？",
                                          catalog_text="计算 1+2 米，结果是多少？")
     review = run_catalog_review(db, batch_id)
@@ -171,11 +171,11 @@ def test_near_variant_reason_optional_and_formal_content_change_invalidates(db):
                  if value["question_id"] == str(question.id))
     assert match["kind"] == "nearby"
     saved = decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
-                                 expected_revision=item.revision, decision="keep_variant",
+                                 expected_revision=item.revision, decision="not_duplicate",
                                  reason=" ")
     selected = next(value for value in saved["items"][0]["matches"]
                     if value["question_id"] == str(question.id))
-    assert selected["decision"] == "keep_variant"
+    assert selected["decision"] == "not_duplicate"
     assert selected["reason"] is None
     assert item.payload["teacher_decision"] == "pending"
 
