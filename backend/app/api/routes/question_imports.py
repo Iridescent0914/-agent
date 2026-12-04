@@ -18,7 +18,8 @@ from app.schemas.question_import_s5 import (
 from app.schemas.question_import_s6 import S6CommitRequest, S6PreflightRequest
 from app.services.question_import import (
     OWNER_SCOPE, ImportProblem, active_candidate, cancel_batch, create_batch,
-    create_teacher_candidate, delete_cancelled_batch, delete_teacher_candidate, get_batch, retry_batch, update_candidate,
+    create_teacher_candidate, delete_cancelled_batch, delete_teacher_candidate, get_batch, require_s2_operator_token,
+    retry_batch, update_candidate,
 )
 from app.services.question_import_s2_worker import skip_incomplete_s2_page, start_s2
 from app.services.question_import_s3 import reconcile_source_answers
@@ -515,6 +516,7 @@ def rerun_label_suggestions(batch_id: UUID, request: S3ReviewRequest,
 def run_batch_dedup(batch_id: UUID, request: S3ReviewRequest, db: Session = Depends(get_db),
                     operator_token: str | None = Header(None, alias="X-Import-S2-Token")):
     from app.services.question_import_capacity import model_task_slot
+    require_s2_operator_token(operator_token)
     with model_task_slot():
         return dedupe_batch(db, batch_id, budget_cny=request.budget_cny, operator_token=operator_token)
 

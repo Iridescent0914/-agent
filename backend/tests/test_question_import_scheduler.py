@@ -3,8 +3,15 @@ from __future__ import annotations
 import asyncio
 import importlib
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
+import pytest
+
+from app.api.routes.question_imports import S3ReviewRequest, run_batch_dedup
 from app.main import _question_import_loop, _run_import_one
+from app.services.question_import import ImportProblem
 import app.services.question_import_capacity as import_capacity
 from app.services.question_import_capacity import ModelTaskCapacity
 
@@ -261,3 +268,49 @@ def test_model_capacity_rejects_unreservable_task():
         pass
     else:
         raise AssertionError("an oversized reservation would wait forever")
+
+
+def test_many_contending_model_tasks_finish_within_both_capacity_limits():
+    capacity = ModelTaskCapacity(6, request_limit=9)
+    requests_per_task = [3, 2, 1] * 10
+    start = threading.Barrier(len(requests_per_task) + 1)
+    lock = threading.Lock()
+    active = reserved = peak_active = peak_reserved = 0
+
+    def run(requests: int) -> None:
+        nonlocal active, reserved, peak_active, peak_reserved
+        ticket = object()
+        start.wait(timeout=5)
+        capacity.acquire(ticket, requests)
+        try:
+            with lock:
+                active += 1
+                reserved += requests
+                peak_active = max(peak_active, active)
+                peak_reserved = max(peak_reserved, reserved)
+            time.sleep(0.02)
+        finally:
+            with lock:
+                active -= 1
+                reserved -= requests
+            capacity.release(ticket)
+
+    with ThreadPoolExecutor(max_workers=len(requests_per_task)) as pool:
+        futures = [pool.submit(run, requests) for requests in requests_per_task]
+        start.wait(timeout=5)
+        for future in futures:
+            future.result(timeout=5)
+
+    assert 1 < peak_active <= 6
+    assert peak_reserved <= 9
+    assert active == reserved == capacity.waiting_count == 0
+
+
+def test_invalid_manual_dedupe_does_not_wait_for_model_capacity(monkeypatch):
+    def fail_if_capacity_requested():
+        pytest.fail("invalid operator token entered the model queue")
+
+    monkeypatch.setattr(import_capacity, "model_task_slot", fail_if_capacity_requested)
+    with pytest.raises(ImportProblem) as error:
+        run_batch_dedup(uuid4(), S3ReviewRequest(budget_cny=1), db=None, operator_token=None)
+    assert error.value.code == "S2_OPERATOR_REQUIRED"
