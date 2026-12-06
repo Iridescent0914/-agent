@@ -71,13 +71,17 @@ def configuration(settings=None) -> dict:
 
 def payload_for(request: dict, config: dict) -> dict:
     request = ContextualEquivalenceRequest.model_validate(request).model_dump()
+    response_schema = ContextualEquivalenceResponse.model_json_schema()
+    # Bind the response to this invocation instead of asking the model to copy
+    # an arbitrary UUID correctly. Server-side identity checks remain required.
+    response_schema["properties"]["request_id"]["enum"] = [request["request_id"]]
     return {
         "model": config["model"], "stream": False, "enable_thinking": False,
         "max_tokens": config["max_output_tokens"],
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                      {"role": "user", "content": canonical_json(request)}],
         "response_format": {"type": "json_schema", "json_schema": {
-            "name": "contextual_answer_judgment", "strict": True, "schema": ContextualEquivalenceResponse.model_json_schema(),
+            "name": "contextual_answer_judgment", "strict": True, "schema": response_schema,
         }},
     }
 

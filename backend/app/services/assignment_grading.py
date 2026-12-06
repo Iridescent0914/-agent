@@ -512,7 +512,8 @@ def _retry_tasks(db, job, *, vision):
         report = paper_equivalence.preview(db, job.paper_instance_id)
         for unit in report["units"]:
             task = unit["task"]
-            if unit["eligible"] and task and task["status"] in {"failed", "cancelled", "succeeded"}:
+            if (unit["eligible"] and task and task["status"] in {"failed", "cancelled", "succeeded"}
+                    and not task["adoptable"]):
                 assessment.task_action(db, UUID(task["id"]), "rerun", "教师点击重试异常批改")
 
 

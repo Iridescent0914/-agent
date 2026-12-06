@@ -369,6 +369,48 @@ def test_reextract_unconfirmed_identity_preserves_original_authorization(real_co
     assert read(real_context, run_id)["status"] == "completed"
 
 
+def test_retry_reuses_successful_blanks_when_another_blank_has_invalid_response(real_context):
+    from app.models import AssessmentCall
+    db, _, paper, _, _ = real_context
+    photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context); complete_vision(real_context); tick(real_context); tick(real_context)
+    good, bad = complete_equivalence(db, paper)
+    good_id, good_result = good.id, deepcopy(good.result)
+    bad.status, bad.error_code, bad.result = "failed", "MODEL_SCHEMA_INVALID", None
+    bad_call = db.scalar(select(AssessmentCall).where(AssessmentCall.task_id == bad.id))
+    bad_call.status, bad_call.error_code, bad_call.parsed_response = "failed", "MODEL_SCHEMA_INVALID", None
+    db.commit(); tick(real_context)
+    result = read(real_context, run_id)
+    assert result["status"] == "needs_attention"
+    submission_id = result["jobs"][0]["submission_id"]
+
+    service.action(db, paper.assignment_id, run_id, "retry",
+        AssignmentGradingAction(expected_revision_no=result["revision_no"]))
+    db.commit()
+    queued = list(db.scalars(select(AssessmentTask).where(AssessmentTask.status == "queued")))
+    assert len(queued) == 1 and queued[0].rerun_of == bad.id
+    assert db.scalar(select(func.count()).select_from(AssessmentTask)) == 3
+    assert db.get(AssessmentTask, good_id).result == good_result
+    assert db.scalar(select(func.count()).select_from(AssessmentCall).where(AssessmentCall.task_id == good_id)) == 1
+
+    task = queued[0]
+    task.status, task.completed_at = "succeeded", now()
+    task.result = {"schema_version": "stage6-equivalence-response-v2", "request_id": task.request_payload["request_id"],
+        "verdict": "equivalent", "reason_code": "contextual_match", "explanation": "离线重试夹具"}
+    db.add(AssessmentCall(task_id=task.id, call_no=1, lease_token=uuid4(), status="succeeded",
+        parsed_response=deepcopy(task.result), usage={"synthetic": False, "usage_status": "known", "cost_cny": 0},
+        started_at=now(), completed_at=now()))
+    db.commit(); tick(real_context)
+    final = read(real_context, run_id)
+    assert final["status"] == "completed", final["jobs"]
+    assert final["jobs"][0]["submission_id"] == submission_id
+    assert db.scalar(select(func.count()).select_from(Submission)) == 1
+    assert db.scalar(select(func.count()).select_from(AssessmentCall)) == 3
+    db.refresh(bad_call)
+    assert bad_call.status == "failed" and bad_call.error_code == "MODEL_SCHEMA_INVALID"
+
+
 def test_vision_budget_failure_can_resume_only_after_explicit_retry(real_context, monkeypatch):
     from app.services import vision_page_worker
     db, factory, paper, _, _ = real_context

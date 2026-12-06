@@ -72,6 +72,7 @@ def test_real_transport_whitelist_and_audit_without_grading(real_context):
         assert data["max_tokens"] == 512
         pair = json.loads(data["messages"][1]["content"])
         assert set(pair) == {"schema_version", "request_id", "reference_answer", "student_answer", "answer_context"}
+        assert data["response_format"]["json_schema"]["schema"]["properties"]["request_id"]["enum"] == [pair["request_id"]]
         assert pair["reference_answer"] == "x+x" and pair["student_answer"] == "2x"
         assert "PRIVATE_" not in req.content.decode()
         return httpx.Response(200, json=completion(req))
@@ -97,6 +98,27 @@ def test_reject_wrong_region_or_credential_destination(real_context, monkeypatch
     monkeypatch.setattr(get_settings(), "stage6_equivalence_base_url", url)
     with pytest.raises(ValueError):
         configuration()
+
+
+def test_wrong_request_id_rejects_a_valid_verdict_without_writing_grades(real_context):
+    db, factory, *_ = real_context
+    before = protected_counts(db)
+    task = create(real_context)
+
+    def handle(req):
+        body = completion(req)
+        value = json.loads(body["choices"][0]["message"]["content"])
+        value["request_id"] = str(uuid4())
+        body["choices"][0]["message"]["content"] = canonical_json(value)
+        return httpx.Response(200, json=body)
+
+    assert process_one(factory, adapter(handle))
+    task = fresh(db, task)
+    assert task.status == "failed" and task.error_code == "MODEL_SCHEMA_INVALID"
+    assert task.result is None
+    call = db.scalar(select(AssessmentCall).where(AssessmentCall.task_id == task.id))
+    assert call.status == "failed" and call.usage["usage_status"] == "known"
+    assert budget_state(db)["calls"] == 1 and protected_counts(db) == before
 
 
 def test_missing_key_is_configuration_error_and_preview_stays_read_only(real_context, monkeypatch):
