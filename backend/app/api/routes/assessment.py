@@ -61,6 +61,10 @@ def status(db: Session = Depends(get_db)):
     return {"enabled": settings.stage6_enabled, "provider": settings.stage6_equivalence_provider,
             "model": config.get("model"), "config_error": config_error,
             "policy_version": service.POLICY_VERSION,
+            "concurrency": {"vision": settings.stage6_vision_concurrency, "text": settings.stage6_text_concurrency,
+                "per_teacher": settings.stage6_per_teacher_concurrency,
+                "workers": {"identity": settings.stage6_answer_upload_workers, "page": settings.stage6_vision_workers,
+                    "text": settings.stage6_text_workers, "grading": settings.stage6_grading_workers}},
             "real_provider_available": config.get("provider") == "bailian" and config_error is None,
             "budget": budget_state(db) if settings.stage6_equivalence_provider == "bailian" else None}
 

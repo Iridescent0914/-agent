@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from typing import Callable
 
@@ -95,10 +96,10 @@ async def _question_import_loop(stop: asyncio.Event, process: Callable[[], bool]
             await asyncio.wait_for(stop.wait(), timeout=max(settings.question_import_worker_interval_seconds, 5))
 
 
-async def _assessment_loop(stop: asyncio.Event) -> None:
+async def _assessment_loop(stop: asyncio.Event, executor: ThreadPoolExecutor | None = None) -> None:
     while not stop.is_set():
         try:
-            while not stop.is_set() and await asyncio.to_thread(process_assessment):
+            while not stop.is_set() and await asyncio.get_running_loop().run_in_executor(executor, process_assessment):
                 pass
         except Exception as exc:
             # SQL/provider exception text may include private answer snapshots.
@@ -107,10 +108,10 @@ async def _assessment_loop(stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), timeout=settings.stage6_worker_interval_seconds)
 
 
-async def _vision_page_loop(stop: asyncio.Event) -> None:
+async def _vision_page_loop(stop: asyncio.Event, executor: ThreadPoolExecutor | None = None) -> None:
     while not stop.is_set():
         try:
-            while not stop.is_set() and await asyncio.to_thread(process_vision_page):
+            while not stop.is_set() and await asyncio.get_running_loop().run_in_executor(executor, process_vision_page):
                 pass
         except Exception as exc:
             logger.error("stage6 page vision worker failed (%s)", type(exc).__name__)
@@ -118,10 +119,10 @@ async def _vision_page_loop(stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), timeout=settings.stage6_worker_interval_seconds)
 
 
-async def _answer_upload_loop(stop: asyncio.Event) -> None:
+async def _answer_upload_loop(stop: asyncio.Event, executor: ThreadPoolExecutor | None = None) -> None:
     while not stop.is_set():
         try:
-            while not stop.is_set() and await asyncio.to_thread(process_answer_upload):
+            while not stop.is_set() and await asyncio.get_running_loop().run_in_executor(executor, process_answer_upload):
                 pass
         except Exception as exc:
             logger.error("stage6 batch identity worker failed (%s)", type(exc).__name__)
@@ -129,10 +130,10 @@ async def _answer_upload_loop(stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), timeout=settings.stage6_worker_interval_seconds)
 
 
-async def _assignment_grading_loop(stop: asyncio.Event) -> None:
+async def _assignment_grading_loop(stop: asyncio.Event, executor: ThreadPoolExecutor | None = None) -> None:
     while not stop.is_set():
         try:
-            while not stop.is_set() and await asyncio.to_thread(process_assignment_grading):
+            while not stop.is_set() and await asyncio.get_running_loop().run_in_executor(executor, process_assignment_grading):
                 pass
         except Exception as exc:
             logger.error("stage6 assignment grading worker failed (%s)", type(exc).__name__)
@@ -161,21 +162,25 @@ async def lifespan(_: FastAPI):
                                                   paid_model=paid_model, model_requests=model_requests))
         for lane, process, count, paid_model, model_requests in import_lanes for index in range(count)
     ]
-    assessment_task = asyncio.create_task(_assessment_loop(stop))
-    vision_task = asyncio.create_task(_vision_page_loop(stop))
-    upload_tasks = [asyncio.create_task(_answer_upload_loop(stop))
+    # Import and maintenance keep the default executor. Teaching queues get
+    # reserved execution capacity even while import model requests are waiting.
+    teaching_executor = ThreadPoolExecutor(thread_name_prefix="teaching", max_workers=(settings.stage6_text_workers
+        + settings.stage6_vision_workers + settings.stage6_answer_upload_workers + settings.stage6_grading_workers))
+    assessment_tasks = [asyncio.create_task(_assessment_loop(stop, teaching_executor)) for _ in range(settings.stage6_text_workers)]
+    vision_tasks = [asyncio.create_task(_vision_page_loop(stop, teaching_executor)) for _ in range(settings.stage6_vision_workers)]
+    upload_tasks = [asyncio.create_task(_answer_upload_loop(stop, teaching_executor))
                     for _ in range(settings.stage6_answer_upload_workers)]
-    grading_task = asyncio.create_task(_assignment_grading_loop(stop))
+    grading_tasks = [asyncio.create_task(_assignment_grading_loop(stop, teaching_executor)) for _ in range(settings.stage6_grading_workers)]
     try:
         yield
     finally:
         stop.set()
         await task
         await asyncio.gather(*import_tasks)
-        await assessment_task
-        await vision_task
+        await asyncio.gather(*assessment_tasks, *vision_tasks)
         await asyncio.gather(*upload_tasks)
-        await grading_task
+        await asyncio.gather(*grading_tasks)
+        teaching_executor.shutdown(wait=True)
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)

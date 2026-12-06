@@ -12,6 +12,7 @@ from sqlalchemy import and_, or_, select, text
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.services.teaching_queue import next_candidate
 from app.models import AssessmentCall, AssessmentTask
 from app.services.assessment import _paper_item, binding_error, now
 from app.services.assessment_protocol import EquivalenceAdapter, FakeEquivalenceAdapter, parse_response
@@ -70,7 +71,8 @@ def claim_one(session_factory=SessionLocal) -> Claim | None:
             AssessmentTask.status == "queued",
             and_(AssessmentTask.status == "running", AssessmentTask.lease_until <= current),
         )
-        candidate = db.scalar(select(AssessmentTask).where(eligible).order_by(AssessmentTask.created_at, AssessmentTask.id).limit(1))
+        candidate_id = next_candidate(db, "text", current)
+        candidate = db.get(AssessmentTask, candidate_id) if candidate_id else None
         if candidate is None:
             return None
         # Same paper -> task lock order as all other writers. Revalidate before

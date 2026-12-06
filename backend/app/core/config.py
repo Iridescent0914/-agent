@@ -42,7 +42,13 @@ class Settings(BaseSettings):
     vision_max_tokens: int = 2048
     stage6_enabled: bool = False
     stage6_worker_interval_seconds: int = Field(default=5, ge=1, le=300)
-    stage6_answer_upload_workers: int = Field(default=2, ge=1, le=4)
+    stage6_answer_upload_workers: int = Field(default=3, ge=1, le=8)
+    stage6_vision_workers: int = Field(default=3, ge=1, le=8)
+    stage6_text_workers: int = Field(default=3, ge=1, le=8)
+    stage6_grading_workers: int = Field(default=2, ge=1, le=4)
+    stage6_vision_concurrency: int = Field(default=3, ge=1, le=8)
+    stage6_text_concurrency: int = Field(default=3, ge=1, le=8)
+    stage6_per_teacher_concurrency: int = Field(default=2, ge=1, le=8)
     stage6_timeout_seconds: int = Field(default=10, ge=1, le=120)
     stage6_lease_seconds: int = Field(default=30, ge=2, le=600)
     stage6_max_attempts: int = Field(default=3, ge=1, le=5)

@@ -10,6 +10,7 @@ from sqlalchemy import and_, or_, select
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.services.teaching_queue import next_candidate
 from app.models import VisionPageCall, VisionPageTask
 from app.services.assessment import AssessmentProblem, now
 from app.services.vision_pages import _context, binding_error, configuration
@@ -49,8 +50,8 @@ def claim_one(session_factory=SessionLocal):
     with session_factory.begin() as db:
         eligible = or_(VisionPageTask.status == "queued",
                        and_(VisionPageTask.status == "running", VisionPageTask.lease_until <= current))
-        candidate = db.scalar(select(VisionPageTask).where(eligible)
-                              .order_by(VisionPageTask.created_at, VisionPageTask.id).limit(1))
+        candidate_id = next_candidate(db, "page", current)
+        candidate = db.get(VisionPageTask, candidate_id) if candidate_id else None
         if candidate is None:
             return None
         paper, artifact, collection = _lock_context(db, candidate)

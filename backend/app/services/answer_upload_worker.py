@@ -11,6 +11,7 @@ from sqlalchemy import and_, exists, or_, select
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.services.teaching_queue import next_candidate
 from app.models import AnswerIdentityCall, AnswerUploadBatch, AnswerUploadImage
 from app.schemas.answer_uploads import IdentityVisionRequest, IdentityVisionResponse
 from app.services import answer_uploads as service
@@ -74,15 +75,19 @@ def claim_one(session_factory=SessionLocal):
     eligible = or_(AnswerUploadImage.status == "queued",
                    and_(AnswerUploadImage.status == "running", AnswerUploadImage.lease_until <= current))
     with session_factory.begin() as db:
-        # Lock a batch before its image. Different batches can progress in parallel.
-        has_work = exists(select(AnswerUploadImage.id).where(AnswerUploadImage.batch_id == AnswerUploadBatch.id, eligible))
+        # Admission is shared with answer extraction and rotates across teachers.
+        candidate_id = next_candidate(db, "identity", current)
+        candidate = db.get(AnswerUploadImage, candidate_id) if candidate_id else None
+        if candidate is None:
+            return None
+        # Keep the existing batch -> image lock order.
         batch = db.scalar(select(AnswerUploadBatch).where(
-            AnswerUploadBatch.status.in_(("queued", "running")), has_work)
-            .order_by(AnswerUploadBatch.created_at, AnswerUploadBatch.id).limit(1).with_for_update(skip_locked=True))
+            AnswerUploadBatch.id == candidate.batch_id, AnswerUploadBatch.status.in_(("queued", "running")))
+            .with_for_update(skip_locked=True))
         if batch is None:
             return None
-        image = db.scalar(select(AnswerUploadImage).where(AnswerUploadImage.batch_id == batch.id, eligible)
-                          .order_by(AnswerUploadImage.file_index).limit(1).with_for_update(skip_locked=True))
+        image = db.scalar(select(AnswerUploadImage).where(AnswerUploadImage.id == candidate.id, eligible)
+                          .with_for_update(skip_locked=True))
         if image is None:
             return None
         if image.status == "running":
