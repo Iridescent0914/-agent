@@ -15,6 +15,7 @@ class Settings(BaseSettings):
         "postgresql+psycopg://math_agent:math_agent_dev@localhost:5432/math_agent"
     )
     cors_origins: str = "http://localhost:5173"
+    teaching_auth_enabled: bool = True
     print_frontend_url: str = "http://localhost:5173"
     print_chromium_executable: str = ""
     print_export_timeout_seconds: int = Field(default=600, ge=30, le=1800)

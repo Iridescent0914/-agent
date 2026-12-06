@@ -30,6 +30,8 @@ a { color: inherit; }
 .app-content { width: min(1440px, 100%); margin: 0 auto; padding: 32px clamp(18px, 4vw, 56px) 56px; }
 .page-stack, .full-width { width: 100%; }
 .no-margin { margin: 0 !important; }
+.teaching-login { max-width: 440px; margin: 32px auto; }
+.teaching-account { display: flex; justify-content: flex-end; margin-bottom: 16px; overflow-wrap: anywhere; }
 .table-card .ant-card-body { padding: 0; }
 .table-card .ant-table-cell-fix-right .ant-btn { font-weight: 600; }
 .question-rich-text { white-space: pre-wrap; font-size: 16px; line-height: 2; color: #111827; }

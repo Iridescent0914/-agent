@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -59,6 +60,25 @@ def authenticate(db: Session, username: str, password: str) -> ImportTeacher | N
     teacher = db.scalar(select(ImportTeacher).where(ImportTeacher.username == normalized))
     if teacher is None or not teacher.is_active or not verify_password(password, teacher.password_hash):
         return None
+    return teacher
+
+
+def register_teacher(db: Session, username: str, password: str) -> ImportTeacher:
+    """Self-registration creates ordinary teachers only, never administrators."""
+    username = normalize_username(username)
+    if username == "admin":
+        raise HTTPException(409, "该账号为管理员保留，请使用其他账号")
+    teacher = ImportTeacher(username=username, password_hash=hash_password(password),
+                            is_admin=False, is_active=True)
+    try:
+        with db.begin_nested():
+            db.add(teacher)
+            db.flush()
+    except IntegrityError:
+        # The database uniqueness constraint also handles simultaneous signups.
+        if db.scalar(select(ImportTeacher.id).where(ImportTeacher.username == username)):
+            raise HTTPException(409, "该账号已存在，请登录或使用其他账号") from None
+        raise
     return teacher
 
 

@@ -2,6 +2,7 @@ import { Skeleton } from 'antd'
 import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from './components/AppShell'
+import { TeachingAccess, TeachingAccessProvider } from './components/TeachingAccess'
 
 const ClassAnalyticsPage = lazy(() => import('./pages/ClassAnalyticsPage').then((module) => ({ default: module.ClassAnalyticsPage })))
 const AssignmentCreatePage = lazy(() => import('./pages/AssignmentCreatePage').then((module) => ({ default: module.AssignmentCreatePage })))
@@ -23,14 +24,15 @@ const ClassManagementPage = lazy(() => import('./pages/ClassManagementPage').the
 
 export default function App() {
   return (
-    <AppShell>
+    <TeachingAccessProvider><AppShell>
       <Suspense fallback={<Skeleton active paragraph={{ rows: 10 }} />}>
         <Routes>
           <Route path="/" element={<Navigate to="/analytics" replace />} />
-          <Route path="/analytics" element={<ClassAnalyticsPage />} />
           <Route path="/questions" element={<QuestionListPage />} />
           <Route path="/question-imports" element={<ImportAccessPage />} />
           <Route path="/questions/:questionId" element={<QuestionDetailPage />} />
+          <Route element={<TeachingAccess />}>
+          <Route path="/analytics" element={<ClassAnalyticsPage />} />
           <Route path="/students" element={<StudentListPage />} />
           <Route path="/classes" element={<ClassManagementPage />} />
           <Route path="/students/:studentId" element={<StudentDetailPage />} />
@@ -44,9 +46,10 @@ export default function App() {
           <Route path="/paper-instances/:paperInstanceId" element={<PaperInstancePage />} />
           <Route path="/grading" element={<GradingQueuePage />} />
           <Route path="/paper-instances/:paperInstanceId/grading" element={<PaperGradingPage />} />
+          </Route>
           <Route path="*" element={<Navigate to="/analytics" replace />} />
         </Routes>
       </Suspense>
-    </AppShell>
+    </AppShell></TeachingAccessProvider>
   )
 }

@@ -2,6 +2,7 @@ import { ApartmentOutlined, BarChartOutlined, BookOutlined, CheckSquareOutlined,
 import { Layout, Menu, Typography } from 'antd'
 import type { ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
+import { TeachingAccount } from './TeachingAccess'
 
 const { Header, Content } = Layout
 
@@ -34,7 +35,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           ]}
         />
       </Header>
-      <Content className="app-content">{children}</Content>
+      <Content className="app-content"><TeachingAccount />{children}</Content>
     </Layout>
   )
 }

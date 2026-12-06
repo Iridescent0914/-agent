@@ -48,7 +48,8 @@ export const PrintableFrozenAnswerCard = forwardRef<AnswerCardPrintHandle, { dat
       try {
         // Sequential loading bounds memory/network usage for long papers.
         for (const number of numbers) {
-          const response = await fetch(apiUrl(`${prefix}/${artifact.id}/pages/${number}/image`), { signal: abort.signal })
+          const response = await fetch(apiUrl(`${prefix}/${artifact.id}/pages/${number}/image`), { signal: abort.signal, credentials: 'include' })
+          if (response.status === 401) window.dispatchEvent(new Event('teaching-session-expired'))
           if (!response.ok) throw new Error(`答题卡第${number}页加载失败，请重新打印`)
           const url = URL.createObjectURL(await response.blob())
           urls.push(url)

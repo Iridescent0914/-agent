@@ -75,6 +75,7 @@ async function mock(page: Page, mode: 'real' | 'fake' | 'uncertain' | 'stale' | 
   })
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname.replace('/api/v1', '')
+    if (path === '/teaching-auth/me') return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
     const method = route.request().method()
     const json = (value: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) })
     if (path === `/paper-instances/${paper}/submission`) return json(submission())

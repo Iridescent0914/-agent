@@ -205,9 +205,15 @@ class QuestionImportCommit(TimestampMixin, Base):
 
 class SchoolClass(TimestampMixin, Base):
     __tablename__ = "school_classes"
+    __table_args__ = (
+        UniqueConstraint("teacher_id", "name", name="uq_school_classes_teacher_name"),
+        Index("uq_school_classes_legacy_name", "name", unique=True, postgresql_where=text("teacher_id IS NULL")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    teacher_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("import_teachers.id", ondelete="RESTRICT"), index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
     grade: Mapped[str] = mapped_column(String(40), nullable=False, default="未设置")
     school_year: Mapped[str] = mapped_column(String(40), nullable=False, default="未设置")
     teacher_name: Mapped[str | None] = mapped_column(String(80))
@@ -220,9 +226,15 @@ class SchoolClass(TimestampMixin, Base):
 
 class Student(TimestampMixin, Base):
     __tablename__ = "students"
+    __table_args__ = (
+        UniqueConstraint("teacher_id", "student_code", name="uq_students_teacher_student_code"),
+        Index("uq_students_legacy_student_code", "student_code", unique=True, postgresql_where=text("teacher_id IS NULL")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    student_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    teacher_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("import_teachers.id", ondelete="RESTRICT"), index=True)
+    student_code: Mapped[str] = mapped_column(String(32), nullable=False)
     display_name: Mapped[str] = mapped_column(String(80), nullable=False)
     class_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("school_classes.id", ondelete="SET NULL"), index=True
@@ -316,6 +328,8 @@ class Assignment(TimestampMixin, Base):
     seed_key: Mapped[str | None] = mapped_column(String(100), unique=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
+    teacher_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("import_teachers.id", ondelete="RESTRICT"), index=True)
     class_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("school_classes.id", ondelete="RESTRICT"), index=True
     )

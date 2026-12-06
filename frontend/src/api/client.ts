@@ -27,6 +27,8 @@ export class ApiError extends Error {
 async function apiRequest<T>(path: string, options: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, { ...options, credentials: 'include' })
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/import-auth') && !path.startsWith('/question-imports')
+      && !path.startsWith('/teaching-auth')) window.dispatchEvent(new Event('teaching-session-expired'))
     let message = `请求失败（${response.status}）`
     let code: string | undefined
     let details: unknown
@@ -51,8 +53,9 @@ export function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
 }
 
 export async function downloadAssignment(assignmentId: string, filename: string, signal?: AbortSignal): Promise<void> {
-  const response = await fetch(apiUrl(`/assignments/${assignmentId}/export`), { method: 'POST', signal })
+  const response = await fetch(apiUrl(`/assignments/${assignmentId}/export`), { method: 'POST', signal, credentials: 'include' })
   if (!response.ok) {
+    if (response.status === 401) window.dispatchEvent(new Event('teaching-session-expired'))
     const body = await response.json().catch(() => ({})) as ApiErrorShape
     throw new Error(body.message || body.detail || `导出失败（${response.status}）`)
   }

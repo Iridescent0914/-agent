@@ -35,21 +35,22 @@ def budget_state(db, *, lock=False):
         # students. Reservations commit before HTTP; changing a Key doesn't reset it.
         db.execute(text("SELECT pg_advisory_xact_lock(60062026)"))
     db.flush()
-    rows = db.execute(select(AssessmentCall, AssessmentTask).join(
+    rows = db.execute(select(AssessmentCall.usage, AssessmentCall.completed_at, AssessmentCall.started_at,
+        AssessmentCall.status.label("call_status"), AssessmentTask.status.label("task_status"), AssessmentTask.lease_until).join(
         AssessmentTask, AssessmentCall.task_id == AssessmentTask.id,
     ).where(AssessmentTask.provider == "bailian", AssessmentTask.kind == "equivalence")
-      .execution_options(populate_existing=True)).all()
+      .execution_options(populate_existing=True, teaching_system_budget=True)).all()
     cost, reserved, unknown, latest_unknown_at = Decimal(0), Decimal(0), 0, None
-    for call, task in rows:
-        usage = call.usage
+    for row in rows:
+        usage = row.usage
         if usage.get("usage_status") == "known" and usage.get("cost_cny") is not None:
             cost += Decimal(str(usage["cost_cny"]))
-        elif (usage.get("usage_status") == "reserved" and call.status == "running"
-              and task.status == "running" and task.lease_until and task.lease_until > now()):
+        elif (usage.get("usage_status") == "reserved" and row.call_status == "running"
+              and row.task_status == "running" and row.lease_until and row.lease_until > now()):
             reserved += Decimal(str(usage["reserved_cost_cny"]))
         else:
             unknown += 1
-            timestamp = call.completed_at or call.started_at
+            timestamp = row.completed_at or row.started_at
             if timestamp and (latest_unknown_at is None or timestamp > latest_unknown_at):
                 latest_unknown_at = timestamp
     settings = get_settings()

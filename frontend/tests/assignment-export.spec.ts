@@ -2,6 +2,11 @@ import { expect, test } from '@playwright/test'
 
 const assignmentId = '00000000-0000-4000-8000-000000000081'
 const paperId = '00000000-0000-4000-8000-000000000082'
+test.beforeEach(async ({ page }) => {
+  await page.route('**/api/v1/teaching-auth/me', route => route.fulfill({ json: {
+    id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true,
+  } }))
+})
 const detail = {
   id: assignmentId, title: '单元练习：第一课', chapter_code: 'rational', class_id: null, class_name: '六年级',
   assignment_type: 'practice', student_count: 51, draft_count: 0, published_count: 51, invalidated_count: 2,
