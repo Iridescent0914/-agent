@@ -31,7 +31,8 @@ async function workspace(page: Page, options: { matching?: boolean; loseReply?: 
         { page_no: 1, status: 'extracted', task_id: `task-${index}-good`, task_revision_no: 3, can_retry: false, error_message: null },
         { page_no: 2, status: index === 0 && !pageRetries ? 'failed' : status === 'completed' ? 'extracted' : 'extracting',
           task_id: index === 0 && pageRetries ? 'task-retry' : `task-${index}-bad`, task_revision_no: 4,
-          can_retry: index === 0 && !pageRetries, error_message: index === 0 && !pageRetries ? '本页部分答案未提取成功，请重新提取' : null },
+          can_retry: index === 0 && !pageRetries, error_code: index === 0 && !pageRetries ? 'ANSWERS_UNREADABLE' : null,
+          error_message: index === 0 && !pageRetries ? '第 2 页 · 第 4 题（7）第 1 空：涂改答案无法辨认。请将最终答案写清楚后重新上传本页，再重试批改。' : null },
       ] : undefined,
     })),
   })
@@ -174,10 +175,13 @@ test('failed page can be reextracted while classmates run and successful pages h
   await expect(retry).toBeEnabled()
   await expect(page.getByRole('button', { name: /重新提取/ })).toHaveCount(1)
   await expect(page.getByRole('link', { name: '查看答题卡' })).toHaveCount(0)
+  await expect(page.getByText('第 2 页 · 第 4 题（7）第 1 空：涂改答案无法辨认。请将最终答案写清楚后重新上传本页，再重试批改。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: '重新上传答题卡' })).toHaveAttribute('href', '/paper-instances/paper-0/recognize?artifact_id=fixture')
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy()
   await page.locator('.ant-card').filter({ has: retry }).screenshot({ path: testInfo.outputPath('page-retry.png') })
   await retry.click()
   await expect(retry).toHaveCount(0)
+  await expect(page.getByRole('link', { name: '重新上传答题卡' })).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   state.complete()
   await expect(page.getByText('完成 3 人', { exact: true })).toBeVisible()

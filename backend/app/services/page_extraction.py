@@ -74,6 +74,27 @@ def real_result_call(db, task, parsed, *, routed=False):
              and call.error_code == "PAGE_IDENTITY_MISMATCH")), None)
 
 
+def _unreadable_message(task, parsed):
+    # Coordinates come from the frozen request, not response order or model text.
+    statuses = {answer["slot_token"]: answer["recognition_status"] for answer in parsed["answers"]}
+    reasons = {"ambiguous": "涂改答案无法辨认", "illegible": "字迹无法辨认", "missing": "作答区域未拍全"}
+    problems = [(slot, statuses[slot["slot_token"]]) for slot in task.request_payload["slots"]
+                if statuses[slot["slot_token"]] in reasons]
+    if not problems:
+        return None
+    details = [f"第 {slot['order_no']} 题（{slot['subquestion_no']}）第 {slot['blank_no']} 空：{reasons[status]}"
+               for slot, status in problems[:5]]
+    if len(problems) > 5:
+        details.append(f"另有 {len(problems) - 5} 空未能识别")
+    if any(status == "ambiguous" for _, status in problems):
+        advice = "请将最终答案写清楚后重新上传本页，再重试批改。"
+    elif any(status == "missing" for _, status in problems):
+        advice = "请补拍完整、清晰的答题页后重新上传，再重试批改。"
+    else:
+        advice = "请重新拍摄清晰照片后上传，再重试批改。"
+    return f"第 {task.page_no} 页 · {'；'.join(details)}。{advice}"
+
+
 def automatic_result(db, task):
     if task.provider == "fake" or not task.result or task.result.get("synthetic") is not False:
         raise AssessmentProblem("PAGE_RESULT_UNVERIFIED", "本页没有真实提取结果，请重新提取")
@@ -87,8 +108,9 @@ def automatic_result(db, task):
         raise AssessmentProblem("PAGE_RESULT_UNVERIFIED", "本页未能确定照片归属，请重新提取")
     if not real_result_call(db, task, parsed, routed=identity.get("source") == "matched_upload"):
         raise AssessmentProblem("PAGE_RESULT_UNVERIFIED", "本页缺少有效提取记录，请重新提取")
-    if any(answer["recognition_status"] not in {"readable", "blank"} for answer in parsed["answers"]):
-        raise AssessmentProblem("ANSWERS_UNREADABLE", "本页部分答案未提取成功，请重新提取")
+    message = _unreadable_message(task, parsed)
+    if message:
+        raise AssessmentProblem("ANSWERS_UNREADABLE", message)
     return parsed, identity
 
 

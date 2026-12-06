@@ -94,7 +94,7 @@ def read(context, run_id):
     return service.run_view(db, paper.assignment_id, run_id)
 
 
-def complete_vision(context, *, values=None, unknown=False, illegible=False, real_call=True, late=False, synthetic=False):
+def complete_vision(context, *, values=None, unknown=False, illegible=False, unreadable=None, real_call=True, late=False, synthetic=False):
     db = context[0]
     values = values or {1: "一样", 2: "负数", 3: "+30"}
     for task in db.scalars(select(VisionPageTask).where(VisionPageTask.status == "queued")):
@@ -104,8 +104,8 @@ def complete_vision(context, *, values=None, unknown=False, illegible=False, rea
             answer.update(recognition_status="blank" if text is None else "readable", answer=text)
         if unknown:
             parsed["observed_identity"]["artifact_code"] = None
-        if illegible:
-            parsed["answers"][0].update(recognition_status="illegible", answer=None)
+        if illegible or unreadable:
+            parsed["answers"][0].update(recognition_status=unreadable or "illegible", answer=None)
         task.status, task.completed_at = "needs_review", now()
         task.result = {**parsed, "identity_check": identity_check(parsed, task.snapshot["expected_identity"]), "synthetic": False}
         if real_call:
@@ -197,7 +197,8 @@ def test_text_pending_and_uncertain_are_not_scored_as_wrong(real_context):
     assert attempt.is_correct is None and attempt.grade_status == "needs_review"
 
 
-@pytest.mark.parametrize("options", [{"unknown": True}, {"illegible": True}, {"real_call": False}, {"late": True}, {"synthetic": True}])
+@pytest.mark.parametrize("options", [{"unknown": True}, {"illegible": True}, {"unreadable": "ambiguous"},
+                                      {"unreadable": "missing"}, {"real_call": False}, {"late": True}, {"synthetic": True}])
 def test_unverified_or_unreadable_pages_never_become_grades(real_context, options):
     db = real_context[0]
     photos(real_context)
@@ -207,6 +208,12 @@ def test_unverified_or_unreadable_pages_never_become_grades(real_context, option
     result = read(real_context, run_id)
     assert result["status"] == "needs_attention" and result["graded_count"] == 0
     assert protected_counts(db) == before
+    if options.get("illegible") or options.get("unreadable"):
+        reason = {"ambiguous": "涂改答案无法辨认", "missing": "作答区域未拍全"}.get(options.get("unreadable"), "字迹无法辨认")
+        page = result["jobs"][0]["pages"][0]
+        assert page["error_code"] == result["jobs"][0]["error_code"] == "ANSWERS_UNREADABLE"
+        assert f"第 1 页 · 第 3 题（1）第 1 空：{reason}" in page["error_message"]
+        assert page["error_message"] == result["jobs"][0]["error_message"]
 
 
 def test_explicit_blank_is_graded_but_missing_photos_are_not(real_context):
@@ -675,6 +682,9 @@ def test_retry_failed_page_preserves_other_pages_even_while_classmates_run(real_
     bad = tasks[-1]
     payload = deepcopy(bad.result)
     payload["answers"][0].update(recognition_status="illegible", answer=None)
+    payload["answers"][1].update(recognition_status="ambiguous", answer=None)
+    payload["answers"][2].update(recognition_status="missing", answer=None)
+    payload["answers"].reverse()  # Model output order must not change displayed coordinates.
     bad.result = payload
     call = db.scalar(select(VisionPageCall).where(VisionPageCall.task_id == bad.id))
     call.parsed_response = {key: payload[key] for key in (
@@ -685,6 +695,8 @@ def test_retry_failed_page_preserves_other_pages_even_while_classmates_run(real_
     assert view["status"] == "running"
     good_before = [(task.id, task.revision_no, deepcopy(task.result)) for task in tasks[:-1]]
     page = next(page for page in job["pages"] if page["page_no"] == bad.page_no)
+    for slot, reason in zip(bad.request_payload["slots"][:3], ("字迹无法辨认", "涂改答案无法辨认", "作答区域未拍全"), strict=True):
+        assert f"第 3 题（{slot['subquestion_no']}）第 1 空：{reason}" in page["error_message"]
     service.retry_page(db, paper.assignment_id, run_id, UUID(job["id"]), bad.page_no, retry_page_request(page))
     db.commit()
     for task_id, revision, result in good_before:

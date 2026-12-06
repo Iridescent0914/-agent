@@ -7,6 +7,7 @@ import { apiGet, apiPost } from '../api/client'
 interface ExtractionPage {
   page_no: number
   status: 'waiting' | 'missing' | 'extracting' | 'extracted' | 'failed'
+  error_code?: string | null
   error_message: string | null
   task_id: string | null
   task_revision_no: number | null
@@ -189,6 +190,8 @@ export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assi
         && <Typography.Text>答案提取完成，点击“全部批改”即可继续。</Typography.Text>}
       <Space wrap>
         {row.submission_id && <Link to={row.grading_url}>查看成绩</Link>}
+        {!row.submission_id && row.pages?.some(page => page.error_code === 'ANSWERS_UNREADABLE')
+          && <Link to={row.recognition_url}>重新上传答题卡</Link>}
         {['needs_attention', 'failed'].includes(row.status) && (!row.pages?.length || row.pages.some(page => page.status === 'missing'))
           && <Link to={row.recognition_url}>补传答题卡</Link>}
       </Space>
@@ -198,7 +201,7 @@ export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assi
     <Space direction="vertical" size="middle" className="full-width">
       <Typography.Paragraph style={{ marginBottom: 0 }}>
         点击“全部批改”后，已提取的答案直接判分，其余页面自动提取后批改并保存成绩。
-        提取失败时，只需点击对应页的“重新提取”，成功后会自动继续批改，无需人工核对。
+        提取失败时可点击对应页的“重新提取”；若提示涂改、字迹不清或未拍全，请按提示重新上传答题页后再批改。
         照片将用于已配置的识别服务，已有成绩会跳过。
       </Typography.Paragraph>
       {error && <Alert type="error" showIcon message={error} />}
