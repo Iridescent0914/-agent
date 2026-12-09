@@ -19,8 +19,7 @@ from app.services.literacy_scoring import (
 from app.services.recognition_workflow import purge_expired_recognition_images
 from app.services.question_import import purge_expired_import_files
 from app.services.question_import_s6_commit import reconcile_ready_import_batches
-from app.services.answer_pages import purge_expired_page_images
-from app.services.answer_uploads import purge_expired_upload_images
+from app.services.answer_image_cleanup import run_due_cleanup
 
 
 logger = logging.getLogger(__name__)
@@ -32,15 +31,11 @@ def run_file_maintenance() -> dict[str, int]:
         recognition_images = purge_expired_recognition_images(db)
         teacher_assets = cleanup_orphan_teacher_assets(db)
         question_import_files = purge_expired_import_files(db)
-        answer_page_images = purge_expired_page_images(db)
-        answer_upload_images = purge_expired_upload_images(db)
         db.commit()
     return {
         "recognition_images": recognition_images,
         "teacher_assets": teacher_assets,
         "question_import_files": question_import_files,
-        "answer_page_images": answer_page_images,
-        "answer_upload_images": answer_upload_images,
     }
 
 
@@ -120,12 +115,13 @@ def seconds_until_next_business_midnight(now: datetime | None = None) -> float:
     return max((next_midnight - local_now).total_seconds(), 1.0)
 
 
-def run_system_maintenance() -> dict[str, dict[str, int]]:
+def run_system_maintenance() -> dict:
     """Run file retention and daily literacy materialization catch-up."""
     with SessionLocal() as db:
         completed_import_batches = reconcile_ready_import_batches(db)
     return {
         "question_import_completion": {"completed": completed_import_batches},
         "files": run_file_maintenance(),
+        "answer_card_images": run_due_cleanup(),
         "literacy_scores": run_literacy_score_maintenance(),
     }

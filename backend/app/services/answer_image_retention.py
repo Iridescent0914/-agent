@@ -13,6 +13,7 @@ from app.models import (
     AnswerCardArtifact, AnswerUploadBatch, AnswerUploadImage, Assignment, PaperInstance, VisionPageCall, VisionPageTask,
 )
 from app.services.assessment import now
+from app.services import answer_image_policy as image_policy
 
 
 def _in_flight(db, *, image_id=None, upload_id=None, current):
@@ -111,12 +112,12 @@ def release_upload_images(db, *, batch_id=None, teacher_ids=None, current=None):
                 _defer(image, current)
             continue
         page = db.get(AnswerPageImage, image.answer_page_image_id) if image.answer_page_image_id else None
-        if image.status in {"matched", "duplicate"} and page and page.purged_at is None and page.retention_until > current:
+        if image.status in {"matched", "duplicate"} and page and image_policy.available(page, current):
             if image.image_sha256 == page.image_sha256:
                 if image.image_data is not None:
                     image.image_data = None
                     released += 1
-                image.retention_until = min(image.retention_until, page.retention_until)
+                image.retention_until = min(image_policy.deadline(image), image_policy.deadline(page))
             continue
         if image.status not in {"cancelled", "ignored"} and not (
                 image.status in {"matched", "duplicate"} and page and page.purged_at is not None):

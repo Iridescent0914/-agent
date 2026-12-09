@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import and_, exists, or_, select
 
 from app.core.config import get_settings
+from app.services import answer_image_policy as image_policy
 from app.core.database import SessionLocal
 from app.services.teaching_queue import next_candidate
 from app.models import AnswerIdentityCall, AnswerUploadBatch, AnswerUploadImage
@@ -99,7 +100,7 @@ def claim_one(session_factory=SessionLocal):
             error = "CONFIG_CHANGED"
         elif image.attempt_count >= settings.stage6_max_attempts:
             error = "MAX_ATTEMPTS_REACHED"
-        elif image.purged_at or image.retention_until <= current:
+        elif not image_policy.available(image, current):
             error = "IMAGE_EXPIRED"
         else:
             data = image.image_data
@@ -159,7 +160,7 @@ def finish(claim, raw, parsed, error, session_factory=SessionLocal, *, usage=Non
             from app.services.answer_image_retention import release_upload_images
             release_upload_images(db, batch_id=batch.id)
             return
-        if image.purged_at or image.retention_until <= now():
+        if not image_policy.available(image, now()):
             error = "IMAGE_EXPIRED"
         try:
             if service.configuration() != batch.provider_config:

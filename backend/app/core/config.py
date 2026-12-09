@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     recognition_unreviewed_max_retention_days: int = 180
     recognition_processing_timeout_seconds: int = 300
     maintenance_interval_seconds: int = 3600
+    answer_card_retention_days: int = Field(default=7, ge=1, le=365)
+    answer_card_cleanup_interval_days: int = Field(default=7, ge=1, le=30)
+    answer_card_cleanup_enabled: bool = True
     vision_enabled: bool = False
     vision_provider: str = "fake"
     vision_model: str = "fake-m6-v1"

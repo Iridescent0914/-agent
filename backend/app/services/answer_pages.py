@@ -1,5 +1,4 @@
 """Collect photos against a frozen printed artifact. No model or grading calls."""
-from datetime import timedelta
 import hashlib
 import warnings
 
@@ -11,6 +10,7 @@ from app.models import AnswerPageCollection, AnswerPageEvent, AnswerPageImage, P
 from app.services.answer_card_artifacts import get_artifact
 from app.services.assessment import AssessmentProblem, now
 from app.services.assessment_protocol import input_hash
+from app.services import answer_image_policy as image_policy
 from app.services.recognition_workflow import normalize_image
 from app.services.submission_workflow import GradingValidation
 
@@ -61,7 +61,7 @@ def create_collection(db, paper_id, artifact_id, request):
 def _available(image, current):
     # Do not fetch deferred bytes just to render the list. Retention applies even
     # before the next scheduled purge physically clears database bytes.
-    return image.purged_at is None and image.retention_until > current
+    return image_policy.available(image, current)
 
 
 def collection_view(db, paper_id, artifact_id):
@@ -101,7 +101,7 @@ def collection_view(db, paper_id, artifact_id):
                 VisionPageTask.collection_id == collection.id).limit(1)) else "not_started",
             "can_submit": False, "effective_input_sha256": fingerprint, "pages": pages,
             "images": [{"id": str(i.id), "image_sha256": i.image_sha256, "width": i.width, "height": i.height,
-                        "byte_size": i.byte_size, "created_at": i.created_at, "retention_until": i.retention_until,
+                        "byte_size": i.byte_size, "created_at": i.created_at, "retention_until": image_policy.deadline(i),
                         "available": _available(i, current),
                         "image_url": f"{prefix}/images/{i.id}" if _available(i, current) else None} for i in images],
             "history": [{"revision_no": e.revision_no, "page_no": e.page_no, "action": e.action,
@@ -217,7 +217,8 @@ def store_normalized_image(db, paper_id, artifact_id, page_no, request, image_da
         db.add(image)
     image.image_data = image_data
     image.purged_at = None
-    image.retention_until = current + timedelta(days=max(1, get_settings().recognition_retention_days))
+    image.stored_at = current
+    image.retention_until = current + image_policy.retention_window()
     db.flush()
     _select(db, collection, page_no, image, action="restore" if restored else "upload",
             reviewer=request.reviewer, reason=request.reason, source_upload_id=source_upload_id)
@@ -262,14 +263,18 @@ def purge_expired_page_images(db, *, current=None):
     current = current or now()
     # Same collection lock as selection/upload; skip collections currently edited.
     ids = select(AnswerPageImage.collection_id).where(AnswerPageImage.purged_at.is_(None),
-                                                     AnswerPageImage.retention_until <= current)
+                                                     image_policy.sql_deadline(AnswerPageImage) <= current)
     collections = db.scalars(select(AnswerPageCollection).where(AnswerPageCollection.id.in_(ids))
                              .with_for_update(skip_locked=True)).all()
     count = 0
     for collection in collections:
         images = db.scalars(select(AnswerPageImage).where(AnswerPageImage.collection_id == collection.id,
-            AnswerPageImage.purged_at.is_(None), AnswerPageImage.retention_until <= current)).all()
+            AnswerPageImage.purged_at.is_(None), image_policy.sql_deadline(AnswerPageImage) <= current)).all()
         for image in images:
+            from app.services.answer_image_retention import _in_flight
+            if _in_flight(db, image_id=image.id, current=current):
+                continue
+            image.retention_until = image_policy.deadline(image)
             image.image_data, image.purged_at = None, current
             count += 1
     db.flush()
