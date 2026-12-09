@@ -519,10 +519,16 @@ def delete_teacher_candidate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUI
         raise ImportProblem("NOT_FOUND", "候选题不存在", 404)
     if item.revision != expected_revision:
         raise ImportProblem("REVISION_CONFLICT", "候选题已被修改，请刷新", 409)
+    require_unskipped_candidate(item)
     item.revision += 1
     item.payload = {**item.payload, "revision": item.revision,
                     "teacher_deleted_at": datetime.now(timezone.utc).isoformat()}
     _mark_answer_reconciliation_stale(batch)
+
+
+def require_unskipped_candidate(item: QuestionImportItem) -> None:
+    if (item.payload or {}).get("teacher_decision") == "skipped_duplicate":
+        raise ImportProblem("DUPLICATE_DECISION_REQUIRED", "请先撤销“题库已有，不再入库”审核", 409)
 
 
 def update_candidate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
@@ -547,8 +553,7 @@ def update_candidate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
     if not changes or set(changes) - allowed:
         raise ImportProblem("INVALID_CANDIDATE", "审核决定与入库路径只能通过入库审核操作修改")
     payload = dict(item.payload)
-    if payload.get("teacher_decision") == "skipped_duplicate":
-        raise ImportProblem("DUPLICATE_DECISION_REQUIRED", "请在查重记录中修改跳过决定", 409)
+    require_unskipped_candidate(item)
     if "content" in changes and (
         not isinstance(changes["content"], dict)
         or not isinstance(changes["content"].get("question_text"), str)

@@ -36,7 +36,7 @@ from app.services.question_import_s3_review import list_review_issues
 from app.services.question_import_s4_exact import exact_catalog_matches
 from app.services.question_import_s4_near import catalog_near_matches
 from app.services.question_import_s4_review import (
-    decide_catalog_match, read_catalog_review, run_catalog_review,
+    decide_catalog_match, read_catalog_review, revoke_skipped_duplicate, run_catalog_review,
 )
 from app.services.question_import_figure_review import set_figure_text_confirmation
 from app.services.question_import_s5_preflight import import_review_summary, preflight_import
@@ -408,6 +408,15 @@ def save_catalog_match_decision(batch_id: UUID, item_id: UUID, match_id: UUID,
                                   decision=request.decision, reason=request.reason)
     db.commit()
     try_auto_complete_import_batch(db, batch_id)
+    return result
+
+
+@router.post("/{batch_id}/s4/items/{item_id}/revoke-skip")
+def revoke_catalog_skip(batch_id: UUID, item_id: UUID, request: CandidateDelete,
+                        db: Session = Depends(get_db)):
+    result = revoke_skipped_duplicate(db, batch_id, item_id,
+                                      expected_revision=request.expected_revision)
+    db.commit()
     return result
 
 

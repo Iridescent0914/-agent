@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.models import QuestionImportBatch, QuestionImportItem
 from app.services.question_import import (
     OWNER_SCOPE, ImportProblem, active_candidate, require_unexpired_import_batch,
+    require_unskipped_candidate,
 )
 
 
@@ -53,6 +54,7 @@ def set_figure_text_confirmation(db: Session, batch_id: uuid.UUID, item_id: uuid
         raise ImportProblem("NOT_FOUND", "候选题不存在", 404)
     if item.revision != expected_revision:
         raise ImportProblem("REVISION_CONFLICT", "候选题已修改，请刷新", 409)
+    require_unskipped_candidate(item)
     payload = dict(item.payload or {})
     if (payload.get("content") or {}).get("asset_ids"):
         raise ImportProblem("INVALID_CANDIDATE", "题目已有题图，请先核对关联图片")

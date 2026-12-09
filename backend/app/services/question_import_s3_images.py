@@ -24,7 +24,7 @@ from app.core.config import get_settings
 from app.models import QuestionImportAuditEvent, QuestionImportBatch, QuestionImportItem
 from app.services.question_import import (
     OWNER_SCOPE, ImportProblem, _editable_after_dedupe, active_candidate, get_batch,
-    schedule_import_image_cleanup,
+    require_unskipped_candidate, schedule_import_image_cleanup,
 )
 from app.services.question_import_s2 import prepare_pdf
 
@@ -353,6 +353,7 @@ def set_candidate_image(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
         raise ImportProblem("NOT_FOUND", "候选题不存在", 404)
     if item.revision != expected_revision:
         raise ImportProblem("REVISION_CONFLICT", "候选题已被修改，请刷新", 409)
+    require_unskipped_candidate(item)
     if asset.get("kind") == "upload" and asset.get("uploaded_for_item_id") != str(item_id):
         raise ImportProblem("IMAGE_SOURCE_CONFLICT", "上传图片只可关联到原候选题", 409)
     source = item.payload.get("source") or {}
@@ -410,6 +411,7 @@ def upload_candidate_image(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
         raise ImportProblem("NOT_FOUND", "候选题不存在", 404)
     if item.revision != expected_revision:
         raise ImportProblem("REVISION_CONFLICT", "候选题已被修改，请刷新", 409)
+    require_unskipped_candidate(item)
     state = _image_state(batch)
     source_file = _question_file(batch)
     if state.get("version") and (state.get("version") != IMAGE_VERSION or

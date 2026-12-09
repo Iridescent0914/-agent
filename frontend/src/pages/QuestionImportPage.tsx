@@ -731,6 +731,33 @@ export function QuestionImportPage() {
     setCatalogDecisionReason(decision === 'pending' ? '' : match.reason || '')
   }
 
+  function confirmRevokeSkipped(item: Candidate) {
+    if (!selectedBatchId || !canEditCandidates) return
+    const batchId = selectedBatchId
+    Modal.confirm({
+      title: `撤销第 ${item.ordinal} 题“题库已有，不再入库”的审核？`,
+      content: '撤销后才能编辑题目、答案、题图和标签。修改后请重新检查题库重复并审核；若题目仍与题库完全相同，再次查重会重新自动跳过。',
+      okText: '撤销审核', cancelText: '保留审核',
+      onOk: async () => {
+        setCatalogDecisionBusy(true)
+        try {
+          const result = await apiPost<CatalogReviewResult>(
+            `/question-imports/${batchId}/s4/items/${item.id}/revoke-skip`,
+            { expected_revision: item.revision },
+          )
+          setCatalogReviewResult(result)
+          setCandidates(await apiGet<Candidate[]>(`/question-imports/${batchId}/items`))
+          await refreshS5(batchId)
+          setCandidateEditor((current) => current?.itemId === item.id ? null : current)
+          message.success('已撤销跳过审核，可以编辑此题')
+        } catch (error) {
+          message.error(error instanceof Error ? error.message : '撤销审核失败')
+          throw error
+        } finally { setCatalogDecisionBusy(false) }
+      },
+    })
+  }
+
   function confirmFigureText(item: Candidate, confirmed: boolean) {
     if (!selectedBatchId) return
     Modal.confirm({
@@ -787,7 +814,7 @@ export function QuestionImportPage() {
     const confirmed = !!item.payload.figure_text_confirmation
     return <Space wrap style={{ marginTop: 6 }}>
       <Tag color={confirmed ? 'green' : 'orange'}>{confirmed ? '教师已确认文字完整，无需题图' : '题图线索待核对'}</Tag>
-      {canEditCandidates && dedupeStatus === 'completed' && <Button size="small" loading={figureTextBusy === item.id}
+      {canEditCandidates && item.payload.teacher_decision !== 'skipped_duplicate' && dedupeStatus === 'completed' && <Button size="small" loading={figureTextBusy === item.id}
         disabled={!!figureTextBusy || bulkBusy} onClick={() => confirmFigureText(item, !confirmed)}>
         {confirmed ? '撤销无需题图的确认' : '确认文字已完整表达，无需题图'}
       </Button>}
@@ -1437,8 +1464,8 @@ export function QuestionImportPage() {
         && !!catalog?.matches.some((row) => row.kind === 'nearby' && row.decision === 'pending'))
       || (filter === 'nearby_all' && !!catalog?.matches.some((row) => row.kind === 'nearby'))
       || (filter === 'stale' && !!catalog && (catalog.candidate_stale || catalog.catalog_stale))
-      || (filter === 'missing_tag' && !hasImportLabels(item))
-      || (filter === 'missing_answer' && !item.payload.answers?.some((answer) => !!answer.text?.trim()))
+      || (filter === 'missing_tag' && status !== 'skipped_duplicate' && !hasImportLabels(item))
+      || (filter === 'missing_answer' && status !== 'skipped_duplicate' && !item.payload.answers?.some((answer) => !!answer.text?.trim()))
       || (filter === 'answer_confirmation' && !item.is_fake && hasPendingAnswerConfirmation(item))
       || (filter === 'figure' && hasFigureIssue)
       || (filter === 'issue' && reviewIssues.some((issue) => issue.kind !== 'fragment' && issue.candidate_item_ids.includes(item.id)
@@ -1498,7 +1525,8 @@ export function QuestionImportPage() {
   const matchedImageIds = new Set(candidates.flatMap((candidate) => candidate.payload.content.asset_ids || []))
   const unmatchedImageCount = (images?.assets || []).filter((asset) => !matchedImageIds.has(asset.asset_id)).length
   const unmatchedImages = (images?.assets || []).filter((asset) => !matchedImageIds.has(asset.asset_id) && !asset.duplicate_of_kept_image)
-  const imageTargetOptions = candidates.filter((candidate) => !candidate.is_fake).map((candidate) => ({
+  const imageTargetOptions = candidates.filter((candidate) => !candidate.is_fake
+    && candidate.payload.teacher_decision !== 'skipped_duplicate').map((candidate) => ({
     value: candidate.id,
     label: `第 ${candidate.ordinal} 题${candidate.payload.source.original_number ? `（原题号 ${candidate.payload.source.original_number}）` : ''}${candidate.payload.source.page_start ? ` · 第 ${candidate.payload.source.page_start} 页` : ''} · ${candidate.payload.content.question_text.replace(/\s+/g, ' ').slice(0, 48)}`,
   }))
@@ -1512,7 +1540,7 @@ export function QuestionImportPage() {
         {catalogStale && <Typography.Text type="warning">候选题或正式题内容已变化，查重决定暂不可用；请重新检查题库重复。</Typography.Text>}
         <div><Tag color={catalogRow.matches.some((match) => match.kind === 'exact') ? 'warning' : 'default'}>
           相同题 {catalogRow.matches.filter((match) => match.kind === 'exact').length} 道
-        </Tag><Typography.Text type="secondary">可能相似的题 {catalogRow.matches.filter((match) => match.kind === 'nearby').length} 道；相同题自动按题库已有题跳过</Typography.Text></div>
+        </Tag><Typography.Text type="secondary">可能相似的题 {catalogRow.matches.filter((match) => match.kind === 'nearby').length} 道；相同题再次查重时会自动跳过</Typography.Text></div>
         {!catalogStale && catalogRow.matches.length === 0 && catalogRow.near_review_min_similarity != null &&
           <Typography.Text type="secondary">这次没有找出需要核对的题，可以按新题继续审核。如果题目主要靠图片表达，或题干文字很少，请人工再核对。</Typography.Text>}
         {catalogRow.matches.length > 0 && <details>
@@ -1533,7 +1561,7 @@ export function QuestionImportPage() {
             {match.reason && <div><Typography.Text type="secondary">判断理由：{match.reason}</Typography.Text></div>}
             {canEditCandidates && !catalogStale && match.kind === 'nearby' && <Space wrap style={{ marginTop: 8 }}>
               {match.decision !== 'skip_existing' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'skip_existing')}>题库已有此题，不再入库</Button>}
-              {!isNotDuplicateDecision(match.decision) && <Button size="small" onClick={() => openCatalogDecision(item, match, 'not_duplicate')}>不是重复题，继续审核</Button>}
+              {!isNotDuplicateDecision(match.decision) && match.decision !== 'skip_existing' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'not_duplicate')}>不是重复题，继续审核</Button>}
               {match.decision !== 'pending' && <Button size="small" onClick={() => openCatalogDecision(item, match, 'pending')}>撤销决定</Button>}
             </Space>}
           </Card>)}
@@ -1552,11 +1580,15 @@ export function QuestionImportPage() {
             : <Tag color="default">待审核</Tag>}
       {review?.question_event_id && !review.valid && <Typography.Text type="warning">旧审核已失效</Typography.Text>}
       {review?.reason && review.valid && <Typography.Text type="secondary">理由：{review.reason}</Typography.Text>}
+      {skipped && <Button size="small" disabled={!canEditCandidates || catalogDecisionBusy}
+        onClick={() => confirmRevokeSkipped(item)}>撤销跳过审核后编辑</Button>}
       {!item.is_fake && !skipped && <Button size="small" disabled={!canEditCandidates} onClick={() => openS5Review(item)}>预检与审核</Button>}
     </Space>
   }
 
   function renderCandidateContent(item: Candidate) {
+    const skipped = item.payload.teacher_decision === 'skipped_duplicate'
+    const canEditItem = canEditCandidates && !skipped
     const assetIds = item.payload.content.asset_ids || []
     const tags = item.payload.tags || {}
     const suggestion = item.payload.label_suggestion
@@ -1597,23 +1629,23 @@ export function QuestionImportPage() {
       {item.payload.content.options.map((option, index) => <RichQuestionText key={`option-${index}-${option.key}`} text={`${option.key}. ${option.text}`} assets={[]} mathFragments={item.payload.extraction?.math_fragments ?? []} />)}
       {images?.files_available && assetIds.map((id) => { const asset = images.assets.find((value) => value.asset_id === id); return asset && selectedBatch && <div key={id}>
         <img src={apiUrl(`/question-imports/${selectedBatch.id}/s3/images/${id}/content`)} alt={`候选 ${item.ordinal} 题的题图`} style={{ display: 'block', maxWidth: '100%', width: 320, maxHeight: 280, objectFit: 'contain', marginBottom: 6 }} />
-        <Button size="small" danger disabled={!canEditCandidates || imageBusy || !images?.files_available} onClick={() => void linkQuestionImage(selectedBatch, asset, item, false)}>删除图片</Button>
+        <Button size="small" danger disabled={!canEditItem || imageBusy || !images?.files_available} onClick={() => void linkQuestionImage(selectedBatch, asset, item, false)}>删除图片</Button>
       </div> })}
       {figureMissing && clues.map((clue, index) => <Typography.Text type="warning" key={`clue-${index}`}>题图线索：{clue}</Typography.Text>)}
       {figureMissing && clues.length === 0 && <Typography.Text type="warning">题图线索：模型未提供具体描述</Typography.Text>}
       {figureMissing && !figureTextConfirmed && <Typography.Text type="warning">题图尚未裁剪；请对照原页复核</Typography.Text>}
       {figureMissing && renderFigureTextAction(item)}
       {removedCandidateImages.length > 0 && <Typography.Text type="warning">去重题目有 {removedCandidateImages.length} 张未自动转移的图片，请在上方“无法匹配到题目的图片”中核对是否缺图。</Typography.Text>}
-      {canEditCandidates && <label>添加图片：<input type="file" accept="image/jpeg,image/png,image/webp" disabled={imageBusy || !images?.files_available} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (file && selectedBatch) void uploadCandidateImage(selectedBatch, item, file) }} /></label>}
+      {canEditItem && <label>添加图片：<input type="file" accept="image/jpeg,image/png,image/webp" disabled={imageBusy || !images?.files_available} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (file && selectedBatch) void uploadCandidateImage(selectedBatch, item, file) }} /></label>}
       {item.payload.extraction?.uncertain_fragments?.map((fragment, index) => <Typography.Text type="warning" key={`uncertain-${index}`}>模型不确定：{fragment}</Typography.Text>)}
       {item.payload.answers?.map((answer) => <div key={answer.answer_id} className={`question-import-answer${answer.answer_source === 'model_generated' && answer.answer_id === item.payload.selected_answer_id && !answerContentReviewed ? ' question-import-answer--model-pending' : ''}`}>
         <Typography.Text>{answer.answer_source === 'teacher_entered' ? '教师答案' : answer.answer_source === 'source_extracted' ? '资料答案' : answer.answer_source === 'model_generated' ? '模型生成答案' : '答案'}{answer.answer_id === item.payload.selected_answer_id ? answerContentReviewed ? '（答案内容已审核）' : answer.teacher_confirmed ? '（归属已核对，内容仍须审核）' : answerSourceNeedsConfirmation ? '（关联待确认，内容待审核）' : '（当前选用，内容待审核）' : ''}：</Typography.Text>
-        {canEditCandidates && !item.is_fake && answer.answer_id === item.payload.selected_answer_id && !answer.teacher_confirmed && answerSourceNeedsConfirmation &&
+        {canEditItem && !item.is_fake && answer.answer_id === item.payload.selected_answer_id && !answer.teacher_confirmed && answerSourceNeedsConfirmation &&
           <Typography.Paragraph type="warning">答案待人工核对：请对照原页检查答案内容和所属题目，再确认此答案属于本题。</Typography.Paragraph>}
         {answer.text ? <RichQuestionText text={answer.text} assets={[]} /> : <Typography.Text type="secondary">未提供</Typography.Text>}
-        {canEditCandidates && !item.is_fake && answer.answer_id !== item.payload.selected_answer_id && !!answer.text?.trim() &&
+        {canEditItem && !item.is_fake && answer.answer_id !== item.payload.selected_answer_id && !!answer.text?.trim() &&
           <Button size="small" disabled={reviewBusy} onClick={() => void selectS5Answer(item, answer.answer_id)}>选为本题答案</Button>}
-        {canEditCandidates && !item.is_fake && answer.answer_id === item.payload.selected_answer_id && !answer.teacher_confirmed && answerSourceNeedsConfirmation &&
+        {canEditItem && !item.is_fake && answer.answer_id === item.payload.selected_answer_id && !answer.teacher_confirmed && answerSourceNeedsConfirmation &&
           <Button size="small" loading={answerSourceBusy === item.id} onClick={() => {
             const draft = { itemId: item.id, revision: item.revision, answerId: answer.answer_id, reason: '' }
             if (item.payload.answer_match_status === 'uncertain') void confirmS5AnswerSource(draft)
@@ -1621,7 +1653,7 @@ export function QuestionImportPage() {
           }}>确认此答案属于本题</Button>}
       </div>)}
       {item.payload.warnings?.includes('题目已修改，请重新核对答案是否仍适用') && <Typography.Text type="warning">题目已修改，请重新核对答案是否仍适用。</Typography.Text>}
-      {canEditCandidates && candidateEditor?.itemId !== item.id && <Space>
+      {canEditItem && candidateEditor?.itemId !== item.id && <Space>
         <Button size="small" onClick={() => startEditingCandidate(item)}>编辑题目和答案</Button>
         {selectedBatch && canGenerateAnswers && !item.payload.answers?.length && !item.is_fake
           && (!item.payload.teacher_decision || item.payload.teacher_decision === 'pending')
@@ -1630,7 +1662,7 @@ export function QuestionImportPage() {
             onClick={() => confirmAnswerGeneration(selectedBatch, 1, [item.id])}>生成本题答案</Button>}
         <Button size="small" danger loading={deletingCandidateId === item.id} onClick={() => confirmDeleteCandidate(item)}>删除题目</Button>
       </Space>}
-      {candidateEditor?.itemId === item.id && <Card size="small" title="编辑题目和答案" style={{ width: '100%' }}>
+      {canEditItem && candidateEditor?.itemId === item.id && <Card size="small" title="编辑题目和答案" style={{ width: '100%' }}>
         {candidateEditor.revision !== item.revision && <Alert type="warning" showIcon message="此题在编辑期间已更新。请取消编辑后重新打开，避免覆盖新修改。" style={{ marginBottom: 12 }} />}
         <Typography.Paragraph>题干</Typography.Paragraph>
         <Input.TextArea value={candidateEditor.questionText} autoSize={{ minRows: 3, maxRows: 12 }} maxLength={30000}
@@ -1649,43 +1681,44 @@ export function QuestionImportPage() {
           placeholder="可填写教师修订后的答案；留空表示暂不提供" onChange={(event) => setCandidateEditor((current) => current ? { ...current, answerText: event.target.value } : current)} />
         <Typography.Paragraph type="secondary" style={{ marginTop: 8 }}>修改答案会新增教师答案版本，原资料答案保留。修改题目后请重新核对答案与标签。</Typography.Paragraph>
         <Space>
-          <Button type="primary" loading={candidateSaving} disabled={!canEditCandidates || candidateEditor.revision !== item.revision} onClick={() => void saveCandidate(item)}>保存修改</Button>
+          <Button type="primary" loading={candidateSaving} disabled={!canEditItem || candidateEditor.revision !== item.revision} onClick={() => void saveCandidate(item)}>保存修改</Button>
           <Button disabled={candidateSaving} onClick={() => setCandidateEditor(null)}>取消</Button>
         </Space>
       </Card>}
       {selectedBatch?.stage === 's2_completed' && <Card size="small" title="入库标签 · 待教师核对" style={{ width: '100%' }}>
-        {!hasImportLabels(item) && <Typography.Paragraph type="warning">无标签，请人工打标签</Typography.Paragraph>}
-        {tags.exam_point_id && !savedExamPointId && <Typography.Paragraph type="warning">原考点已删除，请重新选择主属考点。</Typography.Paragraph>}
+        {skipped && <Typography.Paragraph type="secondary">此题已决定不再入库，标签仅供查看；撤销跳过审核后才能修改。</Typography.Paragraph>}
+        {!skipped && !hasImportLabels(item) && <Typography.Paragraph type="warning">无标签，请人工打标签</Typography.Paragraph>}
+        {!skipped && tags.exam_point_id && !savedExamPointId && <Typography.Paragraph type="warning">原考点已删除，请重新选择主属考点。</Typography.Paragraph>}
         {suggestion?.uncertainty && <Typography.Paragraph type="secondary">不确定：{suggestion.uncertainty}</Typography.Paragraph>}
-        {!suggestion && <Typography.Paragraph type="warning">{skippedByTask ? '本题在排队后发生变化，未发送给模型；请在任务完成后人工填写，或全部重新打标签。' : ['queued', 'processing'].includes(labelTask?.status || '') ? '标签任务尚未处理本题；请等待任务完成。' : '本题没有可用的模型建议，请人工填写或全部重新打标签。'}</Typography.Paragraph>}
+        {!skipped && !suggestion && <Typography.Paragraph type="warning">{skippedByTask ? '本题在排队后发生变化，未发送给模型；请在任务完成后人工填写，或全部重新打标签。' : ['queued', 'processing'].includes(labelTask?.status || '') ? '标签任务尚未处理本题；请等待任务完成。' : '本题没有可用的模型建议，请人工填写或全部重新打标签。'}</Typography.Paragraph>}
         <Space wrap>
-          <label>年级：<Select aria-label={`第 ${item.ordinal} 题年级`} disabled={!canEditCandidates} allowClear placeholder="选择年级" style={{ width: 115 }} value={selectedGrade}
+          <label>年级：<Select aria-label={`第 ${item.ordinal} 题年级`} disabled={!canEditItem} allowClear placeholder="选择年级" style={{ width: 115 }} value={selectedGrade}
             options={gradeOptions} onChange={(value: string | undefined) => selectLabelPath(item.id, { grade: value })} /></label>
-          <label>章：<Select aria-label={`第 ${item.ordinal} 题章`} disabled={!canEditCandidates || !selectedGrade} allowClear showSearch optionFilterProp="label" placeholder="选择章" style={{ width: 185 }} value={selectedChapterCode}
+          <label>章：<Select aria-label={`第 ${item.ordinal} 题章`} disabled={!canEditItem || !selectedGrade} allowClear showSearch optionFilterProp="label" placeholder="选择章" style={{ width: 185 }} value={selectedChapterCode}
             options={chapterOptions} onChange={(value: string | undefined) => selectLabelPath(item.id, { grade: selectedGrade, chapter_code: value })} /></label>
-          <label>节：<Select aria-label={`第 ${item.ordinal} 题节`} disabled={!canEditCandidates || !selectedChapterCode} allowClear showSearch optionFilterProp="label" placeholder="选择节" style={{ width: 185 }} value={selectedSection}
+          <label>节：<Select aria-label={`第 ${item.ordinal} 题节`} disabled={!canEditItem || !selectedChapterCode} allowClear showSearch optionFilterProp="label" placeholder="选择节" style={{ width: 185 }} value={selectedSection}
             options={sectionOptions} onChange={(value: string | undefined) => selectLabelPath(item.id, { grade: selectedGrade, chapter_code: selectedChapterCode, section: value })} /></label>
-          <label>知识点：<Select aria-label={`第 ${item.ordinal} 题知识点`} disabled={!canEditCandidates || !selectedSection} allowClear showSearch optionFilterProp="label" placeholder="选择知识点" style={{ width: 185 }} value={selectedKnowledgePointCode}
+          <label>知识点：<Select aria-label={`第 ${item.ordinal} 题知识点`} disabled={!canEditItem || !selectedSection} allowClear showSearch optionFilterProp="label" placeholder="选择知识点" style={{ width: 185 }} value={selectedKnowledgePointCode}
             options={knowledgePointOptions} onChange={(value: string | undefined) => selectLabelPath(item.id, { grade: selectedGrade, chapter_code: selectedChapterCode, section: selectedSection, knowledge_point_code: value })} /></label>
-          <label>主属考点：<Select aria-label={`第 ${item.ordinal} 题主属考点`} disabled={!canEditCandidates || !selectedKnowledgePointCode} showSearch optionFilterProp="label" placeholder="选择考点" style={{ width: 185 }} value={visibleExamPointId}
+          <label>主属考点：<Select aria-label={`第 ${item.ordinal} 题主属考点`} disabled={!canEditItem || !selectedKnowledgePointCode} showSearch optionFilterProp="label" placeholder="选择考点" style={{ width: 185 }} value={visibleExamPointId}
             options={examPointOptions} onChange={(value: string) => selectLabelExamPoint(item.id, value)} /></label>
         </Space>
         <Space wrap>
-          <label>题型：<Select aria-label={`第 ${item.ordinal} 题题型`} disabled={!canEditCandidates} style={{ width: 120 }} value={edit.question_type ?? tags.question_type ?? 'unknown'}
+          <label>题型：<Select aria-label={`第 ${item.ordinal} 题题型`} disabled={!canEditItem} style={{ width: 120 }} value={edit.question_type ?? tags.question_type ?? 'unknown'}
             options={Object.entries(questionTypeLabels).map(([value, label]) => ({ value, label }))}
             onChange={(value: string) => setLabelEdits((current) => ({ ...current, [item.id]: { ...current[item.id], question_type: value } }))} /></label>
-          <label>难度：<Select aria-label={`第 ${item.ordinal} 题难度`} disabled={!canEditCandidates} allowClear placeholder="待确认" style={{ width: 105 }} value={edit.difficulty === undefined ? tags.difficulty : edit.difficulty}
+          <label>难度：<Select aria-label={`第 ${item.ordinal} 题难度`} disabled={!canEditItem} allowClear placeholder="待确认" style={{ width: 105 }} value={edit.difficulty === undefined ? tags.difficulty : edit.difficulty}
             options={[1, 2, 3, 4, 5].map((value) => ({ value, label: `${value} 星` }))}
             onChange={(value: number | undefined) => setLabelEdits((current) => ({ ...current, [item.id]: { ...current[item.id], difficulty: value ?? null } }))} /></label>
-          <label>必做：<Select aria-label={`第 ${item.ordinal} 题必做`} disabled={!canEditCandidates} style={{ width: 90 }} value={edit.is_required ?? tags.is_required ?? false}
+          <label>必做：<Select aria-label={`第 ${item.ordinal} 题必做`} disabled={!canEditItem} style={{ width: 90 }} value={edit.is_required ?? tags.is_required ?? false}
             options={[{ value: false, label: '否' }, { value: true, label: '是' }]}
             onChange={(value: boolean) => setLabelEdits((current) => ({ ...current, [item.id]: { ...current[item.id], is_required: value } }))} /></label>
-          <Button size="small" disabled={!canEditCandidates || !Object.keys(edit).length || (!!pathEdit && !visibleExamPointId)} loading={labelSaving === item.id} onClick={() => void saveLabels(item)}>保存调整</Button>
+          <Button size="small" disabled={!canEditItem || !Object.keys(edit).length || (!!pathEdit && !visibleExamPointId)} loading={labelSaving === item.id} onClick={() => void saveLabels(item)}>保存调整</Button>
         </Space>
-        {!visibleExamPointId && pathEdit && <Typography.Text type="secondary">请按年级、章、节、知识点、考点的顺序选完后保存。</Typography.Text>}
+        {!skipped && !visibleExamPointId && pathEdit && <Typography.Text type="secondary">请按年级、章、节、知识点、考点的顺序选完后保存。</Typography.Text>}
         <div><Typography.Text type="secondary">派生核心素养：{(visibleKp?.core_literacies || []).join('、') || '待定'}。标签状态：{item.payload.label_status === 'out_of_scope' ? '未能判断考点' : '待核对'}</Typography.Text></div>
       </Card>}
-      {answerMatchingComplete && !item.payload.answers?.some((answer) => !!answer.text?.trim()) && <Typography.Text type="warning">无答案</Typography.Text>}
+      {answerMatchingComplete && !skipped && !item.payload.answers?.some((answer) => !!answer.text?.trim()) && <Typography.Text type="warning">无答案</Typography.Text>}
       {pendingAnswers.filter((answer) => answer.candidate_item_ids?.length === 1 && answer.candidate_item_ids[0] === item.id).map((answer, index) => <div key={`pending-${index}`} className="question-import-answer"><Typography.Text type="warning">{selectedBatch?.source_mode === 'separate' ? '答案文件' : '原文件'}第 {answer.page_start} 页资料答案（归属待确认）：</Typography.Text><RichQuestionText text={answer.text} assets={[]} /></div>)}
       {item.payload.warnings?.filter((warning) => !['资料答案已关联，须对照原页由教师确认', '题图尚未裁剪；请对照原页复核', '题图已自动关联，须核对原页和图片完整性', '题图已关联，须对照原页核对图片内容和完整性'].includes(warning) && (warning !== '模型报告不确定片段；请人工复核' || !item.payload.extraction?.uncertain_fragments?.length)).map((warning, index) => <Typography.Text type="warning" key={`warning-${index}`}>{warning}</Typography.Text>)}
     </Space>

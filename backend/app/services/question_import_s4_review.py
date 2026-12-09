@@ -275,6 +275,48 @@ def read_catalog_review(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
     return {"batch_id": str(batch_id), "items": output}
 
 
+def revoke_skipped_duplicate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
+                             *, expected_revision: int) -> dict[str, Any]:
+    """Explicitly reopen a skipped candidate so the teacher can correct it."""
+    batch = db.scalar(select(QuestionImportBatch).where(
+        QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE,
+    ).with_for_update())
+    if batch is None:
+        raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
+    require_unexpired_import_batch(batch)
+    if batch.status != "review_pending" or batch.stage != "s2_completed":
+        raise ImportProblem("COMMIT_CONFLICT", "当前批次不可撤销跳过审核", 409)
+    item = db.scalar(select(QuestionImportItem).where(
+        QuestionImportItem.id == item_id, QuestionImportItem.batch_id == batch_id,
+    ).with_for_update())
+    if item is None or not active_candidate(item) or item.is_fake:
+        raise ImportProblem("NOT_FOUND", "候选题不存在", 404)
+    if item.revision != expected_revision:
+        raise ImportProblem("REVISION_CONFLICT", "候选题已修改，请刷新", 409)
+    if (item.payload or {}).get("teacher_decision") != "skipped_duplicate":
+        raise ImportProblem("COMMIT_CONFLICT", "此题没有可撤销的跳过审核", 409)
+    check = _latest_checks(db, batch_id).get(item_id)
+    if check is None:
+        raise ImportProblem("DUPLICATE_DECISION_REQUIRED", "请重新检查题库重复", 409)
+    skipped = list(db.scalars(select(QuestionImportCatalogMatch).where(
+        QuestionImportCatalogMatch.check_id == check.id,
+        QuestionImportCatalogMatch.decision == "skip_existing",
+    ).with_for_update()))
+    if not skipped:
+        raise ImportProblem("DUPLICATE_DECISION_REQUIRED", "跳过审核记录已变化，请刷新", 409)
+    for match in skipped:
+        match.decision = "pending"
+        match.reason = None
+        match.decided_at = None
+        match.decision_scope = None
+    item.revision += 1
+    item.payload = {**item.payload, "teacher_decision": "pending",
+                    "commit_intent": None, "revision": item.revision}
+    check.candidate_revision = item.revision
+    db.flush()
+    return read_catalog_review(db, batch_id)
+
+
 def decide_catalog_match(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
                          match_id: uuid.UUID, *, expected_revision: int,
                          decision: str, reason: str | None) -> dict[str, Any]:
@@ -318,6 +360,8 @@ def decide_catalog_match(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
         raise ImportProblem("INVALID_CANDIDATE", "查重决定无效")
     if match.kind == "exact" and decision != "skip_existing":
         raise ImportProblem("EXACT_DUPLICATE", "相同题已自动按题库已有题跳过，不能撤销或改判", 409)
+    if match.decision == "skip_existing" and decision in NON_DUPLICATE_DECISIONS:
+        raise ImportProblem("DUPLICATE_DECISION_REQUIRED", "请先撤销“题库已有，不再入库”审核", 409)
     reason = reason.strip() if isinstance(reason, str) else None
     reason = reason or None
     if reason and len(reason) > 500:

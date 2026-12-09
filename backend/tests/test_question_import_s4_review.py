@@ -11,12 +11,18 @@ from sqlalchemy.orm import Session
 
 from app.core.database import engine
 from app.models import Question, QuestionImportBatch, QuestionImportItem
+from app.schemas.question_import_s5 import S5AnswerSourceRequest
 from app.services.question_fingerprint_v2 import catalog_content_key, fingerprint
-from app.services.question_import import CATALOG_PATH, ImportProblem, update_candidate
+from app.services.question_import import (
+    CATALOG_PATH, ImportProblem, delete_teacher_candidate, update_candidate,
+)
 from app.services.question_import_s4_review import (
-    decide_catalog_match, read_catalog_review, run_catalog_review,
+    decide_catalog_match, read_catalog_review, revoke_skipped_duplicate, run_catalog_review,
 )
 from app.services.question_import_s4_near import catalog_near_matches
+from app.services.question_import_s3_images import upload_candidate_image
+from app.services.question_import_figure_review import set_figure_text_confirmation
+from app.services.question_import_s5_review import confirm_answer_source
 
 
 @pytest.fixture
@@ -280,6 +286,67 @@ def test_exact_decision_is_saved_and_content_change_invalidates_it(db):
     refreshed = run_catalog_review(db, batch_id)
     assert refreshed["items"][0]["matches"][0]["decision"] == "pending"
     assert item.payload["teacher_decision"] == "pending"
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_skipped_candidate_without_answer_requires_explicit_revoke_before_edit(db, exact):
+    candidate_text = "计算 1+2 米，结果是多少？"
+    batch_id, item, _ = _scenario(
+        db, candidate_text=candidate_text,
+        catalog_text=candidate_text if exact else "计算 1+3 米，结果是多少？",
+    )
+    row = run_catalog_review(db, batch_id)["items"][0]
+    match = row["matches"][0]
+    if not exact:
+        decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
+                             expected_revision=item.revision, decision="skip_existing", reason=None)
+        with pytest.raises(ImportProblem) as error:
+            decide_catalog_match(db, batch_id, item.id, uuid.UUID(match["id"]),
+                                 expected_revision=item.revision, decision="not_duplicate", reason=None)
+        assert error.value.code == "DUPLICATE_DECISION_REQUIRED"
+    assert item.payload["teacher_decision"] == "skipped_duplicate"
+    assert not item.payload.get("answers")
+
+    for changes in (
+        {"content": {"question_text": "计算 1+4 米，结果是多少？", "options": [], "asset_ids": []}},
+        {"teacher_answer_text": "6"},
+        {"tags": {"is_required": True}},
+    ):
+        with pytest.raises(ImportProblem) as error:
+            update_candidate(db, batch_id, item.id, expected_revision=item.revision, changes=changes)
+        assert error.value.code == "DUPLICATE_DECISION_REQUIRED"
+    with pytest.raises(ImportProblem) as error:
+        delete_teacher_candidate(db, batch_id, item.id, expected_revision=item.revision)
+    assert error.value.code == "DUPLICATE_DECISION_REQUIRED"
+    for action in (
+        lambda: upload_candidate_image(db, batch_id, item.id, b"image",
+                                       expected_revision=item.revision),
+        lambda: set_figure_text_confirmation(db, batch_id, item.id,
+                                             expected_revision=item.revision, confirmed=True),
+        lambda: confirm_answer_source(db, batch_id, item.id, S5AnswerSourceRequest(
+            expected_revision=item.revision, selected_answer_id="missing")),
+    ):
+        with pytest.raises(ImportProblem) as error:
+            action()
+        assert error.value.code == "DUPLICATE_DECISION_REQUIRED"
+
+    reopened = revoke_skipped_duplicate(db, batch_id, item.id,
+                                        expected_revision=item.revision)
+    assert item.payload["teacher_decision"] == "pending"
+    assert all(match["decision"] == "pending" for match in reopened["items"][0]["matches"])
+    update_candidate(db, batch_id, item.id, expected_revision=item.revision,
+                     changes={"teacher_answer_text": "3"})
+    assert any(answer["text"] == "3" for answer in item.payload["answers"])
+
+
+def test_revoke_skipped_candidate_rejects_stale_revision(db):
+    batch_id, item, _ = _scenario(db, candidate_text="计算 1+2 米，结果是多少？",
+                                  catalog_text="计算 1+2 米，结果是多少？")
+    run_catalog_review(db, batch_id)
+    with pytest.raises(ImportProblem) as error:
+        revoke_skipped_duplicate(db, batch_id, item.id, expected_revision=item.revision - 1)
+    assert error.value.code == "REVISION_CONFLICT"
+    assert item.payload["teacher_decision"] == "skipped_duplicate"
 
 
 def test_exact_match_hides_new_and_previously_decided_near_matches(db):

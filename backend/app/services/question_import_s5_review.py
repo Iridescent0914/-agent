@@ -22,6 +22,7 @@ from app.schemas.question_import_s5 import (
 )
 from app.services.question_import import (
     ImportProblem, OWNER_SCOPE, active_candidate, require_unexpired_import_batch,
+    require_unskipped_candidate,
 )
 from app.services.question_import_s3 import linked_source_answer_item, source_answer_identity
 from app.services.question_import_s3_review import list_review_issues
@@ -99,6 +100,7 @@ def _locked_batch_item(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
         raise ImportProblem("NOT_FOUND", "真实候选题不存在", 404)
     if item.revision != expected_revision:
         raise ImportProblem("REVISION_CONFLICT", "候选题已修改，请刷新后重新核对", 409)
+    require_unskipped_candidate(item)
     return item
 
 
