@@ -176,7 +176,7 @@ test('failed page can be reextracted while classmates run and successful pages h
   await expect(page.getByRole('button', { name: /重新提取/ })).toHaveCount(1)
   await expect(page.getByRole('link', { name: '查看答题卡' })).toHaveCount(0)
   await expect(page.getByText('第 2 页 · 第 4 题（7）第 1 空：涂改答案无法辨认。请将最终答案写清楚后重新上传本页，再重试批改。', { exact: true })).toBeVisible()
-  await expect(page.getByRole('link', { name: '重新上传答题卡' })).toHaveAttribute('href', '/paper-instances/paper-0/recognize?artifact_id=fixture')
+  await expect(page.getByRole('link', { name: '重新上传答题卡' })).toHaveAttribute('href', '/paper-instances/paper-0/recognize?artifact_id=fixture&page_no=2')
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy()
   await page.locator('.ant-card').filter({ has: retry }).screenshot({ path: testInfo.outputPath('page-retry.png') })
   await retry.click()

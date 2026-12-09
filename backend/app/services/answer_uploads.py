@@ -260,6 +260,7 @@ def start_batch(db, assignment_id, batch_id):
         for previous in db.scalars(select(AnswerUploadImage).join(
             AnswerUploadBatch, AnswerUploadBatch.id == AnswerUploadImage.batch_id
         ).where(AnswerUploadBatch.assignment_id == assignment_id,
+                AnswerUploadBatch.status != "cancelled",
                 AnswerUploadBatch.id != batch.id, AnswerUploadBatch.provider_config == batch.provider_config,
                 AnswerUploadImage.status == "matched", AnswerUploadImage.observed_identity.is_not(None),
                 AnswerUploadImage.image_sha256.in_([i.image_sha256 for i in rows]))
@@ -347,12 +348,18 @@ def _attach(db, batch, image, *, replace=False):
             raise AssessmentProblem("IMAGE_INTEGRITY_ERROR", ERROR_MESSAGES["IMAGE_INTEGRITY_ERROR"])
         view = answer_pages.store_normalized_image(db, paper.id, artifact.id, page_no,
             SelectPageImage(expected_revision_no=collection.revision_no, image_id=None,
+                replace_existing=replace,
                 reviewer="作业批量上传", reason=f"{'教师选择照片' if replace else '模型读取纸面编号自动归属'}；批次 {batch.id}"),
-            data, image.width, image.height)
+            data, image.width, image.height, source_upload_id=image.id)
         image.answer_page_image_id = view["pages"][page_no - 1]["effective_image_id"]
     image.paper_instance_id, image.artifact_id, image.page_no = paper.id, artifact.id, page_no
     image.status, image.error_code = "matched", None
     _event(image, "select" if replace else "auto_match")
+    # Matching has handed ownership of the bytes to the student's page. Keep
+    # this intake row for routing proof and billing, with a transparent preview.
+    page_image = db.get(AnswerPageImage, image.answer_page_image_id)
+    image.image_data = None
+    image.retention_until = min(image.retention_until, page_image.retention_until)
 
 
 def finalize_batch(db, batch):
@@ -398,6 +405,8 @@ def finalize_batch(db, batch):
     batch.status = "needs_attention" if any(i.status in {"failed", "needs_attention"} for i in rows) else "completed"
     batch.completed_at = now()
     db.flush()
+    from app.services.answer_image_retention import release_upload_images
+    release_upload_images(db, batch_id=batch.id)
     return True
 
 
@@ -457,6 +466,8 @@ def cancel_batch(db, assignment_id, batch_id):
             _event(image, "cancel")
     batch.status, batch.completed_at = "cancelled", now()
     db.flush()
+    from app.services.answer_image_retention import release_upload_images
+    release_upload_images(db, batch_id=batch.id)
     return batch_view(db, assignment_id, batch_id)
 
 
@@ -468,6 +479,10 @@ def read_image(db, assignment_id, batch_id, image_id):
     if image.retention_until <= now() or image.purged_at:
         raise AssessmentProblem("IMAGE_EXPIRED", ERROR_MESSAGES["IMAGE_EXPIRED"], 410)
     data = image.image_data
+    if data is None and image.answer_page_image_id:
+        page = db.get(AnswerPageImage, image.answer_page_image_id)
+        if page and answer_pages._available(page, now()) and page.image_sha256 == image.image_sha256:
+            data = page.image_data
     if not data or hashlib.sha256(data).hexdigest() != image.image_sha256:
         raise AssessmentProblem("IMAGE_INTEGRITY_ERROR", ERROR_MESSAGES["IMAGE_INTEGRITY_ERROR"])
     return data

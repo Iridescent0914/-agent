@@ -191,7 +191,7 @@ export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assi
       <Space wrap>
         {row.submission_id && <Link to={row.grading_url}>查看成绩</Link>}
         {!row.submission_id && row.pages?.some(page => page.error_code === 'ANSWERS_UNREADABLE')
-          && <Link to={row.recognition_url}>重新上传答题卡</Link>}
+          && <Link to={`${row.recognition_url}${row.recognition_url.includes('?') ? '&' : '?'}page_no=${row.pages.find(page => page.error_code === 'ANSWERS_UNREADABLE')!.page_no}`}>重新上传答题卡</Link>}
         {['needs_attention', 'failed'].includes(row.status) && (!row.pages?.length || row.pages.some(page => page.status === 'missing'))
           && <Link to={row.recognition_url}>补传答题卡</Link>}
       </Space>

@@ -155,6 +155,9 @@ def finish(claim, raw, parsed, error, session_factory=SessionLocal, *, usage=Non
         if (batch.status == "cancelled" or image.status != "running" or image.lease_token != claim.token
                 or image.lease_until is None or image.lease_until <= now()):
             call.status, call.error_code = "late", error or "LEASE_EXPIRED_OR_CANCELLED"
+            db.flush()
+            from app.services.answer_image_retention import release_upload_images
+            release_upload_images(db, batch_id=batch.id)
             return
         if image.purged_at or image.retention_until <= now():
             error = "IMAGE_EXPIRED"

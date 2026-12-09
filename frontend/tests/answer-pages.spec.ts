@@ -7,11 +7,11 @@ const artifactCode = 'A123456789ABCDEF'
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHZkAAAAASUVORK5CYII=', 'base64')
 const prefix = `/api/v1/internal/stage6/paper-instances/${paperId}/answer-card-artifacts`
 
-async function mockWorkspace(page: Page, { failSecond = false, archived = false, noArtifacts = false, vision = false, realVision = false, usageUnknown = false, visionMisconfigured = false, transcription = false, queuedVision = false, pollingFailure = false } = {}) {
-  const images: Array<{ id: string; available: boolean; image_url: string }> = []
+async function mockWorkspace(page: Page, { failSecond = false, archived = false, submitted = false, noArtifacts = false, vision = false, realVision = false, usageUnknown = false, visionMisconfigured = false, transcription = false, queuedVision = false, pollingFailure = false } = {}) {
+  const images: Array<{ id: string; available: boolean; image_url: string | null }> = []
   const history: Array<{ revision_no: number; page_no: number; action: string; before_image_id: string | null; after_image_id: string | null; reviewer: string; reason: string }> = []
   const selected: Record<number, string | null> = {}
-  let exists = false, revision = 0, calls = 0
+  let exists = submitted, revision = 0, calls = 0
   let failure = failSecond
   const unexpected: string[] = []
   const visionTasks: PageVisionTask[] = []
@@ -47,6 +47,7 @@ async function mockWorkspace(page: Page, { failSecond = false, archived = false,
     status: selected[1] && selected[2] ? 'collected' : 'collecting',
     missing_page_nos: [1, 2].filter(n => !selected[n]), collection_ready: Boolean(selected[1] && selected[2]),
     is_active: !archived, recognition_status: 'not_started', can_submit: false,
+    is_writable: !archived && !submitted, submission_id: submitted ? 'saved-grade' : null,
     effective_input_sha256: String(revision),
     pages: [1, 2].map(n => ({ page_no: n, effective_image_id: selected[n] ?? null, status: selected[n] ? 'uploaded' : 'missing' })),
     images, history: [...history].reverse(),
@@ -54,8 +55,10 @@ async function mockWorkspace(page: Page, { failSecond = false, archived = false,
   await page.route('**/api/v1/**', async route => {
     const request = route.request()
     const url = new URL(request.url()).pathname
+    if (url.endsWith('/teaching-auth/me')) return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
     if (url.endsWith('/internal/stage6/status')) return route.fulfill({ json: { enabled: true } })
-    if (url.endsWith('/submission')) return route.fulfill({ json: { student_code: 'S001', instance_code: 'PAPER-001', version_no: 1, is_active: !archived } })
+    if (url.endsWith('/submission')) return route.fulfill({ json: { student_code: 'S001', instance_code: 'PAPER-001', version_no: 1, is_active: !archived,
+      assignment_id: 'assignment-test', submission_id: submitted ? 'saved-grade' : null } })
     if (url === prefix) return route.fulfill({ json: noArtifacts ? [] : [{ id: artifactId, artifact_code: artifactCode, revision_no: 1, total_pages: 2 }] })
     if (url === `${prefix}/${artifactId}/page-collection`) {
       if (request.method() === 'POST') exists = true
@@ -137,6 +140,8 @@ async function mockWorkspace(page: Page, { failSecond = false, archived = false,
       if (calls === 2 && failure) { failure = false; return route.fulfill({ status: 409, json: { message: '照片集合已改变，请刷新后操作' } }) }
       const number = Number(upload[1]), id = `image-${calls}`
       const before = selected[number] ?? null
+      const previous = images.find(image => image.id === before)
+      if (previous) { previous.available = false; previous.image_url = null }
       images.push({ id, available: true, image_url: `${prefix}/${artifactId}/page-collection/images/${id}` })
       selected[number] = id; revision++
       history.push({ revision_no: revision, page_no: number, action: 'upload', before_image_id: before, after_image_id: id, reviewer: 'lin', reason: '核对纸面页码' })
@@ -158,8 +163,8 @@ async function mockWorkspace(page: Page, { failSecond = false, archived = false,
 
 async function openCollection(page: Page) {
   await page.goto(`/paper-instances/${paperId}/recognize`)
-  await page.getByRole('combobox', { name: '纸面产物编号' }).click()
-  await page.getByText(`${artifactCode} · r1 · 2 个答题页`, { exact: true }).click()
+  await page.getByRole('button', { name: '展开识别与核对工具' }).click()
+  await expect(page.getByText(`${artifactCode} · r1 · 2 个答题页`, { exact: true })).toBeVisible()
   await page.getByRole('checkbox', { name: '已对照纸面核对学生、试卷短码、版本和产物编号' }).check()
   await page.getByRole('button', { name: '建立照片集合' }).click()
   await expect(page.getByText('待补拍：答题页 1、2', { exact: true })).toBeVisible()
@@ -172,7 +177,7 @@ async function queue(page: Page, names: string[]) {
   await page.getByRole('button', { name: /上传所选照片/ }).click()
 }
 
-test('collect photos, retake, restore history, remove attribution and persist across reload', async ({ page }, testInfo) => {
+test('collect photos, retake, clean history, remove attribution and persist across reload', async ({ page }, testInfo) => {
   const mock = await mockWorkspace(page)
   await openCollection(page)
   await queue(page, ['page-1.png', 'page-2.png'])
@@ -181,13 +186,13 @@ test('collect photos, retake, restore history, remove attribution and persist ac
   await page.screenshot({ path: testInfo.outputPath('answer-pages-collected.png'), fullPage: true })
   await queue(page, ['retake.png'])
   await expect(page.getByRole('img', { name: '答题页 1 历史照片 2', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: '设为本页有效照片', exact: true }).click()
-  await expect(page.getByText(/v4 · 答题页 1 · 切换有效照片/)).toBeVisible()
+  await expect(page.getByRole('button', { name: '设为本页有效照片', exact: true })).toHaveCount(0)
+  await queue(page, ['selected-again.png'])
+  await expect(page.getByText(/v4 · 答题页 1 · 上传\/补拍/)).toBeVisible()
   await page.getByRole('button', { name: '移除本页归属', exact: true }).first().click()
   await expect(page.getByText('待补拍：答题页 1', { exact: true })).toBeVisible()
   await page.reload()
-  await page.getByRole('combobox', { name: '纸面产物编号' }).click()
-  await page.getByText(`${artifactCode} · r1 · 2 个答题页`, { exact: true }).click()
+  await expect(page.getByText(`${artifactCode} · r1 · 2 个答题页`, { exact: true })).toBeVisible()
   await expect(page.getByText('待补拍：答题页 1', { exact: true })).toBeVisible()
   expect(mock.unexpected).toEqual([])
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy()
@@ -397,8 +402,8 @@ test('merge explains missing reviewer and audit fields can be completed beside t
   await queue(page, ['page-1.png', 'page-2.png'])
   // Reload starts a new local review session; it must not silently reuse a name.
   await page.reload()
-  await page.getByRole('combobox', { name: '纸面产物编号' }).click()
-  await page.getByText(`${artifactCode} · r1 · 2 个答题页`, { exact: true }).click()
+  await page.getByRole('button', { name: '展开识别与核对工具' }).click()
+  await expect(page.getByText(`${artifactCode} · r1 · 2 个答题页`, { exact: true })).toBeVisible()
   const merge = page.getByRole('button', { name: '合并最新整卷提取结果', exact: true })
   await expect(merge).toBeDisabled()
   await expect(page.getByText('请填写本次整卷核对人。', { exact: true })).toBeVisible()
@@ -420,6 +425,7 @@ test('disabled stage or failed status never exposes the retired recognition flow
   let fail = true
   const requests: string[] = []
   await page.route('**/api/v1/**', route => {
+    if (new URL(route.request().url()).pathname.endsWith('/teaching-auth/me')) return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
     requests.push(new URL(route.request().url()).pathname)
     return route.fulfill({ status: fail ? 503 : 200, json: fail ? { message: '暂时不可用' } : { enabled: false } })
   })
@@ -439,5 +445,29 @@ test('assignment upload link selects its exact printed artifact', async ({ page 
   await expect(page.getByText(`${artifactCode} · r1 · 2 个答题页`, { exact: true })).toBeVisible()
   expect(mock.visionPosts()).toBe(0)
   expect(mock.submittedCount()).toBe(0)
+  expect(mock.unexpected).toEqual([])
+})
+
+test('retake needs no review fields and targets the failed page', async ({ page }) => {
+  const mock = await mockWorkspace(page)
+  await page.goto(`/paper-instances/${paperId}/recognize?artifact_id=${artifactId}&page_no=2`)
+  await page.getByRole('button', { name: '建立照片集合', exact: true }).click()
+  await expect(page.getByRole('textbox', { name: '核对人', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '合并最新整卷提取结果' })).toHaveCount(0)
+  await page.getByLabel('选择多页照片', { exact: true }).setInputFiles({ name: 'retake.png', mimeType: 'image/png', buffer: png })
+  await expect(page.locator('.ant-select').filter({ has: page.getByRole('combobox', { name: '照片 retake.png 的答题页编号' }) })).toContainText('答题页 2')
+  await page.getByRole('button', { name: '上传所选照片（1 张）', exact: true }).click()
+  await expect(page.getByText('照片已更新，请返回整班批改，点击“全部批改”继续。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: '返回整班批改' })).toHaveAttribute('href', '/assignments/assignment-test/answer-uploads')
+  expect(mock.uploads()).toBe(1)
+  expect(mock.unexpected).toEqual([])
+})
+
+test('saved grades lock every photo editing control', async ({ page }) => {
+  const mock = await mockWorkspace(page, { submitted: true })
+  await page.goto(`/paper-instances/${paperId}/recognize?artifact_id=${artifactId}`)
+  await expect(page.getByText('该作业已有成绩，答题卡已锁定', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('选择多页照片', { exact: true })).toBeDisabled()
+  expect(mock.uploads()).toBe(0)
   expect(mock.unexpected).toEqual([])
 })

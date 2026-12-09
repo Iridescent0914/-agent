@@ -75,7 +75,10 @@ def test_upload_replay_new_capture_and_old_duplicate_do_not_undo_latest(context)
     old = service.upload_image(db, paper.id, artifact.id, 1, mutation(2), picture())
     assert old["reused"] and old["revision_no"] == 2 and "notice" in old
     assert old["pages"] == second["pages"]
-    selected = service.select_image(db, paper.id, artifact.id, 1, mutation(2, first_id))
+    with pytest.raises(AssessmentProblem, match="过期"):
+        service.select_image(db, paper.id, artifact.id, 1, mutation(2, first_id))
+    selected = service.upload_image(db, paper.id, artifact.id, 1,
+        mutation(2).model_copy(update={"replace_existing": True}), picture())
     assert selected["revision_no"] == 3 and selected["pages"][0]["effective_image_id"] == first_id
     replay = service.select_image(db, paper.id, artifact.id, 1, mutation(2, first_id))
     assert replay["revision_no"] == 3
@@ -109,7 +112,7 @@ def test_out_of_order_pages_missing_is_not_blank_and_one_image_cannot_fill_two_p
     removed = service.select_image(db, paper.id, artifact.id, 3, mutation(1))
     assert 3 in removed["missing_page_nos"]
     moved = service.upload_image(db, paper.id, artifact.id, 1, mutation(2), picture("blue"))
-    assert moved["reused"] and 1 not in moved["missing_page_nos"]
+    assert not moved["reused"] and 1 not in moved["missing_page_nos"]
     revision = moved["revision_no"]
     for number in moved["missing_page_nos"]:
         moved = service.upload_image(db, paper.id, artifact.id, number, mutation(revision), picture((number * 20, 20, 20)))

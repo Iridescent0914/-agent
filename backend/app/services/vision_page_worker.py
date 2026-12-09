@@ -129,6 +129,9 @@ def finish(claim, raw, parsed, error, session_factory=SessionLocal, *, truncated
             call.usage = {**call.usage, "raw_response_truncated": True}
         if task.status != "running" or task.lease_token != claim.token or task.lease_until <= now():
             call.status, call.error_code, call.late_response = "late", error or "LEASE_EXPIRED_OR_CANCELLED", True
+            db.flush()
+            from app.services.answer_image_retention import retire_collection_images
+            retire_collection_images(db, collection)
             return
         stale = binding_error(db, task, paper, artifact, collection)
         from app.services.page_extraction import checked_identity
@@ -149,6 +152,9 @@ def finish(claim, raw, parsed, error, session_factory=SessionLocal, *, truncated
             task.status, task.error_code = "needs_review", None
             task.result = {**parsed, "identity_check": checked, "synthetic": claim.provider == "fake",
                            "requires_transcription_confirmation": True, "can_submit": False}
+        db.flush()
+        from app.services.answer_image_retention import retire_collection_images
+        retire_collection_images(db, collection)
 
 
 def process_one(session_factory=SessionLocal, adapter=None):

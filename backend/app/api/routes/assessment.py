@@ -173,8 +173,9 @@ def read_page_collection(paper_id: UUID, artifact_id: UUID, db: Session = Depend
 @router.post(_PAGE_COLLECTION + "/pages/{page_no}/images")
 def upload_page_image(paper_id: UUID, artifact_id: UUID, page_no: int,
                       file: UploadFile = File(...), expected_revision_no: int = Form(..., ge=0),
-                      reviewer: str = Form(..., min_length=1, max_length=100),
-                      reason: str = Form(..., min_length=2, max_length=500), db: Session = Depends(get_db)):
+                      reviewer: str = Form("当前教师", min_length=1, max_length=100),
+                      reason: str = Form("补传答题页", min_length=2, max_length=500),
+                      replace_existing: bool = Form(False), db: Session = Depends(get_db)):
     # Sync route runs decoding/DB in FastAPI's thread pool. Bounded read prevents
     # an oversized multipart file from being loaded into application memory.
     service.enabled()
@@ -182,7 +183,7 @@ def upload_page_image(paper_id: UUID, artifact_id: UUID, page_no: int,
         raise service.AssessmentProblem("INVALID_AUDIT_LABEL", "请填写核对人及至少两个字的操作原因", 422)
     data = file.file.read(get_settings().recognition_max_upload_bytes + 1)
     request = SelectPageImage(expected_revision_no=expected_revision_no, image_id=None,
-                              reviewer=reviewer, reason=reason)
+                              reviewer=reviewer, reason=reason, replace_existing=replace_existing)
     return answer_pages.upload_image(db, paper_id, artifact_id, page_no, request, data)
 
 

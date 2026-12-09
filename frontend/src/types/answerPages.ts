@@ -20,6 +20,8 @@ export interface AnswerPageCollection {
   missing_page_nos: number[]
   collection_ready: boolean
   is_active: boolean
+  is_writable?: boolean
+  submission_id?: string | null
   recognition_status: 'not_started' | 'tasks_created'
   can_submit: false
   effective_input_sha256: string
