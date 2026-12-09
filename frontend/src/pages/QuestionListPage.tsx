@@ -30,9 +30,12 @@ export function QuestionListPage() {
   const [refreshKey, setRefreshKey] = useState(0)
   const page = Number(searchParams.get('page') || 1)
   const pageSize = Number(searchParams.get('page_size') || 20)
+  const filterGrade = Form.useWatch('grade', filterForm)
   const filterChapterCode = Form.useWatch('chapter_code', filterForm)
   const filterSection = Form.useWatch('section', filterForm)
-  const filterChapter = catalog.find((chapter) => chapter.code === filterChapterCode)
+  const gradeOptions = Array.from(new Set(catalog.flatMap((chapter) => chapter.grades || [])))
+  const filterChapters = catalog.filter((chapter) => !filterGrade || chapter.grades?.includes(filterGrade))
+  const filterChapter = filterChapters.find((chapter) => chapter.code === filterChapterCode)
   const filterKnowledgePoints = (filterChapter?.knowledge_points || []).filter((point) => !filterSection || point.section === filterSection)
   const filterSections = filterChapter?.sections || []
 
@@ -158,7 +161,7 @@ export function QuestionListPage() {
       <div className='student-heading'>
         <div>
           <Typography.Title level={2}>题库</Typography.Title>
-          <Typography.Text type='secondary'>可按章、主属节和节内主属 KP 逐级筛选；只有结构化答案可靠的题目才进入自动组卷池。</Typography.Text>
+          <Typography.Text type='secondary'>可按年级、章、主属节和节内主属 KP 逐级筛选；只有结构化答案可靠的题目才进入自动组卷池。</Typography.Text>
         </div>
       </div>
       <Row gutter={16}>
@@ -180,6 +183,7 @@ export function QuestionListPage() {
           layout="vertical"
           initialValues={{
             keyword: searchParams.get('keyword') || '',
+            grade: searchParams.get('grade') || undefined,
             chapter_code: searchParams.get('chapter_code') || undefined,
             section: searchParams.get('section') || undefined,
             knowledge_point_code: searchParams.get('knowledge_point_code') || undefined,
@@ -190,15 +194,16 @@ export function QuestionListPage() {
           onFinish={(values) => update({ ...values, page: 1 })}
         >
           <Row gutter={16} align="bottom">
-            <Col xs={24} md={6}><Form.Item name="keyword" label="关键词或 qid"><Input allowClear prefix={<SearchOutlined />} /></Form.Item></Col>
-            <Col xs={12} md={4}><Form.Item name="chapter_code" label="章节"><Select allowClear options={catalog.map((chapter) => ({ value: chapter.code, label: chapter.name }))} onChange={() => filterForm.setFieldsValue({ section: undefined, knowledge_point_code: undefined })} /></Form.Item></Col>
-            <Col xs={12} md={6}><Form.Item name="section" label="主属节"><Select allowClear disabled={!filterChapterCode} options={filterSections.map((value) => ({ value, label: value }))} onChange={(value) => {
+            <Col xs={24} md={5}><Form.Item name="keyword" label="关键词或 qid"><Input allowClear prefix={<SearchOutlined />} /></Form.Item></Col>
+            <Col xs={12} md={3}><Form.Item name="grade" label="年级"><Select allowClear options={gradeOptions.map((value) => ({ value, label: value }))} onChange={() => filterForm.setFieldsValue({ chapter_code: undefined, section: undefined, knowledge_point_code: undefined })} /></Form.Item></Col>
+            <Col xs={12} md={4}><Form.Item name="chapter_code" label="章"><Select allowClear options={filterChapters.map((chapter) => ({ value: chapter.code, label: chapter.name }))} onChange={() => filterForm.setFieldsValue({ section: undefined, knowledge_point_code: undefined })} /></Form.Item></Col>
+            <Col xs={12} md={5}><Form.Item name="section" label="主属节"><Select allowClear disabled={!filterChapterCode} options={filterSections.map((value) => ({ value, label: value }))} onChange={(value) => {
               const selectedCode = filterForm.getFieldValue('knowledge_point_code') as string | undefined
               if (value && selectedCode && !filterChapter?.knowledge_points.some((point) => point.code === selectedCode && point.section === value)) {
                 filterForm.setFieldValue('knowledge_point_code', undefined)
               }
             }} /></Form.Item></Col>
-            <Col xs={24} md={8}><Form.Item name="knowledge_point_code" label="节内主属 KP"><Select allowClear showSearch optionFilterProp="label" disabled={!filterChapterCode} placeholder={filterSection ? '仅显示本节知识点' : '可不选节，直接选择本章知识点'} options={filterKnowledgePoints.map((point) => ({ value: point.code, label: point.name }))} /></Form.Item></Col>
+            <Col xs={24} md={7}><Form.Item name="knowledge_point_code" label="节内主属 KP"><Select allowClear showSearch optionFilterProp="label" disabled={!filterChapterCode} placeholder={filterSection ? '仅显示本节知识点' : '可不选节，直接选择本章知识点'} options={filterKnowledgePoints.map((point) => ({ value: point.code, label: point.name }))} /></Form.Item></Col>
           </Row>
           <Row gutter={16} align="bottom">
             <Col xs={12} md={6}><Form.Item name="grading_readiness" label="题库状态"><Select allowClear options={[{ value: 'machine_ready', label: '自动组卷池' }, { value: 'raw_answer_only', label: '待入库验证' }]} /></Form.Item></Col>

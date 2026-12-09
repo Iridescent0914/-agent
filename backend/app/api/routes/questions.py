@@ -390,6 +390,7 @@ def list_questions(
         None, pattern="^(machine_ready|raw_answer_only)$"
     ),
     difficulty: int | None = Query(None, ge=1, le=5),
+    grade: str | None = Query(None, max_length=80),
     chapter_code: str | None = None,
     section: str | None = Query(None, max_length=255),
     knowledge_point_code: str | None = None,
@@ -404,6 +405,8 @@ def list_questions(
         filters.append(Question.grading_readiness == grading_readiness)
     if difficulty is not None:
         filters.append(Question.difficulty == difficulty)
+    if grade:
+        filters.append(Question.grade == grade)
     if chapter_code:
         filters.append(Question.chapter_code == chapter_code)
     if section:
