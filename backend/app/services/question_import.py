@@ -350,21 +350,22 @@ def cancel_batch(db: Session, batch_id: uuid.UUID) -> QuestionImportBatch:
     return batch
 
 
-def delete_cancelled_batch(db: Session, batch_id: uuid.UUID) -> None:
+def delete_terminal_batch(db: Session, batch_id: uuid.UUID) -> None:
     batch = db.scalar(select(QuestionImportBatch).where(
         QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE,
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
-    if batch.status != "cancelled":
-        raise ImportProblem("COMMIT_CONFLICT", "只能永久删除已取消的导入任务", 409)
-    formal_question = db.scalar(select(Question.id).where(
-        or_(Question.import_batch_id == batch.id,
-            Question.import_item_id.in_(select(QuestionImportItem.id).where(
-                QuestionImportItem.batch_id == batch.id))),
-    ).limit(1))
-    if formal_question is not None:
-        raise ImportProblem("COMMIT_CONFLICT", "该批次已有正式题库题目引用，不能删除", 409)
+    if batch.status not in {"cancelled", "completed", "completed_with_unassigned"}:
+        raise ImportProblem("COMMIT_CONFLICT", "只能永久删除已取消或已完成的导入任务", 409)
+    if batch.status == "cancelled":
+        formal_question = db.scalar(select(Question.id).where(
+            or_(Question.import_batch_id == batch.id,
+                Question.import_item_id.in_(select(QuestionImportItem.id).where(
+                    QuestionImportItem.batch_id == batch.id))),
+        ).limit(1))
+        if formal_question is not None:
+            raise ImportProblem("COMMIT_CONFLICT", "该批次已有正式题库题目引用，不能删除", 409)
 
     _schedule_batch_folder_cleanup(db, batch.id)
     db.delete(batch)

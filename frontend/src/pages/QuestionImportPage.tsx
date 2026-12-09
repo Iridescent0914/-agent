@@ -585,17 +585,21 @@ export function QuestionImportPage() {
   }
 
   function confirmDeleteBatch(batch: Batch) {
+    const completed = ['completed', 'completed_with_unassigned'].includes(batch.status)
     Modal.confirm({
-      title: '永久删除已取消的导入任务？',
-      content: '将删除该批次的源文件、模型响应与题图文件，以及暂存的题目、答案、标签和处理记录。删除后无法恢复。',
+      title: `永久删除${completed ? '已完成' : '已取消'}的导入任务？`,
+      content: completed
+        ? `将删除此批次的候选题、审核记录及剩余临时文件，${batch.imported_count || 0} 道已入库题目和正式题图会保留，但题目与该导入批次的关联将清除。删除后无法恢复批次记录。${batch.status === 'completed_with_unassigned' ? '部分来源材料尚未分配，也会一并删除。' : ''}`
+        : '将删除该批次的源文件、模型响应与题图文件，以及暂存的题目、答案、标签和处理记录。删除后无法恢复。',
       okText: '永久删除', okType: 'danger', cancelText: '保留任务',
       onOk: async () => {
         setLoading(true)
         try {
           await apiDelete(`/question-imports/${batch.id}`)
           if (selectedBatchId === batch.id) closeCandidateModal()
+          if (focusedBatchId === batch.id) setFocusedBatchId(null)
           await reload()
-          message.success('已删除导入任务及关联数据')
+          message.success(completed ? '已删除导入任务，已入库题目保留' : '已删除导入任务及关联数据')
         } catch (error) {
           message.error(error instanceof Error ? error.message : '删除任务失败')
           throw error
@@ -2012,7 +2016,7 @@ export function QuestionImportPage() {
              {skippableS2Page(batch) !== null && <Button danger disabled={loading} onClick={() => confirmSkipS2Page(batch, skippableS2Page(batch)!)}>跳过第 {skippableS2Page(batch)} 页并继续</Button>}
              {['review_pending', 'failed', 'cancelled'].includes(batch.status) && !!batch.imported_count && (batch.status === 'cancelled' || !!batch.remaining_count) && <Button disabled={loading} onClick={() => confirmEndPartial(batch)}>{batch.status === 'cancelled' ? batch.remaining_count ? '改为已结束（部分入库）' : '标记为已完成' : '结束（部分入库）'}</Button>}
              {!['cancelled', 'completed', 'completed_with_unassigned', 'ended_partial'].includes(batch.status) && !batch.imported_count && <Button disabled={loading} onClick={() => confirmCancel(batch)}>取消</Button>}
-             {batch.status === 'cancelled' && !batch.imported_count && <Button danger disabled={loading} onClick={() => confirmDeleteBatch(batch)}>永久删除</Button>}
+             {((batch.status === 'cancelled' && !batch.imported_count) || ['completed', 'completed_with_unassigned'].includes(batch.status)) && <Button danger disabled={loading} onClick={() => confirmDeleteBatch(batch)}>永久删除</Button>}
            </Space> },
         ]} />
     </Card>

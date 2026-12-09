@@ -18,7 +18,7 @@ from app.schemas.question_import_s5 import (
 from app.schemas.question_import_s6 import S6CommitRequest, S6PreflightRequest
 from app.services.question_import import (
     OWNER_SCOPE, ImportProblem, active_candidate, cancel_batch, create_batch,
-    create_teacher_candidate, delete_cancelled_batch, delete_teacher_candidate, get_batch, require_s2_operator_token,
+    create_teacher_candidate, delete_terminal_batch, delete_teacher_candidate, get_batch, require_s2_operator_token,
     retry_batch, update_candidate,
 )
 from app.services.import_teacher_auth import PrivateImportRoute, owned_batches
@@ -261,7 +261,7 @@ def cancel(batch_id: UUID, db: Session = Depends(get_db)):
 
 @router.delete("/{batch_id}")
 def delete_batch(batch_id: UUID, db: Session = Depends(get_db)):
-    delete_cancelled_batch(db, batch_id)
+    delete_terminal_batch(db, batch_id)
     db.commit()
     return {"deleted": True}
 

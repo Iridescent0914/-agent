@@ -14,7 +14,7 @@ from app.core.config import get_settings
 from app.core.database import engine
 from app.models import QuestionImportBatch, QuestionImportItem
 from app.services.question_import import (
-    ImportProblem, add_candidate, cancel_batch, create_batch, delete_cancelled_batch,
+    ImportProblem, add_candidate, cancel_batch, create_batch, delete_terminal_batch,
     purge_expired_import_files,
 )
 
@@ -60,7 +60,7 @@ def test_delete_cancelled_batch_removes_record_items_and_every_staged_file(db, t
     (folder / "nested" / "response.json").write_text("{}", encoding="utf-8")
     cancel_batch(db, batch.id)
 
-    delete_cancelled_batch(db, batch.id)
+    delete_terminal_batch(db, batch.id)
 
     assert db.get(QuestionImportBatch, batch.id) is None
     assert db.scalar(select(func.count(QuestionImportItem.id)).where(
@@ -105,13 +105,13 @@ def test_cancelled_batch_delete_rollback_keeps_files(db, tmp_path, monkeypatch):
     db.commit()
     folder = get_settings().question_import_dir / str(batch.id)
 
-    delete_cancelled_batch(db, batch.id)
+    delete_terminal_batch(db, batch.id)
     assert folder.is_dir()
     db.rollback()
 
     assert db.get(QuestionImportBatch, batch.id) is not None
     assert folder.is_dir()
-    delete_cancelled_batch(db, batch.id)
+    delete_terminal_batch(db, batch.id)
     db.commit()
     assert not folder.exists()
 
@@ -134,7 +134,7 @@ def test_failed_post_commit_cleanup_is_retried_by_maintenance(db, tmp_path, monk
         return original_rmtree(path, *args, **kwargs)
 
     monkeypatch.setattr(import_service.shutil, "rmtree", fail_once)
-    delete_cancelled_batch(db, batch.id)
+    delete_terminal_batch(db, batch.id)
     db.commit()
     assert db.get(QuestionImportBatch, batch.id) is None
     assert folder.is_dir()
@@ -152,10 +152,25 @@ def test_delete_batch_rejects_non_cancelled_status(db, tmp_path, monkeypatch):
     folder = get_settings().question_import_dir / str(batch.id)
 
     with pytest.raises(ImportProblem) as error:
-        delete_cancelled_batch(db, batch.id)
+        delete_terminal_batch(db, batch.id)
 
     assert error.value.code == "COMMIT_CONFLICT"
     assert db.get(QuestionImportBatch, batch.id) is not None
     assert folder.is_dir()
     assert any(route.path.endswith("/{batch_id}") and "DELETE" in (route.methods or set())
                for route in router.routes if isinstance(route, APIRoute))
+
+
+@pytest.mark.parametrize("status", ["completed", "completed_with_unassigned"])
+def test_delete_completed_batch_removes_staging_record(db, tmp_path, monkeypatch, status):
+    monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    batch = create_batch(db, source_mode="questions_only", files=[
+        ("questions", "questions.pdf", _pdf())])
+    batch.status = status
+    folder = get_settings().question_import_dir / str(batch.id)
+
+    delete_terminal_batch(db, batch.id)
+    db.commit()
+
+    assert db.get(QuestionImportBatch, batch.id) is None
+    assert not folder.exists()

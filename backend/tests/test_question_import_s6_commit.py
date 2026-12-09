@@ -16,7 +16,7 @@ from app.models import ExamPoint, KnowledgePoint, Question, QuestionImportAuditE
 from app.services.exam_point_catalog import catalog_points, chapter_key
 from app.schemas.question_import_s5 import S5IssueDecisionRequest, S5ItemDecisionRequest
 from app.schemas.question_import_s6 import S6CommitRequest
-from app.services.question_import import ImportProblem, cancel_batch
+from app.services.question_import import ImportProblem, cancel_batch, delete_terminal_batch
 from app.services.question_import_s4_review import _candidate_signature
 from app.services.question_import_s3_images import list_images
 from app.services.question_import_s3_review import list_review_issues
@@ -115,6 +115,26 @@ def test_library_commit_creates_formal_question_and_replays_once(db):
     with pytest.raises(ImportProblem) as error:
         commit_import(db, batch.id, conflict)
     assert error.value.code == "OPERATION_CONFLICT"
+
+
+def test_delete_completed_batch_preserves_formal_question(db):
+    batch, item, _ = _case(db)
+    approval = _approve(db, batch, item)
+    result = commit_import(db, batch.id, _request([(item, approval)]))
+    question_id = uuid.UUID(result["items"][0]["question_id"])
+    source_file = db.get(Question, question_id).source_file
+    db.commit()
+
+    delete_terminal_batch(db, batch.id)
+    db.commit()
+    db.expire_all()
+
+    question = db.get(Question, question_id)
+    assert question is not None
+    assert question.source_file == source_file
+    assert question.import_batch_id is None
+    assert question.import_item_id is None
+    assert db.get(QuestionImportBatch, batch.id) is None
 
 
 def test_uncoded_catalog_exam_point_creates_knowledge_point_on_commit(db):
