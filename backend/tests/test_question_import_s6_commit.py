@@ -12,7 +12,8 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.main import app
-from app.models import Question, QuestionImportAuditEvent, QuestionImportBatch, QuestionImportCommit
+from app.models import ExamPoint, KnowledgePoint, Question, QuestionImportAuditEvent, QuestionImportBatch, QuestionImportCommit
+from app.services.exam_point_catalog import catalog_points, chapter_key
 from app.schemas.question_import_s5 import S5IssueDecisionRequest, S5ItemDecisionRequest
 from app.schemas.question_import_s6 import S6CommitRequest
 from app.services.question_import import ImportProblem, cancel_batch
@@ -114,6 +115,29 @@ def test_library_commit_creates_formal_question_and_replays_once(db):
     with pytest.raises(ImportProblem) as error:
         commit_import(db, batch.id, conflict)
     assert error.value.code == "OPERATION_CONFLICT"
+
+
+def test_uncoded_catalog_exam_point_creates_knowledge_point_on_commit(db):
+    batch, item, check = _case(db)
+    key, chapter, point = next(row for row in catalog_points() if row[1]["code"] is None)
+    exam = db.scalar(select(ExamPoint).where(ExamPoint.knowledge_point_key == key, ExamPoint.is_default))
+    assert exam is not None
+    assert db.scalar(select(KnowledgePoint.id).where(KnowledgePoint.code == key)) is None
+    item.payload = {**item.payload, "tags": {
+        **item.payload["tags"], "exam_point_id": str(exam.id), "main_kp_code": key,
+        "grade": chapter["grade"], "chapter_code": chapter_key(chapter),
+        "section": point["section"], "core_literacies": point["core_competencies"],
+    }}
+    db.flush()
+    check.candidate_signature = _candidate_signature(db, batch.id, item)
+    db.flush()
+    approval = _approve(db, batch, item)
+    result = commit_import(db, batch.id, _request([(item, approval)]))
+    question = db.get(Question, uuid.UUID(result["items"][0]["question_id"]))
+    assert question.exam_point_id == exam.id
+    assert question.main_knowledge_point.code == key
+    assert question.chapter_code == chapter_key(chapter)
+    assert question.grade == chapter["grade"]
 
 
 def test_source_question_number_uses_batch_ordinal_when_original_numbers_repeat(db):

@@ -24,14 +24,15 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.services.question_import_claim import iter_locked_batches
-from app.models import KnowledgePoint, QuestionImportBatch, QuestionImportItem
-from app.services.knowledge_catalog import CATALOG_PATH, formal_kps_by_code, formal_literacy_dimensions
+from app.models import ExamPoint, QuestionImportBatch, QuestionImportItem
+from app.services.exam_point_catalog import catalog_points, chapter_key
+from app.services.knowledge_catalog import CATALOG_PATH, formal_literacy_dimensions
 from app.services.question_import import OWNER_SCOPE, ImportProblem, active_candidate, require_s2_operator_token
 from app.services.question_import_s2 import FLASH_MODEL
 from app.services.question_import_s3_images import image_bytes
 
 
-LABEL_VERSION = "s3-label-suggestions-v2"
+LABEL_VERSION = "s3-label-suggestions-v3-exam-points"
 GROUP_SIZE = 12
 MAX_GROUP_CHARACTERS = 24_000
 MAX_IMAGES_PER_GROUP = 12
@@ -43,8 +44,7 @@ class LabelSuggestion(BaseModel):
     item_id: str
     question_type: Literal["choice", "fill_blank", "calculation", "solution", "true_false", "unknown"]
     difficulty: int | None
-    main_kp_code: str | None
-    alternative_kp_codes: list[str]
+    main_exam_point_id: str | None
     uncertainty: str | None
 
 
@@ -54,12 +54,19 @@ class LabelOutput(BaseModel):
 
 
 def _allowed_kps(db: Session) -> dict[str, dict[str, Any]]:
-    existing = set(db.scalars(select(KnowledgePoint.code)))
     literacies = set(formal_literacy_dimensions())
-    return {code: point for code, point in formal_kps_by_code().items()
-            if code in existing and point.get("available_for_import", True)
-            and point.get("core_competencies")
-            and set(point["core_competencies"]) <= literacies}
+    return {code: {**point, "code": code, "grade": chapter["grade"],
+                   "chapter_code": chapter_key(chapter), "chapter_name": chapter["name"]}
+            for code, chapter, point in catalog_points()
+            if point.get("core_competencies") and set(point["core_competencies"]) <= literacies}
+
+
+def _allowed_exam_points(db: Session) -> dict[str, dict[str, Any]]:
+    kps = _allowed_kps(db)
+    return {str(exam.id): {**kps[exam.knowledge_point_key], "main_kp_code": exam.knowledge_point_key,
+                           "exam_point_name": exam.name, "is_default": exam.is_default}
+            for exam in db.scalars(select(ExamPoint).order_by(ExamPoint.sort_order, ExamPoint.created_at))
+            if exam.knowledge_point_key in kps}
 
 
 def _fingerprint(item: QuestionImportItem) -> str:
@@ -216,6 +223,24 @@ def _parallel_label_count(state: dict, pending: list[dict]) -> int:
 
 
 def validate_suggestions(value: object, group: list[dict[str, Any]], allowed: dict[str, dict]) -> list[dict]:
+    # Convert old saved/mock responses at the service boundary. The live model
+    # receives the new JSON schema and is only asked for an exam point ID.
+    if isinstance(value, dict) and isinstance(value.get("suggestions"), list):
+        normalized = []
+        for raw in value["suggestions"]:
+            if isinstance(raw, dict) and "main_exam_point_id" not in raw and "main_kp_code" in raw:
+                old_code = raw.get("main_kp_code")
+                point_id = (None if old_code is None else old_code if old_code in allowed else
+                            next((key for key, point in allowed.items()
+                                  if point.get("main_kp_code") == old_code and point.get("is_default")), old_code))
+                raw = {key: item for key, item in raw.items()
+                       if key not in {"main_kp_code", "alternative_kp_codes"}}
+                raw["main_exam_point_id"] = point_id
+            elif isinstance(raw, dict) and "main_exam_point_id" in raw:
+                raw = {key: item for key, item in raw.items()
+                       if key not in {"main_kp_code", "alternative_kp_codes"}}
+            normalized.append(raw)
+        value = {**value, "suggestions": normalized}
     try:
         output = LabelOutput.model_validate(value)
     except ValidationError as exc:
@@ -225,13 +250,13 @@ def validate_suggestions(value: object, group: list[dict[str, Any]], allowed: di
     if len(actual) != len(expected) or set(actual) != expected:
         raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "标签模型未逐题返回或引用了错误候选")
     for row in output.suggestions:
-        codes = [*([row.main_kp_code] if row.main_kp_code else []), *row.alternative_kp_codes]
-        if (len(codes) != len(set(codes)) or len(row.alternative_kp_codes) > 2
-                or any(code not in allowed for code in codes)
+        if (row.main_exam_point_id is not None and row.main_exam_point_id not in allowed
                 or row.difficulty is not None and not 1 <= row.difficulty <= 5
-                or row.main_kp_code is None and not row.uncertainty):
-            raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "标签模型给出非法或不完整的知识点建议")
-    return [row.model_dump(mode="json") for row in output.suggestions]
+                or row.main_exam_point_id is None and not row.uncertainty):
+            raise ImportProblem("S3_LABEL_OUTPUT_INVALID", "标签模型给出非法或不完整的考点建议")
+    return [{**row.model_dump(mode="json"),
+             "main_kp_code": (allowed[row.main_exam_point_id].get("main_kp_code", row.main_exam_point_id)
+                              if row.main_exam_point_id else None)} for row in output.suggestions]
 
 
 class QwenLabelProvider:
@@ -242,24 +267,26 @@ class QwenLabelProvider:
 
     def suggest(self, group: list[dict[str, Any]], allowed: dict[str, dict],
                 images: dict[str, list[tuple[str, bytes]]]) -> tuple[list[dict], dict]:
-        catalog = [{"code": code, "name": point["name"], "section": point["section"],
+        catalog = [{"exam_point_id": point_id, "exam_point_name": point.get("exam_point_name", point["name"]),
+                    "knowledge_point": point["name"], "section": point["section"],
                     "chapter": point["chapter_name"], "grade": point["grade"]}
-                   for code, point in allowed.items()]
+                   for point_id, point in allowed.items()]
         questions = [{key: value for key, value in entry.items()
                       if key in {"item_id", "question_text", "options", "subquestions", "asset_ids"}}
                      for entry in group]
         prompt = (
-            "你是初中数学题目标签建议员。只处理给定题目，逐题返回。题型只能是 choice、fill_blank、"
-            "calculation、solution、true_false 或 unknown；难度为1到5星，无法判断填null。"
-            "主属知识点只能从开放目录选一个 code；最多另给两个不同备选 code。"
-            "若题目超出目录范围、题干残缺、关键题图缺失或依据不足，主属知识点填null，"
-            "在 uncertainty 中说明原因。不要根据文件名或题号推断知识点。"
-            "不要输出章、节、年级、核心素养或必做标记；这些由系统或教师决定。"
+            "你是初中数学题目标签建议员。逐题只判断题型、难度和主属考点。"
+            "题型只能是 choice、fill_blank、calculation、solution、true_false 或 unknown；"
+            "难度为1到5星，无法判断填null。主属考点必须从下列实时考点目录中选一个 exam_point_id，"
+            "同名知识点须依据年级、章、节、知识点和考点完整路径区分。"
+            "若题干残缺、关键题图缺失或依据不足，main_exam_point_id 填 null，"
+            "并在 uncertainty 中说明原因。不要根据文件名或题号推断。"
+            "不要输出知识点、节、章、年级、核心素养或必做标记；系统按考点关系派生。"
             "图片按相邻的 item_id 和 asset_id 对应题目。"
             f"本次共有 {len(group)} 道题，suggestions 必须恰好返回 {len(group)} 条，"
             "以下 item_id 均须且只须出现一次："
             + json.dumps([entry["item_id"] for entry in group], ensure_ascii=False)
-            + "。开放目录：" + json.dumps(catalog, ensure_ascii=False) + "。题目："
+            + "。实时考点目录：" + json.dumps(catalog, ensure_ascii=False) + "。题目："
             + json.dumps(questions, ensure_ascii=False)
         )
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
@@ -340,8 +367,11 @@ def start_labels(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
     if batch.files_purged_at or batch.expires_at <= datetime.now(timezone.utc):
         raise ImportProblem("FILE_EXPIRED", "原文件和题图已过期，请重新上传", 409)
     prior = s3.get("labels") or {}
-    if prior.get("groups") and prior.get("version") != LABEL_VERSION:
-        raise ImportProblem("S3_LABEL_MIGRATION_REQUIRED", "旧标签分组尚未迁移，请先完成数据库升级", 409)
+    legacy_resume = (bool(prior.get("groups")) and prior.get("version") != LABEL_VERSION
+                     and prior.get("status") in {"failed", "paused"})
+    if prior.get("groups") and prior.get("version") != LABEL_VERSION and not (
+            rerun and prior.get("status") == "completed") and not legacy_resume:
+        raise ImportProblem("S3_LABEL_MIGRATION_REQUIRED", "旧标签任务仍在运行，请等待任务结束后重试", 409)
     if rerun:
         if prior.get("status") != "completed":
             raise ImportProblem("S3_LABEL_UNAVAILABLE", "请先完成当前整批标签任务", 409)
@@ -349,13 +379,18 @@ def start_labels(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
         raise ImportProblem("COMMIT_CONFLICT", "标签任务已排队、进行中或完成", 409)
     if budget_cny <= float(prior.get("estimated_cny") or 0):
         raise ImportProblem("INVALID_S3_BUDGET", "新预算须高于已记录费用")
-    if not _allowed_kps(db):
-        raise ImportProblem("TAG_OUT_OF_SCOPE", "当前没有可入库的正式知识点", 409)
+    if not _allowed_exam_points(db):
+        raise ImportProblem("TAG_OUT_OF_SCOPE", "当前没有可入库的考点", 409)
     items = [item for item in db.scalars(select(QuestionImportItem).where(
         QuestionImportItem.batch_id == batch_id).order_by(QuestionImportItem.ordinal)) if active_candidate(item)]
     if any(item.is_fake for item in items):
         raise ImportProblem("S3_LABEL_UNAVAILABLE", "模拟候选题不能调用正式标签模型", 409)
-    groups = _groups(items) if rerun or not prior.get("groups") else []
+    if legacy_resume:
+        pending_ids = {entry["item_id"] for group in prior["groups"]
+                       if group["status"] != "completed" for entry in group["items"]}
+        groups = _groups([item for item in items if str(item.id) in pending_ids])
+    else:
+        groups = _groups(items) if rerun or not prior.get("groups") else []
     checkpoint = dict(batch.checkpoint or {})
     s3 = dict(checkpoint.get("s3") or {})
     state = deepcopy(s3.get("labels") or {})
@@ -366,7 +401,7 @@ def start_labels(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
             "pending_group_indices": [group["index"] for group in state.get("groups") or []
                                       if group.get("status") != "completed"],
         })
-    if rerun:
+    if rerun or legacy_resume:
         if state.get("groups"):
             s3.setdefault("label_group_audit", []).append({
                 "version": state.get("version"), "groups": state["groups"],
@@ -374,7 +409,7 @@ def start_labels(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
             })
         state.pop("skipped_item_ids", None)
         state["run_id"] = uuid.uuid4().hex
-        state["overwrite_manual_tags"] = True
+        state["overwrite_manual_tags"] = bool(rerun)
         state["groups"] = [{"index": index, "status": "pending", "items": group}
                            for index, group in enumerate(groups)]
     elif not state.get("groups"):
@@ -408,8 +443,13 @@ def _apply_suggestions(db: Session, batch: QuestionImportBatch, group: dict,
     applied = 0
     skipped: list[str] = []
     by_id = {result["item_id"]: result for result in suggestions}
+    current_exam_ids = set(db.scalars(select(ExamPoint.id)))
     for entry in group["items"]:
         result = by_id[entry["item_id"]]
+        selected = result.get("main_exam_point_id")
+        if selected and uuid.UUID(selected) not in current_exam_ids:
+            skipped.append(entry["item_id"])
+            continue
         item = rows.get(entry["item_id"])
         if item is None or item.revision != entry["revision"] or _fingerprint(item) != entry["fingerprint"]:
             skipped.append(entry["item_id"])
@@ -428,15 +468,18 @@ def _apply_suggestions(db: Session, batch: QuestionImportBatch, group: dict,
         if overwrite_manual_tags or ("difficulty" not in overrides and (tags.get("difficulty") is None or (
                 replace_previous and tags.get("difficulty") == previous.get("difficulty")))):
             tags["difficulty"] = result["difficulty"]
-        if overwrite_manual_tags or ("main_kp_code" not in overrides and (not tags.get("main_kp_code") or (
-                replace_previous and tags.get("main_kp_code") == previous.get("main_kp_code")))):
-            if result["main_kp_code"]:
-                kp = allowed[result["main_kp_code"]]
-                tags.update({"main_kp_code": result["main_kp_code"], "grade": kp["grade"],
+        if overwrite_manual_tags or ("exam_point_id" not in overrides and "main_kp_code" not in overrides and (
+                not tags.get("exam_point_id") and not tags.get("main_kp_code") or
+                replace_previous and tags.get("exam_point_id") == previous.get("main_exam_point_id")
+                and tags.get("main_kp_code") == previous.get("main_kp_code"))):
+            if result["main_exam_point_id"]:
+                kp = allowed[result["main_exam_point_id"]]
+                tags.update({"exam_point_id": result["main_exam_point_id"],
+                             "main_kp_code": kp["main_kp_code"], "grade": kp["grade"],
                              "chapter_code": kp["chapter_code"], "section": kp["section"],
                              "core_literacies": kp["core_competencies"]})
             else:
-                tags.update({"main_kp_code": None, "grade": None, "chapter_code": None,
+                tags.update({"exam_point_id": None, "main_kp_code": None, "grade": None, "chapter_code": None,
                              "section": None, "core_literacies": []})
         payload["tags"] = tags
         payload["label_status"] = "needs_confirmation" if tags.get("main_kp_code") else "out_of_scope"
@@ -487,7 +530,7 @@ def _process_parallel_labels_one() -> bool:
         state = deepcopy(s3["labels"])
         state.setdefault("run_id", uuid.uuid4().hex)
         state.setdefault("cost_unknown", False)
-        allowed = _allowed_kps(db)
+        allowed = _allowed_exam_points(db)
         if not resuming and float(state["estimated_cny"]) >= float(state["budget_cny"]):
             state.update({"status": "paused", "error_code": "S3_LABEL_BUDGET",
                           "error_message": "标签建议预算已用完，请增加预算后继续"})
@@ -725,7 +768,7 @@ def process_labels_one() -> bool:
         batch.checkpoint = checkpoint
         db.commit()
         group = {**group, "items": active_items, "skipped_item_ids": skipped_ids}
-        allowed = _allowed_kps(db)
+        allowed = _allowed_exam_points(db)
         if batch.files_purged_at or batch.expires_at <= datetime.now(timezone.utc):
             failure = ImportProblem("FILE_EXPIRED", "原文件和题图已过期，请重新上传", 409)
         elif batch.catalog_snapshot_sha256 != hashlib.sha256(CATALOG_PATH.read_bytes()).hexdigest():

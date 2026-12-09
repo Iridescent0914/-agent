@@ -14,7 +14,7 @@ type Batch = {
   files: Array<{ file_id: string; original_name: string; size_bytes: number; page_count: number | null; role: string }>
   checkpoint: {
     s2?: { calls?: number; page_count?: number; budget_cny?: number; estimated_cny?: number; cost_unknown?: boolean; prompt_version?: string; auto_global_dedupe?: boolean; auto_answer_matching?: boolean; failed_unit?: { index: number; code: string }; units?: Array<{ index: number; first_page: number; last_page: number; core_first_page: number; core_last_page: number; status: string; candidate_count?: number; incomplete_review_required?: boolean; skipped_by_teacher?: boolean; skip_error_message?: string | null; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; source_answer_signals?: Array<{ page: number; evidence: string }>; overlap_suspects?: Array<{ candidate_item_id: string; other_item_id: string }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }
-    s3?: { global_dedupe?: { status: string; error_code?: string; reviewed_candidate_count?: number; removed_duplicate_count?: number; error_message?: string; estimated_cny?: number }; separate_answers?: { status: string; auto_answer_matching?: boolean; calls?: number; error_message?: string; units?: Array<{ index: number; first_page: number; core_last_page: number; status: string; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }; answer_model_matching?: { status: string; calls?: number; estimated_cny?: number; error_message?: string; cost_unknown?: boolean; skipped?: Array<{ answer_id: string; reason: string }>; groups?: Array<{ status: string }> }; answer_generation?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; groups?: Array<{ status: string; applied_count?: number; skipped_item_ids?: string[] }> }; labels?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; skipped_item_ids?: string[]; groups?: Array<{ index: number; status: string; applied_count?: number; skipped_item_ids?: string[] }> }; source_answer_reconciliation?: { schema_version: string; source_answer_count: number; linked_answer_count: number; linked_question_count: number; manual_candidate_changes_pending?: boolean; overlap_duplicate_answers?: Array<{ text: string; page_start: number; matched_original_number: string; matched_page: number }>; unassigned_answers: Array<{ source_file_id?: string; original_number: string | null; text: string; page_start: number; subquestion_number?: string | null; reason: string; candidate_item_ids?: string[] }> } }
+    s3?: { global_dedupe?: { status: string; error_code?: string; reviewed_candidate_count?: number; removed_duplicate_count?: number; error_message?: string; estimated_cny?: number }; separate_answers?: { status: string; auto_answer_matching?: boolean; calls?: number; error_message?: string; units?: Array<{ index: number; first_page: number; core_last_page: number; status: string; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }; answer_model_matching?: { status: string; calls?: number; estimated_cny?: number; error_message?: string; cost_unknown?: boolean; skipped?: Array<{ answer_id: string; reason: string }>; groups?: Array<{ status: string }> }; answer_generation?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; groups?: Array<{ status: string; applied_count?: number; skipped_item_ids?: string[] }> }; labels?: { status: string; version?: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; skipped_item_ids?: string[]; groups?: Array<{ index: number; status: string; applied_count?: number; skipped_item_ids?: string[] }> }; source_answer_reconciliation?: { schema_version: string; source_answer_count: number; linked_answer_count: number; linked_question_count: number; manual_candidate_changes_pending?: boolean; overlap_duplicate_answers?: Array<{ text: string; page_start: number; matched_original_number: string; matched_page: number }>; unassigned_answers: Array<{ source_file_id?: string; original_number: string | null; text: string; page_start: number; subquestion_number?: string | null; reason: string; candidate_item_ids?: string[] }> } }
   }
   error_code: string | null
   error_message: string | null
@@ -70,16 +70,16 @@ type Candidate = {
     imported_question_id?: string
     duplicate_status?: string
     label_status?: string
-    tags?: { question_type?: string; difficulty?: number | null; main_kp_code?: string | null; grade?: string | null; chapter_code?: string | null; section?: string | null; core_literacies?: string[]; is_required?: boolean }
-    label_suggestion?: { question_type: string; difficulty: number | null; main_kp_code: string | null; alternative_kp_codes: string[]; uncertainty: string | null; revision: number; model: string; stale: boolean }
+    tags?: { question_type?: string; difficulty?: number | null; exam_point_id?: string | null; main_kp_code?: string | null; grade?: string | null; chapter_code?: string | null; section?: string | null; core_literacies?: string[]; is_required?: boolean }
+    label_suggestion?: { question_type: string; difficulty: number | null; main_exam_point_id: string | null; uncertainty: string | null; revision: number; model: string; stale: boolean }
     warnings?: string[]
   }
 }
 
 type S2Config = { ready: boolean; model: string; max_budget_cny: number; max_output_tokens: number; pages_per_unit: number; overlap_pages: number }
-type LabelCatalogPoint = { code: string; name: string; grade: string; chapter_code: string; chapter_name: string; section: string; core_literacies: string[] }
-type LabelEdit = { question_type?: string; difficulty?: number | null; main_kp_code?: string | null; is_required?: boolean }
-type LabelScope = { grade: string | null; chapter_code: string | null }
+type LabelCatalogPoint = { exam_point_id: string; exam_point_name: string; is_default: boolean; code: string; name: string; grade: string; chapter_code: string; chapter_name: string; section: string; core_literacies: string[] }
+type LabelEdit = { question_type?: string; difficulty?: number | null; exam_point_id?: string | null; is_required?: boolean }
+type LabelPathEdit = { grade?: string; chapter_code?: string; section?: string; knowledge_point_code?: string }
 type CandidateEditor = {
   itemId: string
   revision: number
@@ -378,8 +378,14 @@ export function QuestionImportPage() {
   const [imageBusy, setImageBusy] = useState(false)
   const [unmatchedImageTargets, setUnmatchedImageTargets] = useState<Record<string, string>>({})
   const [labelCatalog, setLabelCatalog] = useState<LabelCatalogPoint[]>([])
+  function examPointNameForTags(tags?: Candidate['payload']['tags']): string {
+    const point = tags?.exam_point_id
+      ? labelCatalog.find((entry) => entry.exam_point_id === tags.exam_point_id)
+      : labelCatalog.find((entry) => entry.code === tags?.main_kp_code && entry.is_default)
+    return point?.exam_point_name || '待确认'
+  }
   const [labelEdits, setLabelEdits] = useState<Record<string, LabelEdit>>({})
-  const [labelScopes, setLabelScopes] = useState<Record<string, LabelScope>>({})
+  const [labelPathEdits, setLabelPathEdits] = useState<Record<string, LabelPathEdit>>({})
   const [labelSaving, setLabelSaving] = useState<string | null>(null)
   const [candidateEditor, setCandidateEditor] = useState<CandidateEditor | null>(null)
   const [candidateSaving, setCandidateSaving] = useState(false)
@@ -415,7 +421,7 @@ export function QuestionImportPage() {
     setCandidateEditor(null)
     setNewCandidateOpen(false)
     setLabelEdits({})
-    setLabelScopes({})
+    setLabelPathEdits({})
     setSelectedBatchId(null)
     setCatalogReviewResult(null)
     setS5Summary(null)
@@ -1231,6 +1237,7 @@ export function QuestionImportPage() {
           await apiPost(`/question-imports/${batch.id}/s3/start-answer-matching`,
             { budget_cny: budget }, undefined, { 'X-Import-S2-Token': operatorToken })
           setLabelEdits({})
+          setLabelPathEdits({})
           await reload(batch.id)
           message.success('模型辅助配对已排队')
         } catch (error) { message.error(error instanceof Error ? error.message : '启动模型辅助配对失败') }
@@ -1260,16 +1267,17 @@ export function QuestionImportPage() {
   function confirmLabels(batch: Batch, rerun = false) {
     if (!budget || !operatorToken) { message.warning('请先填写预算阈值和模型任务操作口令'); return }
     const replan = batch.checkpoint?.s3?.labels?.error_code === 'S3_LABEL_REPLAN_REQUIRED'
+    const legacyResume = batch.checkpoint?.s3?.labels?.version === 's3-label-suggestions-v2'
     Modal.confirm({
       title: rerun ? '全部重新打标签？' : replan ? '按新规则重新处理整批标签？' : '生成本批候选题的标签建议？',
-      content: `${rerun ? '将整批候选题按每组最多 12 题重新发送给模型；新结果会直接覆盖已有题型、难度和主属知识点，必做标记保留。此前已通过的题目将回到待审核；已拒绝或跳过的决定保留。原调用费用仍计入累计预算，本次会产生新费用。' : replan ? '旧分组已停用。本次会按每组最多 12 题重新处理整批候选题；此前已成功的题目也会再次发送并产生费用，历史费用仍计入累计预算。' : '仅处理已去重且已完成资料答案关联的候选题。'}将题干、选项和已关联题图分组发送给百炼 ${s2Config?.model || ''}；模型建议题型、难度和主属 KP，教师仍须核对。预算阈值 ¥${budget}；单次调用可能超过阈值。`,
+      content: `${legacyResume && !rerun ? '旧版任务未完成的分组将按新考点规则重新发送并产生费用；已完成分组及历史费用保留。' : ''}${rerun ? '将整批候选题按每组最多 12 题重新发送给模型；新结果会直接覆盖已有题型、难度和主属考点，必做标记保留。此前已通过的题目将回到待审核；已拒绝或跳过的决定保留。原调用费用仍计入累计预算，本次会产生新费用。' : replan ? '旧分组已停用。本次会按每组最多 12 题重新处理整批候选题；此前已成功的题目也会再次发送并产生费用，历史费用仍计入累计预算。' : '仅处理已去重且已完成资料答案关联的候选题。'}将题干、选项、已关联题图和数据库中的全部考点分组发送给百炼 ${s2Config?.model || ''}；模型建议题型、难度和主属考点，教师仍须核对。预算阈值 ¥${budget}；单次调用可能超过阈值。`,
       okText: rerun ? '全部重新打标签' : '开始生成标签', cancelText: '取消',
       onOk: async () => {
         try {
           await apiPost(`/question-imports/${batch.id}/s3/${rerun ? 'rerun-labels' : 'start-labels'}`,
             { budget_cny: budget }, undefined, { 'X-Import-S2-Token': operatorToken })
           setLabelEdits({})
-          setLabelScopes({})
+          setLabelPathEdits({})
           message.success('标签建议已排队')
           await reload(batch.id)
         } catch (error) { message.error(error instanceof Error ? error.message : '启动标签建议失败') }
@@ -1281,10 +1289,12 @@ export function QuestionImportPage() {
     if (!selectedBatch || !canEditCandidates) return
     const changes = labelEdits[item.id]
     if (!changes || !Object.keys(changes).length) return
-    const scope = labelScopes[item.id]
-    if (scope && !labelCatalog.some((point) => point.code === changes.main_kp_code
-      && point.grade === scope.grade && point.chapter_code === scope.chapter_code)) {
-      message.warning('请依次选择年级、章和知识点后再保存')
+    if (labelPathEdits[item.id] && !changes.exam_point_id) {
+      message.warning('请依次选择年级、章、节、知识点和主属考点后再保存')
+      return
+    }
+    if (changes.exam_point_id && !labelCatalog.some((point) => point.exam_point_id === changes.exam_point_id)) {
+      message.warning('所选考点已变化，请刷新后重新选择')
       return
     }
     setLabelSaving(item.id)
@@ -1292,11 +1302,26 @@ export function QuestionImportPage() {
       await apiPatch(`/question-imports/${selectedBatch.id}/items/${item.id}`,
         { expected_revision: item.revision, changes: { tags: changes } })
       setLabelEdits((current) => { const copy = { ...current }; delete copy[item.id]; return copy })
-      setLabelScopes((current) => { const copy = { ...current }; delete copy[item.id]; return copy })
+      setLabelPathEdits((current) => { const copy = { ...current }; delete copy[item.id]; return copy })
       await viewCandidates(selectedBatch.id)
       message.success('标签调整已保存，仍需教师审核后才能入库')
     } catch (error) { message.error(error instanceof Error ? error.message : '保存标签失败') }
     finally { setLabelSaving(null) }
+  }
+
+  function selectLabelPath(itemId: string, path: LabelPathEdit) {
+    setLabelPathEdits((current) => ({ ...current, [itemId]: path }))
+    setLabelEdits((current) => ({ ...current, [itemId]: { ...current[itemId], exam_point_id: null } }))
+  }
+
+  function selectLabelExamPoint(itemId: string, examPointId: string) {
+    const point = labelCatalog.find((entry) => entry.exam_point_id === examPointId)
+    if (!point) return
+    setLabelPathEdits((current) => ({ ...current, [itemId]: {
+      grade: point.grade, chapter_code: point.chapter_code, section: point.section,
+      knowledge_point_code: point.code,
+    } }))
+    setLabelEdits((current) => ({ ...current, [itemId]: { ...current[itemId], exam_point_id: examPointId } }))
   }
 
   function startEditingCandidate(item: Candidate) {
@@ -1532,18 +1557,29 @@ export function QuestionImportPage() {
     const tags = item.payload.tags || {}
     const suggestion = item.payload.label_suggestion
     const edit = labelEdits[item.id] || {}
-    const savedKp = labelCatalog.find((point) => point.code === tags.main_kp_code)
-    const scope = labelScopes[item.id]
-    const selectedGrade = scope ? scope.grade : savedKp?.grade || tags.grade || null
-    const selectedChapterCode = scope ? scope.chapter_code : savedKp?.chapter_code || tags.chapter_code || null
+    const savedExamPointId = tags.exam_point_id
+      ? labelCatalog.find((point) => point.exam_point_id === tags.exam_point_id)?.exam_point_id
+      : labelCatalog.find((point) => point.code === tags.main_kp_code && point.is_default)?.exam_point_id
+    const visibleExamPointId = edit.exam_point_id === undefined ? savedExamPointId : edit.exam_point_id
+    const visibleKp = labelCatalog.find((point) => point.exam_point_id === visibleExamPointId)
+    const pathEdit = labelPathEdits[item.id]
+    const selectedGrade = pathEdit ? pathEdit.grade : visibleKp?.grade
+    const selectedChapterCode = pathEdit ? pathEdit.chapter_code : visibleKp?.chapter_code
+    const selectedSection = pathEdit ? pathEdit.section : visibleKp?.section
+    const selectedKnowledgePointCode = pathEdit ? pathEdit.knowledge_point_code : visibleKp?.code
     const gradeOptions = [...new Set(labelCatalog.map((point) => point.grade))].map((grade) => ({ value: grade, label: grade }))
     const chapterOptions = [...new Map(labelCatalog.filter((point) => point.grade === selectedGrade)
       .map((point) => [point.chapter_code, { value: point.chapter_code, label: point.chapter_name }])).values()]
-    const knowledgePointOptions = labelCatalog.filter((point) => point.grade === selectedGrade && point.chapter_code === selectedChapterCode)
-      .map((point) => ({ value: point.code, label: point.name }))
-    const editedKpCode = edit.main_kp_code === undefined ? tags.main_kp_code : edit.main_kp_code
-    const visibleKpCode = knowledgePointOptions.some((point) => point.value === editedKpCode) ? editedKpCode : undefined
-    const visibleKp = labelCatalog.find((point) => point.code === visibleKpCode)
+    const sectionOptions = [...new Set(labelCatalog.filter((point) => point.grade === selectedGrade
+      && point.chapter_code === selectedChapterCode).map((point) => point.section))]
+      .map((section) => ({ value: section, label: section }))
+    const knowledgePointOptions = [...new Map(labelCatalog.filter((point) => point.grade === selectedGrade
+      && point.chapter_code === selectedChapterCode && point.section === selectedSection)
+      .map((point) => [point.code, { value: point.code, label: point.name }])).values()]
+    const examPointOptions = labelCatalog.filter((point) => point.grade === selectedGrade
+      && point.chapter_code === selectedChapterCode && point.section === selectedSection
+      && point.code === selectedKnowledgePointCode)
+      .map((point) => ({ value: point.exam_point_id, label: point.exam_point_name }))
     const labelTask = selectedBatch?.checkpoint?.s3?.labels
     const skippedByTask = labelTask?.skipped_item_ids?.includes(item.id) || labelTask?.groups?.some((group) => group.skipped_item_ids?.includes(item.id))
     const clues = item.payload.extraction?.diagram_clues || []
@@ -1615,24 +1651,22 @@ export function QuestionImportPage() {
       </Card>}
       {selectedBatch?.stage === 's2_completed' && <Card size="small" title="入库标签 · 待教师核对" style={{ width: '100%' }}>
         {!hasImportLabels(item) && <Typography.Paragraph type="warning">无标签，请人工打标签</Typography.Paragraph>}
-        {suggestion && (suggestion.uncertainty || suggestion.alternative_kp_codes.length > 0) && <Typography.Paragraph type="secondary">{suggestion.uncertainty ? `不确定：${suggestion.uncertainty}` : ''}{suggestion.alternative_kp_codes.length ? `${suggestion.uncertainty ? '；' : ''}备选知识点：${suggestion.alternative_kp_codes.map((code) => labelCatalog.find((point) => point.code === code)?.name || '知识点名称待加载').join('、')}` : ''}</Typography.Paragraph>}
+        {tags.exam_point_id && !savedExamPointId && <Typography.Paragraph type="warning">原考点已删除，请重新选择主属考点。</Typography.Paragraph>}
+        {suggestion?.uncertainty && <Typography.Paragraph type="secondary">不确定：{suggestion.uncertainty}</Typography.Paragraph>}
         {!suggestion && <Typography.Paragraph type="warning">{skippedByTask ? '本题在排队后发生变化，未发送给模型；请在任务完成后人工填写，或全部重新打标签。' : ['queued', 'processing'].includes(labelTask?.status || '') ? '标签任务尚未处理本题；请等待任务完成。' : '本题没有可用的模型建议，请人工填写或全部重新打标签。'}</Typography.Paragraph>}
         <Space wrap>
-          <label>年级：<Select aria-label={`第 ${item.ordinal} 题年级`} disabled={!canEditCandidates} allowClear showSearch optionFilterProp="label" placeholder="选择年级" style={{ width: 140 }} value={selectedGrade}
-            options={gradeOptions}
-            onChange={(value: string | undefined) => {
-              setLabelScopes((current) => ({ ...current, [item.id]: { grade: value ?? null, chapter_code: null } }))
-              setLabelEdits((current) => ({ ...current, [item.id]: { ...current[item.id], main_kp_code: null } }))
-            }} /></label>
-          <label>章：<Select aria-label={`第 ${item.ordinal} 题章`} disabled={!canEditCandidates || !selectedGrade} allowClear showSearch optionFilterProp="label" placeholder={selectedGrade ? '选择章' : '先选年级'} style={{ width: 210 }} value={selectedChapterCode}
-            options={chapterOptions}
-            onChange={(value: string | undefined) => {
-              setLabelScopes((current) => ({ ...current, [item.id]: { grade: selectedGrade, chapter_code: value ?? null } }))
-              setLabelEdits((current) => ({ ...current, [item.id]: { ...current[item.id], main_kp_code: null } }))
-            }} /></label>
-          <label>主属知识点：<Select aria-label={`第 ${item.ordinal} 题主属知识点`} disabled={!canEditCandidates || !selectedChapterCode} allowClear showSearch optionFilterProp="label" placeholder={selectedChapterCode ? '选择知识点' : '先选章'} style={{ width: 300 }} value={visibleKpCode}
-            options={knowledgePointOptions}
-            onChange={(value: string | undefined) => setLabelEdits((current) => ({ ...current, [item.id]: { ...current[item.id], main_kp_code: value ?? null } }))} /></label>
+          <label>年级：<Select aria-label={`第 ${item.ordinal} 题年级`} disabled={!canEditCandidates} allowClear placeholder="选择年级" style={{ width: 115 }} value={selectedGrade}
+            options={gradeOptions} onChange={(value: string | undefined) => selectLabelPath(item.id, { grade: value })} /></label>
+          <label>章：<Select aria-label={`第 ${item.ordinal} 题章`} disabled={!canEditCandidates || !selectedGrade} allowClear showSearch optionFilterProp="label" placeholder="选择章" style={{ width: 185 }} value={selectedChapterCode}
+            options={chapterOptions} onChange={(value: string | undefined) => selectLabelPath(item.id, { grade: selectedGrade, chapter_code: value })} /></label>
+          <label>节：<Select aria-label={`第 ${item.ordinal} 题节`} disabled={!canEditCandidates || !selectedChapterCode} allowClear showSearch optionFilterProp="label" placeholder="选择节" style={{ width: 185 }} value={selectedSection}
+            options={sectionOptions} onChange={(value: string | undefined) => selectLabelPath(item.id, { grade: selectedGrade, chapter_code: selectedChapterCode, section: value })} /></label>
+          <label>知识点：<Select aria-label={`第 ${item.ordinal} 题知识点`} disabled={!canEditCandidates || !selectedSection} allowClear showSearch optionFilterProp="label" placeholder="选择知识点" style={{ width: 185 }} value={selectedKnowledgePointCode}
+            options={knowledgePointOptions} onChange={(value: string | undefined) => selectLabelPath(item.id, { grade: selectedGrade, chapter_code: selectedChapterCode, section: selectedSection, knowledge_point_code: value })} /></label>
+          <label>主属考点：<Select aria-label={`第 ${item.ordinal} 题主属考点`} disabled={!canEditCandidates || !selectedKnowledgePointCode} showSearch optionFilterProp="label" placeholder="选择考点" style={{ width: 185 }} value={visibleExamPointId}
+            options={examPointOptions} onChange={(value: string) => selectLabelExamPoint(item.id, value)} /></label>
+        </Space>
+        <Space wrap>
           <label>题型：<Select aria-label={`第 ${item.ordinal} 题题型`} disabled={!canEditCandidates} style={{ width: 120 }} value={edit.question_type ?? tags.question_type ?? 'unknown'}
             options={Object.entries(questionTypeLabels).map(([value, label]) => ({ value, label }))}
             onChange={(value: string) => setLabelEdits((current) => ({ ...current, [item.id]: { ...current[item.id], question_type: value } }))} /></label>
@@ -1642,9 +1676,10 @@ export function QuestionImportPage() {
           <label>必做：<Select aria-label={`第 ${item.ordinal} 题必做`} disabled={!canEditCandidates} style={{ width: 90 }} value={edit.is_required ?? tags.is_required ?? false}
             options={[{ value: false, label: '否' }, { value: true, label: '是' }]}
             onChange={(value: boolean) => setLabelEdits((current) => ({ ...current, [item.id]: { ...current[item.id], is_required: value } }))} /></label>
-          <Button size="small" disabled={!canEditCandidates || !Object.keys(edit).length || (!!scope && !visibleKpCode)} loading={labelSaving === item.id} onClick={() => void saveLabels(item)}>保存调整</Button>
+          <Button size="small" disabled={!canEditCandidates || !Object.keys(edit).length || (!!pathEdit && !visibleExamPointId)} loading={labelSaving === item.id} onClick={() => void saveLabels(item)}>保存调整</Button>
         </Space>
-        <div><Typography.Text type="secondary">派生标签：节：{visibleKp?.section || (edit.main_kp_code === undefined ? tags.section : null) || '待定'}；核心素养：{(visibleKp?.core_literacies || (edit.main_kp_code === undefined ? tags.core_literacies : null) || []).join('、') || '待定'}。标签状态：{item.payload.label_status === 'out_of_scope' ? '超出当前知识点范围或无法判断' : '待核对'}</Typography.Text></div>
+        {!visibleExamPointId && pathEdit && <Typography.Text type="secondary">请按年级、章、节、知识点、考点的顺序选完后保存。</Typography.Text>}
+        <div><Typography.Text type="secondary">派生核心素养：{(visibleKp?.core_literacies || []).join('、') || '待定'}。标签状态：{item.payload.label_status === 'out_of_scope' ? '未能判断考点' : '待核对'}</Typography.Text></div>
       </Card>}
       {answerMatchingComplete && !item.payload.answers?.some((answer) => !!answer.text?.trim()) && <Typography.Text type="warning">无答案</Typography.Text>}
       {pendingAnswers.filter((answer) => answer.candidate_item_ids?.length === 1 && answer.candidate_item_ids[0] === item.id).map((answer, index) => <div key={`pending-${index}`} className="question-import-answer"><Typography.Text type="warning">{selectedBatch?.source_mode === 'separate' ? '答案文件' : '原文件'}第 {answer.page_start} 页资料答案（归属待确认）：</Typography.Text><RichQuestionText text={answer.text} assets={[]} /></div>)}
@@ -1722,7 +1757,7 @@ export function QuestionImportPage() {
           const units = bulkDraft.units[id] || [defaultAnswerUnit(item)]
           return <Card key={id} id={`question-import-bulk-item-${id}`} size="small" title={`第 ${item.ordinal} 题 · 版本 ${item.revision}`}
             extra={check && <Tag color={check.batch_eligible ? 'green' : 'red'}>{check.batch_eligible ? '预检通过' : '有阻断项'}</Tag>}>
-            <Typography.Paragraph type="secondary">原题号 {item.payload.source.original_number || '未识别'} · 第 {item.payload.source.page_start ?? '?'} 页 · 题型 {questionTypeLabels[item.payload.tags?.question_type || 'unknown']} · 难度 {item.payload.tags?.difficulty ?? '待确认'} · 知识点 {labelCatalog.find((point) => point.code === item.payload.tags?.main_kp_code)?.name || '待确认'}</Typography.Paragraph>
+            <Typography.Paragraph type="secondary">原题号 {item.payload.source.original_number || '未识别'} · 第 {item.payload.source.page_start ?? '?'} 页 · 题型 {questionTypeLabels[item.payload.tags?.question_type || 'unknown']} · 难度 {item.payload.tags?.difficulty ?? '待确认'} · 考点 {examPointNameForTags(item.payload.tags)}</Typography.Paragraph>
             <RichQuestionText text={item.payload.content.question_text} assets={[]} />
             {item.payload.content.options.map((option) => <RichQuestionText key={option.key} text={`${option.key}. ${option.text}`} assets={[]} />)}
             {item.payload.content.asset_ids?.map((assetId) => selectedBatch && images?.files_available && <img key={assetId} alt={`第 ${item.ordinal} 题题图`} src={apiUrl(`/question-imports/${selectedBatch.id}/s3/images/${assetId}/content`)} className="question-import-review-image" />)}
@@ -1819,7 +1854,7 @@ export function QuestionImportPage() {
               {item.payload.content.options.map((option) => <RichQuestionText key={option.key} text={`${option.key}. ${option.text}`} assets={[]} />)}
               {item.payload.content.asset_ids?.map((assetId) => selectedBatch && images?.files_available && <img key={assetId} alt={`第 ${item.ordinal} 题题图`}
                 src={apiUrl(`/question-imports/${selectedBatch.id}/s3/images/${assetId}/content`)} className="question-import-review-image" />)}
-              <Typography.Paragraph type="secondary">答案：{item.payload.answers?.find((answer) => answer.answer_id === item.payload.selected_answer_id)?.text || '尚无确认答案'}；知识点：{labelCatalog.find((point) => point.code === item.payload.tags?.main_kp_code)?.name || '待确认'}</Typography.Paragraph></>}
+              <Typography.Paragraph type="secondary">答案：{item.payload.answers?.find((answer) => answer.answer_id === item.payload.selected_answer_id)?.text || '尚无确认答案'}；考点：{examPointNameForTags(item.payload.tags)}</Typography.Paragraph></>}
             {row.blockers.map((problem, index) => <Typography.Paragraph type="danger" key={`b-${index}`}>阻断：{problem.message}</Typography.Paragraph>)}
             {row.warnings.map((problem, index) => <Typography.Paragraph type="warning" key={`w-${index}`}>提醒：{problem.message}</Typography.Paragraph>)}
           </Card>
@@ -1851,7 +1886,7 @@ export function QuestionImportPage() {
             <RichQuestionText text={activeReviewItem.payload.content.question_text} assets={[]} />
             {activeReviewItem.payload.content.options.map((option) => <RichQuestionText key={option.key} text={`${option.key}. ${option.text}`} assets={[]} />)}
             {activeReviewItem.payload.content.asset_ids?.map((assetId) => selectedBatch && images?.files_available && <img key={assetId} alt="候选题图" src={apiUrl(`/question-imports/${selectedBatch.id}/s3/images/${assetId}/content`)} className="question-import-review-image" />)}
-            <Typography.Paragraph type="secondary">题型：{questionTypeLabels[activeReviewItem.payload.tags?.question_type || 'unknown']}；难度：{activeReviewItem.payload.tags?.difficulty ?? '待填'}；主属知识点：{labelCatalog.find((point) => point.code === activeReviewItem.payload.tags?.main_kp_code)?.name || '待填'}</Typography.Paragraph>
+            <Typography.Paragraph type="secondary">题型：{questionTypeLabels[activeReviewItem.payload.tags?.question_type || 'unknown']}；难度：{activeReviewItem.payload.tags?.difficulty ?? '待填'}；主属考点：{examPointNameForTags(activeReviewItem.payload.tags)}</Typography.Paragraph>
             <Typography.Text strong>{activeSelectedAnswer ? '当前答案：' : activeReviewItem.payload.answers?.length ? '已关联答案（尚未选定）：' : '当前答案：'}</Typography.Text>
             {activeSelectedAnswer && <RichQuestionText text={activeSelectedAnswer.text || '答案内容为空'} assets={[]} />}
             {!activeSelectedAnswer && !activeReviewItem.payload.answers?.length && <Typography.Text type="secondary">暂无答案</Typography.Text>}
@@ -1987,7 +2022,7 @@ export function QuestionImportPage() {
         message={selectedBatch?.source_mode === 'separate'
           ? '先提取题目、整批去重，再识别答案文件；答案识别完成后才能增删改题目和答案。'
           : '先提取题目、整批去重；去重完成后才能增删改题目和答案。'}
-        description="题目、答案、题图和标签可在任务完成后编辑；模型配对、答案生成或标签建议排队、运行期间暂不可编辑。修改题目或题图不会自动改变已有标签；主动点击“全部重新打标签”会覆盖已有的题型、难度和主属知识点。" />
+        description="题目、答案、题图和标签可在任务完成后编辑；模型配对、答案生成或标签建议排队、运行期间暂不可编辑。修改题目或题图不会自动改变已有标签；主动点击“全部重新打标签”会覆盖已有的题型、难度和主属考点。" />
       {canEditCandidates && <Space style={{ marginBottom: 12 }}>
         <Button type="primary" onClick={() => { setNewCandidateDraft(emptyCandidateDraft()); setNewCandidateOpen(true) }}>新增题目</Button>
         <Typography.Text type="secondary">新增题目请人工核对重复情况；可在打标签前或后修改。</Typography.Text>

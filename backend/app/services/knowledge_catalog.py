@@ -52,7 +52,12 @@ def formal_kp(code: str) -> dict:
     try:
         return formal_kps_by_code()[code]
     except KeyError as exc:
-        raise ValueError(f"KP is absent from the formal JSON catalog: {code}") from exc
+        from app.services.exam_point_catalog import catalog_points, chapter_key
+        for key, chapter, point in catalog_points():
+            if key == code:
+                return {**point, "code": key, "grade": chapter["grade"],
+                        "chapter_code": chapter_key(chapter), "chapter_name": chapter["name"]}
+        raise ValueError(f"KP is absent from the JSON catalog: {code}") from exc
 
 
 def formal_question_literacy(code: str) -> str:

@@ -21,7 +21,7 @@ from sqlalchemy import event, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models import KnowledgePoint, Question, QuestionImportBatch, QuestionImportItem
+from app.models import ExamPoint, KnowledgePoint, Question, QuestionImportBatch, QuestionImportItem
 from app.services.knowledge_catalog import CATALOG_PATH, formal_kp, formal_literacy_dimensions
 
 
@@ -577,9 +577,9 @@ def update_candidate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
     if "tags" in changes:
         submitted = changes["tags"]
         if not isinstance(submitted, dict) or set(submitted) - {
-            "question_type", "difficulty", "main_kp_code", "is_required"
+            "question_type", "difficulty", "main_kp_code", "exam_point_id", "is_required"
         }:
-            raise ImportProblem("TAG_CONFLICT", "章、年级、节和素养只能由主属 KP 派生")
+            raise ImportProblem("TAG_CONFLICT", "知识点、章、年级、节和素养只能由主属考点派生")
         if "is_required" in submitted and not isinstance(submitted["is_required"], bool):
             raise ImportProblem("INVALID_CANDIDATE", "必做标记必须是布尔值")
         if "question_type" in submitted and submitted["question_type"] not in {
@@ -592,7 +592,21 @@ def update_candidate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
         ):
             raise ImportProblem("INVALID_CANDIDATE", "难度必须为 1～5 星")
         tags = {**payload.get("tags", {}), **submitted}
-        kp_code = tags.get("main_kp_code")
+        exam_point_id = tags.get("exam_point_id")
+        if "main_kp_code" in submitted and "exam_point_id" not in submitted:
+            default = db.scalar(select(ExamPoint).where(
+                ExamPoint.knowledge_point_key == submitted["main_kp_code"], ExamPoint.is_default))
+            exam_point_id = str(default.id) if default else None
+        if exam_point_id:
+            try:
+                exam_point = db.get(ExamPoint, uuid.UUID(str(exam_point_id)))
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ImportProblem("TAG_OUT_OF_SCOPE", "主属考点无效") from exc
+            if exam_point is None:
+                raise ImportProblem("TAG_OUT_OF_SCOPE", "主属考点已不存在，请重新选择")
+            kp_code = exam_point.knowledge_point_key
+        else:
+            kp_code = tags.get("main_kp_code") if "exam_point_id" not in submitted else None
         if kp_code is not None and not isinstance(kp_code, str):
             raise ImportProblem("INVALID_CANDIDATE", "主属知识点编码无效")
         if kp_code:
@@ -600,16 +614,17 @@ def update_candidate(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
                 kp = formal_kp(kp_code)
             except ValueError as exc:
                 raise ImportProblem("TAG_OUT_OF_SCOPE", "知识点不在正式目录内") from exc
-            exists = db.scalar(select(KnowledgePoint.id).where(KnowledgePoint.code == kp_code))
-            if exists is None or not kp.get("available_for_import", True):
+            if not kp.get("core_competencies"):
                 raise ImportProblem("TAG_OUT_OF_SCOPE", "知识点尚未开放入库")
             literacies = kp["core_competencies"]
             if not literacies or any(name not in formal_literacy_dimensions() for name in literacies):
                 raise ImportProblem("TAG_CONFLICT", "知识点素养映射不完整")
-            tags.update({"grade": kp["grade"], "chapter_code": kp["chapter_code"],
+            tags.update({"exam_point_id": str(exam_point.id) if exam_point_id else None,
+                         "main_kp_code": kp_code, "grade": kp["grade"], "chapter_code": kp["chapter_code"],
                          "section": kp["section"], "core_literacies": literacies})
         else:
-            tags.update({"grade": None, "chapter_code": None, "section": None,
+            tags.update({"exam_point_id": None, "main_kp_code": None,
+                         "grade": None, "chapter_code": None, "section": None,
                          "core_literacies": []})
         payload["tags"] = tags
     payload.update({key: value for key, value in changes.items() if key not in {"tags", "teacher_answer_text"}})

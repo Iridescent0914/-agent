@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import QuestionImportItem
+from app.models import ExamPoint, QuestionImportItem
 from app.schemas.question_import_s5 import S5PreflightRequest, S5PreflightSelection
 from app.services.answer_units import _BLANK_RE, _expected_coordinates, _prefix_subquestion_markers
 from app.services.knowledge_catalog import CATALOG_PATH
@@ -38,6 +38,7 @@ def _context(db: Session, batch_id: uuid.UUID) -> dict[str, Any]:
     ).order_by(QuestionImportItem.ordinal)))
     review = read_catalog_review(db, batch_id)
     return {
+        "db": db,
         "batch": batch,
         "items": items,
         "item_by_id": {item.id: item for item in items},
@@ -82,8 +83,19 @@ def _question_issues(ctx: dict[str, Any], item: QuestionImportItem,
 
     kp_code = tags.get("main_kp_code")
     kp = ctx["allowed_kps"].get(kp_code) if isinstance(kp_code, str) else None
+    exam_point_id = tags.get("exam_point_id")
+    if exam_point_id:
+        try:
+            exam_point = ctx["db"].get(ExamPoint, uuid.UUID(str(exam_point_id)))
+        except (ValueError, TypeError, AttributeError):
+            exam_point = None
+        if exam_point is None or exam_point.knowledge_point_key != kp_code:
+            blockers.append(_problem("TAG_CONFLICT", "主属考点已变化，请重新选择考点"))
+    elif kp_code and ctx["db"].scalar(select(ExamPoint.id).where(
+            ExamPoint.knowledge_point_key == kp_code, ExamPoint.is_default)) is None:
+        blockers.append(_problem("TAG_CONFLICT", "默认考点已变化，请重新选择考点"))
     if kp is None:
-        blockers.append(_problem("TAG_OUT_OF_SCOPE", "主属知识点不在当前开放的正式目录及数据库中"))
+        blockers.append(_problem("TAG_OUT_OF_SCOPE", "主属知识点不在当前课程目录中"))
     elif (tags.get("grade") != kp["grade"]
           or tags.get("chapter_code") != kp["chapter_code"]
           or tags.get("section") != kp["section"]

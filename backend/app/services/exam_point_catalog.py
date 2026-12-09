@@ -14,6 +14,13 @@ def knowledge_point_key(chapter: dict, point: dict) -> str:
     return f"catalog:{uuid.uuid5(uuid.NAMESPACE_URL, path).hex}"
 
 
+def chapter_key(chapter: dict) -> str:
+    if chapter.get("code"):
+        return chapter["code"]
+    path = "\x1f".join((chapter["grade"], chapter["name"]))
+    return f"catalog-chapter:{uuid.uuid5(uuid.NAMESPACE_URL, path).hex}"
+
+
 def catalog_points() -> list[tuple[str, dict, dict]]:
     return [
         (knowledge_point_key(chapter, point), chapter, point)

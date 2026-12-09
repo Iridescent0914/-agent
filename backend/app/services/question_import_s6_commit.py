@@ -15,12 +15,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import (
-    KnowledgePoint, Question, QuestionImportAuditEvent, QuestionImportBatch,
+    ExamPoint, KnowledgePoint, Question, QuestionImportAuditEvent, QuestionImportBatch,
     QuestionImportCommit, QuestionImportItem,
 )
 from app.schemas.question_import_s6 import S6CommitRequest, S6PreflightRequest
 from app.schemas.questions import QuestionReviewRequest
-from app.services.knowledge_catalog import formal_question_literacy
+from app.services.knowledge_catalog import formal_kp, formal_question_literacy
 from app.services.question_import import (
     ImportProblem, OWNER_SCOPE, content_fingerprint, import_batch_expired,
     require_unexpired_import_batch,
@@ -195,7 +195,22 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
             kp_code = tags["main_kp_code"]
             kp = kp_by_code.get(kp_code)
             if kp is None:
-                raise ImportProblem("TAG_OUT_OF_SCOPE", "正式知识点不存在", 409)
+                canonical = formal_kp(kp_code)
+                kp = KnowledgePoint(code=kp_code, name=canonical["name"],
+                                    chapter_code=canonical["chapter_code"],
+                                    chapter_name=canonical["chapter_name"], section=canonical["section"],
+                                    sort_order=canonical.get("order", 0),
+                                    mastery_level=canonical.get("mastery_level"),
+                                    core_competencies=canonical["core_competencies"],
+                                    curriculum_basis=canonical.get("curriculum_basis"))
+                db.add(kp)
+                db.flush()
+                kp_by_code[kp_code] = kp
+            exam_point_id = tags.get("exam_point_id")
+            exam_point = db.get(ExamPoint, uuid.UUID(exam_point_id)) if exam_point_id else db.scalar(
+                select(ExamPoint).where(ExamPoint.knowledge_point_key == kp_code, ExamPoint.is_default))
+            if exam_point is None or exam_point.knowledge_point_key != kp_code:
+                raise ImportProblem("TAG_OUT_OF_SCOPE", "主属考点已变化，请重新选择", 409)
             assets = _copy_assets(db, batch_id, item, created_files)
             selected_answer = next((row.get("text") for row in payload.get("answers") or []
                                     if row.get("answer_id") == payload.get("selected_answer_id")), None)
@@ -206,6 +221,7 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
                 chapter_name=kp.chapter_name, grade=tags["grade"], section=tags["section"],
                 question_type=tags["question_type"], difficulty=tags["difficulty"],
                 main_knowledge_point_id=kp.id, question_text=content["question_text"],
+                exam_point_id=exam_point.id,
                 options=content["options"], correct_answer=None,
                 reference_answer_raw=selected_answer or "", answer_match_type=None,
                 answer_normalization_rule={}, solution=None, wrong_analysis=None,

@@ -30,7 +30,7 @@ from app.services.question_import_s3_images import (
     discard_unmatched_images, extract_images, image_bytes, list_images, set_candidate_image, upload_candidate_image,
 )
 from app.services.question_import_s3_separate import start_separate_answers
-from app.services.question_import_s3_labels import _allowed_kps, start_labels
+from app.services.question_import_s3_labels import _allowed_exam_points, start_labels
 from app.services.question_import_s3_answer_generation import start_answer_generation
 from app.services.question_import_s3_review import list_review_issues
 from app.services.question_import_s4_exact import exact_catalog_matches
@@ -239,10 +239,12 @@ def s2_config():
 
 @router.get("/label-catalog")
 def label_catalog(db: Session = Depends(get_db)):
-    return [{"code": code, "name": point["name"], "grade": point["grade"],
+    return [{"exam_point_id": point_id, "exam_point_name": point["exam_point_name"],
+             "is_default": point["is_default"],
+             "code": point["main_kp_code"], "name": point["name"], "grade": point["grade"],
              "chapter_code": point["chapter_code"], "chapter_name": point["chapter_name"],
              "section": point["section"], "core_literacies": point["core_competencies"]}
-            for code, point in _allowed_kps(db).items()]
+            for point_id, point in _allowed_exam_points(db).items()]
 
 
 @router.get("/{batch_id}", response_model=BatchOut)

@@ -13,13 +13,15 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.database import engine
-from app.models import QuestionImportItem
+from app.models import ExamPoint, QuestionImportItem
+from app.services.exam_point_catalog import catalog_points, chapter_key
 from app.services.knowledge_catalog import formal_kps_by_code
 from app.services.question_import import ImportProblem, add_candidate, create_batch, update_candidate
 from app.services import question_import as import_service
 from app.services import question_import_s3_labels as labels_service
 from app.services.question_import_s3_labels import (
-    QwenLabelProvider, _allowed_kps, _groups, _split_failed_group, process_labels_one, start_labels,
+    QwenLabelProvider, _allowed_exam_points, _allowed_kps, _apply_suggestions,
+    _groups, _split_failed_group, process_labels_one, start_labels,
     validate_suggestions,
 )
 
@@ -56,7 +58,8 @@ def test_formal_kps_without_explicit_availability_flag_remain_available():
             return iter(catalog)
 
     allowed = _allowed_kps(CatalogSession())
-    assert set(allowed) == set(catalog)
+    assert set(catalog) <= set(allowed)
+    assert len(allowed) == 345
     assert all(point["core_competencies"] for point in allowed.values())
 
 
@@ -144,6 +147,59 @@ def _pdf():
     return output.getvalue()
 
 
+def test_live_exam_point_catalog_and_uncoded_kp_are_derived(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    key, chapter, point = next(row for row in catalog_points() if row[1]["code"] is None)
+    added = ExamPoint(knowledge_point_key=key, name="测试新增考点", is_default=False, sort_order=999)
+    db.add(added)
+    db.flush()
+    allowed = _allowed_exam_points(db)
+    assert len(allowed) == 346
+    assert allowed[str(added.id)]["main_kp_code"] == key
+
+    batch = create_batch(db, source_mode="questions_only", files=[("questions", "questions.pdf", _pdf())])
+    candidate = add_candidate(db, batch, {"content": {"question_text": "求解测试题", "options": [],
+                                                         "asset_ids": []},
+                                           "tags": {"question_type": "unknown", "difficulty": None}})
+    group = _groups([candidate])[0]
+    suggestion = {"item_id": str(candidate.id), "question_type": "calculation", "difficulty": 2,
+                  "main_exam_point_id": str(added.id), "uncertainty": None}
+    validated = validate_suggestions({"suggestions": [suggestion]}, group, allowed)
+    applied, skipped = _apply_suggestions(db, batch, {"items": group}, validated, allowed)
+    assert applied == 1 and not skipped
+    tags = candidate.payload["tags"]
+    assert tags["exam_point_id"] == str(added.id)
+    assert tags["main_kp_code"] == key
+    assert tags["grade"] == chapter["grade"]
+    assert tags["chapter_code"] == chapter_key(chapter)
+    assert tags["section"] == point["section"]
+    assert tags["core_literacies"] == point["core_competencies"]
+    assert tags["is_required"] is False
+
+    added.name = "测试改名后的考点"
+    db.flush()
+    assert _allowed_exam_points(db)[str(added.id)]["exam_point_name"] == "测试改名后的考点"
+    captured = {}
+
+    def respond(request: httpx.Request):
+        captured.update(json.loads(request.content))
+        return httpx.Response(200, json={"id": "exam-point-label", "choices": [{"finish_reason": "stop",
+            "message": {"content": json.dumps({"suggestions": [suggestion]})}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50}})
+
+    monkeypatch.setattr(labels_service, "get_settings", lambda: Settings(
+        question_import_s2_api_key="test-only",
+        question_import_s2_base_url="https://example.invalid/v1"))
+    QwenLabelProvider(transport=httpx.MockTransport(respond)).suggest(
+        group, _allowed_exam_points(db), {})
+    prompt = captured["messages"][0]["content"][0]["text"]
+    assert str(added.id) in prompt and "测试改名后的考点" in prompt
+    assert chapter["name"] in prompt and point["section"] in prompt
+    schema = captured["response_format"]["json_schema"]["schema"]
+    assert "main_exam_point_id" in json.dumps(schema)
+    assert "main_kp_code" not in json.dumps(schema)
+
+
 def _queued_parallel_batch(db, tmp_path, monkeypatch, *, budget=1):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_dir", tmp_path / "imports")
@@ -171,6 +227,30 @@ def _queued_parallel_batch(db, tmp_path, monkeypatch, *, budget=1):
     monkeypatch.setattr(labels_service, "SessionLocal", lambda: Session(
         bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"))
     return batch, items, code
+
+
+def test_paused_old_label_task_replans_only_unfinished_groups(db, tmp_path, monkeypatch):
+    batch, items, _ = _queued_parallel_batch(db, tmp_path, monkeypatch)
+    checkpoint = dict(batch.checkpoint)
+    s3 = dict(checkpoint["s3"])
+    state = dict(s3["labels"])
+    state.update({"version": "s3-label-suggestions-v2", "status": "paused",
+                  "calls": 1, "estimated_cny": 0.1})
+    state["groups"] = [{**group, "status": "completed" if group["index"] == 0 else "pending"}
+                       for group in state["groups"]]
+    s3["labels"] = state
+    checkpoint["s3"] = s3
+    batch.checkpoint = checkpoint
+    db.flush()
+    start_labels(db, batch.id, budget_cny=1, operator_token="operator-test")
+    refreshed = batch.checkpoint["s3"]["labels"]
+    assert refreshed["version"] == labels_service.LABEL_VERSION
+    assert refreshed["status"] == "queued"
+    assert sum(len(group["items"]) for group in refreshed["groups"]) == 13
+    assert str(items[0].id) not in {entry["item_id"] for group in refreshed["groups"]
+                                    for entry in group["items"]}
+    assert refreshed["calls"] == 1 and refreshed["estimated_cny"] == 0.1
+    assert batch.checkpoint["s3"]["label_group_audit"]
 
 
 def test_label_groups_run_two_at_once_then_commit_in_order(db, tmp_path, monkeypatch):
@@ -367,7 +447,12 @@ def test_label_stage_waits_for_dedupe_then_preserves_candidate_identity(db, tmp_
     batch.checkpoint = {"s2": {"auto_global_dedupe": True},
                         "s3": {"global_dedupe": {"status": "completed"}}}
     kp_code, kp = next(iter(formal_kps_by_code().items()))
-    monkeypatch.setattr(labels_service, "_allowed_kps", lambda _db: {kp_code: kp})
+    from app.models import ExamPoint
+    point = db.scalar(select(ExamPoint).where(ExamPoint.knowledge_point_key == kp_code))
+    exam_id = str(point.id)
+    monkeypatch.setattr(labels_service, "_allowed_exam_points", lambda _db: {
+        exam_id: {**kp, "main_kp_code": kp_code, "exam_point_name": point.name,
+                  "is_default": True}})
     start_labels(db, batch.id, budget_cny=1, operator_token="operator-test")
     db.commit()
     db.refresh(batch)
@@ -378,7 +463,7 @@ def test_label_stage_waits_for_dedupe_then_preserves_candidate_identity(db, tmp_
 
     class FakeProvider:
         def suggest(self, group, allowed, images):
-            assert len(group) == 2 and allowed[kp_code]["name"] == kp["name"]
+            assert len(group) == 2 and allowed[exam_id]["name"] == kp["name"]
             assert images == {str(first.id): [], str(second.id): []}
             # The provider may return results in any order.
             return ([{**_suggestion(str(second.id)), "main_kp_code": kp_code,
