@@ -39,6 +39,7 @@ class AnswerUploadImage(Base):
     byte_size: Mapped[int] = mapped_column(Integer)
     image_data: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     retention_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(24), default="uploaded")
     revision_no: Mapped[int] = mapped_column(Integer, default=1)

@@ -21,6 +21,7 @@ from app.services.assessment_worker import budget_state
 from app.services.vision_preparation import build_inventory
 from app.services import answer_card_artifacts as artifacts
 from app.services import answer_pages
+from app.services import answer_image_cleanup
 from app.services import vision_pages
 from app.services import answer_transcription
 from app.services import paper_equivalence
@@ -61,6 +62,7 @@ def status(db: Session = Depends(get_db)):
     return {"enabled": settings.stage6_enabled, "provider": settings.stage6_equivalence_provider,
             "model": config.get("model"), "config_error": config_error,
             "policy_version": service.POLICY_VERSION,
+            "answer_card_images": answer_image_cleanup.status(db),
             "concurrency": {"vision": settings.stage6_vision_concurrency, "text": settings.stage6_text_concurrency,
                 "per_teacher": settings.stage6_per_teacher_concurrency,
                 "workers": {"identity": settings.stage6_answer_upload_workers, "page": settings.stage6_vision_workers,

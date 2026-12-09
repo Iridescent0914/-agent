@@ -29,6 +29,7 @@ class AnswerPageImage(Base):
     byte_size: Mapped[int] = mapped_column(Integer)
     image_data: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     retention_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (

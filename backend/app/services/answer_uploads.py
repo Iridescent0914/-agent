@@ -5,7 +5,6 @@ All automatic attachments wait until the complete batch has been identified so
 two different photos of the same page can be reported together.
 """
 from collections import Counter, defaultdict
-from datetime import timedelta
 import hashlib
 from uuid import uuid4
 
@@ -18,6 +17,7 @@ from app.models import (
 )
 from app.schemas.answer_pages import CreatePageCollection, SelectPageImage
 from app.services import answer_pages
+from app.services import answer_image_policy as image_policy
 from app.services.assessment import AssessmentProblem, enabled, now
 from app.services.assessment_protocol import input_hash
 from app.services.vision_bailian import configuration as vision_configuration
@@ -118,12 +118,13 @@ def batch_view(db, assignment_id, batch_id):
                         "student_name": student_labels.get(str(i.paper_instance_id), (None, None))[1],
                         "artifact_id": str(i.artifact_id) if i.artifact_id else None,
                         "page_no": i.page_no,
-                        "image_url": f"{prefix}/images/{i.id}" if i.purged_at is None and i.retention_until > now() else None,
+                        "image_url": f"{prefix}/images/{i.id}" if image_policy.available(i, now()) else None,
+                        "retention_until": image_policy.deadline(i),
                         "can_retry": i.status in {"failed", "needs_attention"} and i.error_code not in {"DUPLICATE_PAGE", "EXISTING_PAGE_CONFLICT"}
                                      and i.attempt_count < get_settings().stage6_max_attempts
-                                     and batch.status not in {"uploading", "cancelled"} and i.retention_until > now(),
+                                     and batch.status not in {"uploading", "cancelled"} and image_policy.available(i, now()),
                         "can_use": i.status == "needs_attention" and i.error_code in {"DUPLICATE_PAGE", "EXISTING_PAGE_CONFLICT"}
-                                   and not batch.provider_config.get("synthetic", True) and i.purged_at is None and i.retention_until > now(),
+                                   and not batch.provider_config.get("synthetic", True) and image_policy.available(i, now()),
                         "can_ignore": i.status in {"failed", "needs_attention"},
                         } for i in rows]}
 
@@ -156,7 +157,7 @@ def overview(db, assignment_id):
     collection_ids = [c.id for pairs in artifacts.values() for _, c in pairs if c is not None]
     available_images = set(db.scalars(select(AnswerPageImage.id).where(
         AnswerPageImage.collection_id.in_(collection_ids), AnswerPageImage.purged_at.is_(None),
-        AnswerPageImage.retention_until > now()))) if collection_ids else set()
+        image_policy.sql_deadline(AnswerPageImage) > now()))) if collection_ids else set()
     available = {str(i) for i in available_images}
     students = []
     for paper, student in papers:
@@ -223,7 +224,7 @@ def upload_image(db, assignment_id, batch_id, file_index, filename, data):
                                                    AnswerUploadImage.file_index == file_index))
     if old and old.image_sha256 != digest:
         raise AssessmentProblem("FILE_CONFLICT", "此序号已上传另一张照片，请保留原文件顺序或新建批次", 409)
-    if old and old.purged_at is None and old.retention_until > now():
+    if old and image_policy.available(old, now()):
         return {"id": str(old.id), "file_index": file_index, "reused": True}
     if batch.status != "uploading":
         raise AssessmentProblem("BATCH_SEALED", "本批次已开始识别，请新建批次补传", 409)
@@ -239,7 +240,8 @@ def upload_image(db, assignment_id, batch_id, file_index, filename, data):
             status="uploaded", action_history=[])
         db.add(old)
     old.image_data, old.purged_at = normalized, None
-    old.retention_until = now() + timedelta(days=max(1, get_settings().recognition_retention_days))
+    old.stored_at = now()
+    old.retention_until = old.stored_at + image_policy.retention_window()
     db.flush()
     return {"id": str(old.id), "file_index": file_index, "reused": False}
 
@@ -251,7 +253,7 @@ def start_batch(db, assignment_id, batch_id):
     rows = _images(db, batch_id)
     if len(rows) != batch.expected_count:
         raise AssessmentProblem("UPLOAD_INCOMPLETE", "还有照片未上传成功，请继续上传后开始匹配", 422)
-    if any(i.purged_at or i.retention_until <= now() for i in rows):
+    if any(not image_policy.available(i, now()) for i in rows):
         raise AssessmentProblem("IMAGE_EXPIRED", ERROR_MESSAGES["IMAGE_EXPIRED"], 422)
     if configuration() != batch.provider_config:
         raise AssessmentProblem("CONFIG_CHANGED", ERROR_MESSAGES["CONFIG_CHANGED"], 409)
@@ -324,7 +326,7 @@ def target_for_identity(db, batch, observed, *, lock=False):
 def _attach(db, batch, image, *, replace=False):
     if batch.provider_config.get("synthetic", True):
         raise AssessmentProblem("SIMULATED_RESULT", ERROR_MESSAGES["SIMULATED_RESULT"])
-    if image.purged_at or image.retention_until <= now():
+    if not image_policy.available(image, now()):
         raise AssessmentProblem("IMAGE_EXPIRED", ERROR_MESSAGES["IMAGE_EXPIRED"])
     paper, artifact, page_no = target_for_identity(db, batch, image.observed_identity, lock=True)
     collection = db.scalar(select(AnswerPageCollection).where(AnswerPageCollection.artifact_id == artifact.id)
@@ -359,7 +361,7 @@ def _attach(db, batch, image, *, replace=False):
     # this intake row for routing proof and billing, with a transparent preview.
     page_image = db.get(AnswerPageImage, image.answer_page_image_id)
     image.image_data = None
-    image.retention_until = min(image.retention_until, page_image.retention_until)
+    image.retention_until = min(image_policy.deadline(image), image_policy.deadline(page_image))
 
 
 def finalize_batch(db, batch):
@@ -423,7 +425,7 @@ def image_action(db, assignment_id, batch_id, image_id, action, request):
     if action == "retry":
         if configuration() != batch.provider_config:
             raise AssessmentProblem("CONFIG_CHANGED", ERROR_MESSAGES["CONFIG_CHANGED"])
-        if image.retention_until <= now() or image.purged_at:
+        if not image_policy.available(image, now()):
             raise AssessmentProblem("IMAGE_EXPIRED", ERROR_MESSAGES["IMAGE_EXPIRED"])
         if image.attempt_count >= get_settings().stage6_max_attempts:
             raise AssessmentProblem("MAX_ATTEMPTS_REACHED", ERROR_MESSAGES["MAX_ATTEMPTS_REACHED"])
@@ -476,7 +478,7 @@ def read_image(db, assignment_id, batch_id, image_id):
     image = db.scalar(select(AnswerUploadImage).where(AnswerUploadImage.id == image_id, AnswerUploadImage.batch_id == batch_id))
     if image is None:
         raise AssessmentProblem("NOT_FOUND", "照片不属于本批次", 404)
-    if image.retention_until <= now() or image.purged_at:
+    if not image_policy.available(image, now()):
         raise AssessmentProblem("IMAGE_EXPIRED", ERROR_MESSAGES["IMAGE_EXPIRED"], 410)
     data = image.image_data
     if data is None and image.answer_page_image_id:
@@ -488,16 +490,21 @@ def read_image(db, assignment_id, batch_id, image_id):
     return data
 
 
-def purge_expired_upload_images(db):
+def purge_expired_upload_images(db, *, current=None):
+    current = current or now()
     batches = list(db.scalars(select(AnswerUploadBatch).where(AnswerUploadBatch.id.in_(
-        select(AnswerUploadImage.batch_id).where(AnswerUploadImage.retention_until <= now(),
+        select(AnswerUploadImage.batch_id).where(image_policy.sql_deadline(AnswerUploadImage) <= current,
                                                 AnswerUploadImage.purged_at.is_(None))
     )).with_for_update(skip_locked=True)))
     count = 0
     for batch in batches:
         for image in _images(db, batch.id):
-            if image.retention_until <= now() and image.purged_at is None:
-                image.image_data, image.purged_at = None, now()
+            if image_policy.deadline(image) <= current and image.purged_at is None:
+                from app.services.answer_image_retention import _in_flight
+                if _in_flight(db, upload_id=image.id, current=current):
+                    continue
+                image.retention_until = image_policy.deadline(image)
+                image.image_data, image.purged_at = None, current
                 if image.status in {"uploaded", "queued", "running", "identified"}:
                     image.status, image.error_code = "failed", "IMAGE_EXPIRED"
                     image.lease_token, image.lease_until = None, None
