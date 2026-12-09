@@ -51,6 +51,21 @@ class KnowledgePoint(Base):
         UUID(as_uuid=True), ForeignKey("knowledge_points.id", ondelete="SET NULL")
     )
 
+class ExamPoint(TimestampMixin, Base):
+    __tablename__ = "exam_points"
+    __table_args__ = (
+        UniqueConstraint("knowledge_point_key", "name", name="uq_exam_points_knowledge_name"),
+        Index("ix_exam_points_knowledge_point_key", "knowledge_point_key"),
+        Index("uq_exam_points_one_default", "knowledge_point_key", unique=True,
+              postgresql_where=text("is_default")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    knowledge_point_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
 class Question(TimestampMixin, Base):
     __tablename__ = "questions"
     __table_args__ = (
@@ -78,6 +93,9 @@ class Question(TimestampMixin, Base):
     difficulty: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     main_knowledge_point_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("knowledge_points.id", ondelete="RESTRICT"), nullable=False
+    )
+    exam_point_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("exam_points.id", ondelete="RESTRICT"), index=True
     )
     question_text: Mapped[str] = mapped_column(Text, nullable=False)
     options: Mapped[Any | None] = mapped_column(JSONB)
@@ -118,6 +136,7 @@ class Question(TimestampMixin, Base):
     )
 
     main_knowledge_point: Mapped[KnowledgePoint] = relationship()
+    exam_point: Mapped[ExamPoint | None] = relationship()
 
 
 class ImportTeacher(TimestampMixin, Base):

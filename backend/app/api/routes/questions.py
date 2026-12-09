@@ -5,12 +5,14 @@ import re
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
-from sqlalchemy import case, distinct, func, or_, select
+from sqlalchemy import case, distinct, func, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models import KnowledgePoint, Question, QuestionImportItem
+from app.models import ExamPoint, KnowledgePoint, Question, QuestionImportItem
+from app.services.teaching_access import authorize
+from pydantic import BaseModel
 from app.schemas.common import Page
 from app.schemas.questions import (
     QuestionArchiveRequest,
@@ -50,6 +52,11 @@ router = APIRouter(prefix="/questions", tags=["questions"])
 ALLOWED_QUESTION_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 
 
+class QuestionExamPointRequest(BaseModel):
+    exam_point_id: uuid.UUID
+    expected_review_revision: int
+
+
 def _question_text_with_assets(
     question_text: str, assets: list[dict[str, str]]
 ) -> str:
@@ -70,7 +77,7 @@ def _question_text_with_assets(
     return clean.strip()
 
 
-def _summary(question: Question) -> QuestionListItem:
+def _summary(question: Question, exam_point_name: str) -> QuestionListItem:
     import_issues = actionable_import_issues(
         question.import_issues or [],
         question.assets or [],
@@ -88,6 +95,7 @@ def _summary(question: Question) -> QuestionListItem:
             code=question.main_knowledge_point.code,
             name=question.main_knowledge_point.name,
         ),
+        exam_point_name=exam_point_name,
         core_literacy=question.core_literacy,
         is_required=question.is_required,
         has_image=question.has_image,
@@ -102,6 +110,7 @@ def _summary(question: Question) -> QuestionListItem:
 def _base_query():
     return select(Question).options(
         selectinload(Question.main_knowledge_point),
+        selectinload(Question.exam_point),
     ).where(Question.archived_at.is_(None))
 
 
@@ -121,10 +130,17 @@ def _detail(db: Session, question_id: uuid.UUID) -> QuestionDetail:
         )
     else:
         source_number_kind = "original_number"
-    summary = _summary(question)
+    exam_point = question.exam_point if question.exam_point_id else db.scalar(
+        select(ExamPoint).where(ExamPoint.knowledge_point_key == question.main_knowledge_point.code,
+                                ExamPoint.is_default.is_(True))
+    )
+    if exam_point is None:
+        raise HTTPException(status_code=409, detail="该知识点尚无默认考点，请检查考点目录")
+    summary = _summary(question, exam_point.name)
     return QuestionDetail(
         **summary.model_dump(),
         chapter=TagOut(code=question.chapter_code, name=question.chapter_name),
+        exam_point_id=exam_point.id,
         options=question.options,
         correct_answer=question.correct_answer,
         reference_answer_raw=question.reference_answer_raw,
@@ -257,6 +273,8 @@ def update_question(
         raise HTTPException(status_code=422, detail='该 KP 的核心素养尚未映射到正式题目标签') from exc
     question.question_type = request.question_type
     question.difficulty = request.difficulty
+    if question.main_knowledge_point_id != knowledge_point.id:
+        question.exam_point_id = None
     question.main_knowledge_point_id = knowledge_point.id
     question.question_text = _question_text_with_assets(
         request.question_text, asset_records
@@ -307,6 +325,38 @@ def update_question(
     return _detail(db, question.id)
 
 
+@router.put('/{question_id}/exam-point', response_model=QuestionDetail, dependencies=[Depends(authorize)])
+def assign_exam_point(
+    question_id: uuid.UUID,
+    request: QuestionExamPointRequest,
+    db: Session = Depends(get_db),
+) -> QuestionDetail:
+    db.execute(text('SELECT pg_advisory_xact_lock(530053)'))
+    question = db.scalar(_base_query().where(Question.id == question_id).with_for_update())
+    if question is None:
+        raise HTTPException(status_code=404, detail='题目不存在')
+    if question.review_revision != request.expected_review_revision:
+        raise HTTPException(status_code=409, detail='题目已被其他操作修改，请刷新后重试')
+    point = db.get(ExamPoint, request.exam_point_id)
+    if point is None or point.knowledge_point_key != question.main_knowledge_point.code:
+        raise HTTPException(status_code=422, detail='所选考点不属于该题的知识点')
+    old_point_id = question.exam_point_id
+    new_point_id = None if point.is_default else point.id
+    if old_point_id != new_point_id:
+        question.exam_point_id = new_point_id
+        question.review_revision += 1
+        question.review_history = [
+            *(question.review_history or []),
+            {'event_id': str(uuid.uuid4()), 'type': 'exam_point_changed',
+             'at': datetime.now(timezone.utc).isoformat(), 'exam_point_id': str(point.id),
+             'before_revision': request.expected_review_revision,
+             'after_revision': question.review_revision},
+        ]
+        db.flush()
+        db.expire(question, ['exam_point'])
+    return _detail(db, question.id)
+
+
 @router.delete('/{question_id}')
 def archive_question(
     question_id: uuid.UUID,
@@ -323,6 +373,7 @@ def archive_question(
         raise HTTPException(status_code=404, detail='question not found')
     question.archived_at = datetime.now(timezone.utc)
     question.archived_by = request.operator_name
+    question.exam_point_id = None
     db.flush()
     return {'deleted_id': str(question.id)}
 
@@ -342,6 +393,7 @@ def list_questions(
     chapter_code: str | None = None,
     section: str | None = Query(None, max_length=255),
     knowledge_point_code: str | None = None,
+    exam_point_id: uuid.UUID | None = None,
     keyword: str | None = Query(None, max_length=100),
     db: Session = Depends(get_db),
 ) -> Page[QuestionListItem]:
@@ -358,6 +410,15 @@ def list_questions(
         filters.append(Question.section == section)
     if knowledge_point_code:
         filters.append(KnowledgePoint.code == knowledge_point_code)
+    if exam_point_id:
+        exam_point_filter = db.get(ExamPoint, exam_point_id)
+        if exam_point_filter is None:
+            raise HTTPException(status_code=404, detail='考点不存在')
+        if exam_point_filter.is_default:
+            filters.append(Question.exam_point_id.is_(None))
+            filters.append(KnowledgePoint.code == exam_point_filter.knowledge_point_key)
+        else:
+            filters.append(Question.exam_point_id == exam_point_id)
     if keyword:
         escaped = keyword.replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -391,8 +452,19 @@ def list_questions(
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
+    default_codes = {question.main_knowledge_point.code for question in rows if question.exam_point_id is None}
+    defaults = {
+        point.knowledge_point_key: point.name
+        for point in db.scalars(select(ExamPoint).where(
+            ExamPoint.is_default.is_(True), ExamPoint.knowledge_point_key.in_(default_codes)
+        ))
+    } if default_codes else {}
+    missing_codes = default_codes - defaults.keys()
+    if missing_codes:
+        raise HTTPException(status_code=409, detail="部分知识点尚无默认考点，请检查考点目录")
     return Page(
-        items=[_summary(question) for question in rows],
+        items=[_summary(question, question.exam_point.name if question.exam_point_id
+                        else defaults[question.main_knowledge_point.code]) for question in rows],
         total=total,
         page=page,
         page_size=page_size,

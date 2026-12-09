@@ -17,6 +17,7 @@ const GradingQueuePage = lazy(() => import('./pages/GradingQueuePage').then((mod
 const PaperGradingPage = lazy(() => import('./pages/PaperGradingPage').then((module) => ({ default: module.PaperGradingPage })))
 const QuestionDetailPage = lazy(() => import('./pages/QuestionDetailPage').then((module) => ({ default: module.QuestionDetailPage })))
 const QuestionListPage = lazy(() => import('./pages/QuestionListPage').then((module) => ({ default: module.QuestionListPage })))
+const KnowledgeExamTreePage = lazy(() => import('./pages/KnowledgeExamTreePage').then((module) => ({ default: module.KnowledgeExamTreePage })))
 const ImportAccessPage = lazy(() => import('./pages/ImportAccessPage').then((module) => ({ default: module.ImportAccessPage })))
 const StudentDetailPage = lazy(() => import('./pages/StudentDetailPage').then((module) => ({ default: module.StudentDetailPage })))
 const StudentListPage = lazy(() => import('./pages/StudentListPage').then((module) => ({ default: module.StudentListPage })))
@@ -32,6 +33,7 @@ export default function App() {
           <Route path="/question-imports" element={<ImportAccessPage />} />
           <Route path="/questions/:questionId" element={<QuestionDetailPage />} />
           <Route element={<TeachingAccess />}>
+          <Route path="/knowledge-exam-tree" element={<KnowledgeExamTreePage />} />
           <Route path="/analytics" element={<ClassAnalyticsPage />} />
           <Route path="/students" element={<StudentListPage />} />
           <Route path="/classes" element={<ClassManagementPage />} />

@@ -8,7 +8,7 @@ const { Header, Content } = Layout
 
 export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation()
-  const selected = location.pathname.startsWith('/analytics') ? 'analytics' : location.pathname.startsWith('/question-imports') ? 'imports' : location.pathname.startsWith('/grading') || location.pathname.endsWith('/grading') ? 'grading' : location.pathname.startsWith('/classes') ? 'classes' : location.pathname.startsWith('/students') ? 'students' :
+  const selected = location.pathname.startsWith('/analytics') ? 'analytics' : location.pathname.startsWith('/knowledge-exam-tree') ? 'knowledge-exam-tree' : location.pathname.startsWith('/question-imports') ? 'imports' : location.pathname.startsWith('/grading') || location.pathname.endsWith('/grading') ? 'grading' : location.pathname.startsWith('/classes') ? 'classes' : location.pathname.startsWith('/students') ? 'students' :
     location.pathname.startsWith('/assignments') || location.pathname.startsWith('/paper-instances') ? 'assignments' : 'questions'
   return (
     <Layout className="app-layout">
@@ -27,6 +27,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           items={[
             { key: 'analytics', icon: <BarChartOutlined />, label: <Link to="/analytics">学情</Link> },
             { key: 'questions', icon: <BookOutlined />, label: <Link to="/questions">题库</Link> },
+            { key: 'knowledge-exam-tree', icon: <ApartmentOutlined />, label: <Link to="/knowledge-exam-tree">知识点-考点树</Link> },
             { key: 'imports', icon: <UploadOutlined />, label: <Link to="/question-imports">批量导入</Link> },
             { key: 'students', icon: <TeamOutlined />, label: <Link to="/students">学生</Link> },
             { key: 'classes', icon: <ApartmentOutlined />, label: <Link to="/classes">班级</Link> },

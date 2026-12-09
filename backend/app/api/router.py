@@ -5,7 +5,7 @@ from app.api.routes import assessment
 from app.api.routes import answer_uploads
 from app.api.routes import assignment_grading
 
-from app.api.routes import analytics, assignments, classes, health, import_auth, papers, profile, question_imports, questions, recognition, students, submissions
+from app.api.routes import analytics, assignments, classes, exam_points, health, import_auth, papers, profile, question_imports, questions, recognition, students, submissions
 
 
 api_router = APIRouter()
@@ -16,6 +16,7 @@ api_router.include_router(answer_uploads.router, dependencies=teaching_dependenc
 api_router.include_router(assignment_grading.router, dependencies=teaching_dependencies)
 api_router.include_router(health.router)
 api_router.include_router(questions.router)
+api_router.include_router(exam_points.router)
 api_router.include_router(import_auth.router)
 api_router.include_router(question_imports.router)
 api_router.include_router(students.router, dependencies=teaching_dependencies)

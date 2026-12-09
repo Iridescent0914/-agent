@@ -283,10 +283,13 @@ def _import_questions(
             session.add(question)
             session.flush()
             stats.bump("inserted", "questions")
-        elif _set_fields(question, values):
-            stats.bump("updated", "questions")
         else:
-            stats.bump("unchanged", "questions")
+            if values.get("main_knowledge_point_id", question.main_knowledge_point_id) != question.main_knowledge_point_id:
+                question.exam_point_id = None
+            if _set_fields(question, values):
+                stats.bump("updated", "questions")
+            else:
+                stats.bump("unchanged", "questions")
 
         imported.append(question)
     session.flush()

@@ -40,6 +40,7 @@ class QuestionListItem(BaseModel):
     section: str
     question_text: str
     main_knowledge_point: TagOut
+    exam_point_name: str
     core_literacy: str
     is_required: bool
     has_image: bool
@@ -224,6 +225,7 @@ class QuestionWithdrawRequest(BaseModel):
 
 class QuestionDetail(QuestionListItem):
     chapter: TagOut
+    exam_point_id: uuid.UUID
     options: Any | None
     correct_answer: Any | None
     reference_answer_raw: str

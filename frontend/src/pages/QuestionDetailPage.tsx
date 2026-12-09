@@ -1,8 +1,8 @@
 import { ArrowLeftOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Descriptions, Divider, Empty, Skeleton, Space, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Descriptions, Divider, Empty, Select, Skeleton, Space, Tag, Typography, message } from 'antd'
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { apiGet } from '../api/client'
+import { apiGet, apiPut } from '../api/client'
 import { AnswerView } from '../components/AnswerView'
 import { QuestionReviewEditor } from '../components/QuestionReviewEditor'
 import { RichQuestionText } from '../components/RichQuestionText'
@@ -48,6 +48,42 @@ const importIssueLabel: Record<string, string> = {
 
 function describeImportIssue(issue: string) {
   return importIssueLabel[issue] || `其他导入问题：${issue}`
+}
+
+interface ExamPointOption { id: string; name: string; is_default: boolean }
+
+function ExamPointSelector({ question, onUpdated }: { question: QuestionDetail; onUpdated: (value: QuestionDetail) => void }) {
+  const [options, setOptions] = useState<ExamPointOption[]>([])
+  const [selected, setSelected] = useState(question.exam_point_id)
+  const [saving, setSaving] = useState(false)
+  const [messageApi, contextHolder] = message.useMessage()
+  useEffect(() => {
+    const controller = new AbortController()
+    apiGet<ExamPointOption[]>(`/exam-points/knowledge/${encodeURIComponent(question.main_knowledge_point.code)}`, controller.signal)
+      .then(setOptions)
+      .catch((reason: Error) => { if (reason.name !== 'AbortError') messageApi.error(reason.message) })
+    return () => controller.abort()
+  }, [question.main_knowledge_point.code, messageApi])
+  useEffect(() => setSelected(question.exam_point_id), [question.exam_point_id])
+  const save = async () => {
+    setSaving(true)
+    try {
+      const updated = await apiPut<QuestionDetail>(`/questions/${question.id}/exam-point`,
+        { exam_point_id: selected, expected_review_revision: question.review_revision })
+      onUpdated(updated)
+      messageApi.success('题目考点已更新')
+    } catch (reason) {
+      messageApi.error((reason as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+  return <Space wrap>{contextHolder}
+    <Select value={selected} onChange={setSelected} style={{ minWidth: 200 }}
+      options={options.map(point => ({ value: point.id, label: `${point.name}${point.is_default ? '（默认）' : ''}` }))} />
+    <Button type="primary" disabled={selected === question.exam_point_id} loading={saving} onClick={() => void save()}>保存考点</Button>
+    <Link to="/knowledge-exam-tree">管理考点树</Link>
+  </Space>
 }
 
 export function QuestionDetailPage() {
@@ -127,6 +163,7 @@ export function QuestionDetailPage() {
             <Descriptions.Item label="章">{question.chapter.name}</Descriptions.Item>
             <Descriptions.Item label="主属节">{question.section}</Descriptions.Item>
             <Descriptions.Item label="节内主属 KP">{question.main_knowledge_point.name}</Descriptions.Item>
+            <Descriptions.Item label="考点"><ExamPointSelector question={question} onUpdated={setQuestion} /></Descriptions.Item>
             <Descriptions.Item label="核心素养">{question.core_literacy}</Descriptions.Item>
             <Descriptions.Item label="是否为必做题">{question.is_required ? '是' : '否'}</Descriptions.Item>
             <Descriptions.Item label={sourceNumberLabel[question.source_number_kind]}>{question.source_question_number}</Descriptions.Item>

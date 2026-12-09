@@ -1,0 +1,171 @@
+"""Curriculum tree and teacher-managed exam points."""
+
+from __future__ import annotations
+
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.models import ExamPoint, KnowledgePoint, Question
+from app.services.exam_point_catalog import catalog_points, knowledge_point_key
+from app.services.knowledge_catalog import load_catalog
+from app.services.teaching_access import authorize
+
+
+router = APIRouter(prefix="/exam-points", tags=["exam-points"], dependencies=[Depends(authorize)])
+
+
+class ExamPointInput(BaseModel):
+    knowledge_point_key: str = Field(min_length=1, max_length=160)
+    name: str = Field(min_length=1, max_length=255)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("考点名称不能为空")
+        return value
+
+
+class ExamPointRename(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("考点名称不能为空")
+        return value
+
+
+def _serialize(point: ExamPoint, count: int = 0) -> dict:
+    return {"id": point.id, "knowledge_point_key": point.knowledge_point_key,
+            "name": point.name, "is_default": point.is_default, "sort_order": point.sort_order,
+            "question_count": count}
+
+
+def _question_counts(db: Session, points: list[ExamPoint]) -> dict[uuid.UUID, int]:
+    counts = dict(db.execute(
+        select(Question.exam_point_id, func.count(Question.id))
+        .where(Question.exam_point_id.is_not(None), Question.archived_at.is_(None))
+        .group_by(Question.exam_point_id)
+    ).all())
+    implicit = dict(db.execute(
+        select(KnowledgePoint.code, func.count(Question.id))
+        .join(Question, Question.main_knowledge_point_id == KnowledgePoint.id)
+        .where(Question.exam_point_id.is_(None), Question.archived_at.is_(None))
+        .group_by(KnowledgePoint.code)
+    ).all())
+    for point in points:
+        if point.is_default:
+            counts[point.id] = counts.get(point.id, 0) + implicit.get(point.knowledge_point_key, 0)
+    return counts
+
+
+def _lock_names(db: Session) -> None:
+    # Serialize create/rename so two teachers cannot pass the global name check together.
+    db.execute(text("SELECT pg_advisory_xact_lock(530053)"))
+
+
+def _check_unique_name(db: Session, name: str, exclude_id: uuid.UUID | None = None) -> None:
+    query = select(ExamPoint.id).where(func.lower(ExamPoint.name) == name.lower())
+    if exclude_id:
+        query = query.where(ExamPoint.id != exclude_id)
+    if db.scalar(query.limit(1)):
+        raise HTTPException(status_code=409, detail="该名称已用于其他考点，请换一个名称")
+
+
+def _get_point(db: Session, point_id: uuid.UUID) -> ExamPoint:
+    point = db.get(ExamPoint, point_id)
+    if point is None:
+        raise HTTPException(status_code=404, detail="考点不存在")
+    return point
+
+
+@router.get("/tree")
+def get_tree(db: Session = Depends(get_db)) -> dict:
+    points = list(db.scalars(select(ExamPoint).order_by(ExamPoint.sort_order, ExamPoint.created_at)))
+    grouped: dict[str, list[ExamPoint]] = {}
+    for point in points:
+        grouped.setdefault(point.knowledge_point_key, []).append(point)
+    counts = _question_counts(db, points)
+    catalog = load_catalog()
+    grades: dict[str, dict] = {}
+    for chapter in catalog["chapters"]:
+        grade = grades.setdefault(chapter["grade"], {"name": chapter["grade"], "chapters": []})
+        chapter_out = {"name": chapter["name"], "sections": []}
+        sections = {name: {"name": name, "knowledge_points": []} for name in chapter["sections"]}
+        for item in chapter["knowledge_points"]:
+            key = knowledge_point_key(chapter, item)
+            sections[item["section"]]["knowledge_points"].append({
+                "key": key, "name": item["name"],
+                "exam_points": [_serialize(p, counts.get(p.id, 0)) for p in grouped.get(key, [])],
+            })
+        chapter_out["sections"] = list(sections.values())
+        grade["chapters"].append(chapter_out)
+    return {"grades": list(grades.values())}
+
+
+@router.get("/knowledge/{knowledge_point_key:path}")
+def get_for_knowledge_point(knowledge_point_key: str, db: Session = Depends(get_db)) -> list[dict]:
+    if knowledge_point_key not in {key for key, _, _ in catalog_points()}:
+        raise HTTPException(status_code=404, detail="知识点不在目录中")
+    points = list(db.scalars(select(ExamPoint).where(ExamPoint.knowledge_point_key == knowledge_point_key)
+                             .order_by(ExamPoint.sort_order, ExamPoint.created_at)))
+    counts = _question_counts(db, points)
+    return [_serialize(point, counts.get(point.id, 0)) for point in points]
+
+
+@router.post("", status_code=201)
+def create_exam_point(request: ExamPointInput, db: Session = Depends(get_db)) -> dict:
+    if request.knowledge_point_key not in {key for key, _, _ in catalog_points()}:
+        raise HTTPException(status_code=404, detail="知识点不在目录中")
+    _lock_names(db)
+    _check_unique_name(db, request.name)
+    next_order = db.scalar(select(func.max(ExamPoint.sort_order)).where(
+        ExamPoint.knowledge_point_key == request.knowledge_point_key))
+    point = ExamPoint(knowledge_point_key=request.knowledge_point_key, name=request.name,
+                      is_default=False, sort_order=(next_order or 0) + 1)
+    db.add(point)
+    db.flush()
+    return _serialize(point)
+
+
+@router.put("/{point_id}")
+def rename_exam_point(point_id: uuid.UUID, request: ExamPointRename, db: Session = Depends(get_db)) -> dict:
+    _lock_names(db)
+    point = _get_point(db, point_id)
+    counts = _question_counts(db, [point])
+    if point.name != request.name:
+        _check_unique_name(db, request.name, point.id)
+        point.name = request.name
+        db.flush()
+    return _serialize(point, counts.get(point.id, 0))
+
+
+@router.delete("/{point_id}", status_code=204)
+def delete_exam_point(point_id: uuid.UUID, db: Session = Depends(get_db)) -> Response:
+    _lock_names(db)
+    point = _get_point(db, point_id)
+    siblings = list(db.scalars(select(ExamPoint).where(
+        ExamPoint.knowledge_point_key == point.knowledge_point_key)
+        .order_by(ExamPoint.sort_order, ExamPoint.created_at).with_for_update()))
+    if len(siblings) <= 1:
+        raise HTTPException(status_code=409, detail="每个知识点至少要保留一个考点")
+    counts = _question_counts(db, [point])
+    if counts.get(point.id, 0):
+        raise HTTPException(status_code=409, detail=f"已有 {counts[point.id]} 道题属于此考点，请先调整题目考点，再删除")
+    if point.is_default:
+        replacement = next(p for p in siblings if p.id != point.id)
+        point.is_default = False
+        db.flush()
+        replacement.is_default = True
+    db.delete(point)
+    db.flush()
+    return Response(status_code=204)

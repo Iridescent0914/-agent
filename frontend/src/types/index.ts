@@ -19,6 +19,7 @@ export interface QuestionSummary {
   section: string
   question_text: string
   main_knowledge_point: Tag
+  exam_point_name: string
   core_literacy: string
   is_required: boolean
   has_image: boolean
@@ -77,6 +78,7 @@ export interface AssetInfo {
 
 export interface QuestionDetail extends QuestionSummary {
   chapter: Tag
+  exam_point_id: string
   options: unknown
   correct_answer: unknown
   reference_answer_raw: string

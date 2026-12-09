@@ -31,8 +31,10 @@ export function QuestionListPage() {
   const page = Number(searchParams.get('page') || 1)
   const pageSize = Number(searchParams.get('page_size') || 20)
   const filterChapterCode = Form.useWatch('chapter_code', filterForm)
-  const filterKnowledgePoints = catalog.find((chapter) => chapter.code === filterChapterCode)?.knowledge_points || []
-  const filterSections = catalog.find((chapter) => chapter.code === filterChapterCode)?.sections || []
+  const filterSection = Form.useWatch('section', filterForm)
+  const filterChapter = catalog.find((chapter) => chapter.code === filterChapterCode)
+  const filterKnowledgePoints = (filterChapter?.knowledge_points || []).filter((point) => !filterSection || point.section === filterSection)
+  const filterSections = filterChapter?.sections || []
 
   useEffect(() => {
     const controller = new AbortController()
@@ -106,6 +108,7 @@ export function QuestionListPage() {
     { title: '年级', dataIndex: 'grade', width: 110 },
     { title: '主属节', dataIndex: 'section', width: 180 },
     { title: '节内主属 KP', dataIndex: ['main_knowledge_point', 'name'], width: 210 },
+    { title: '主属考点', dataIndex: 'exam_point_name', width: 210 },
     { title: '核心素养', dataIndex: 'core_literacy', width: 150 },
     { title: '必做', dataIndex: 'is_required', width: 70, render: (value: boolean) => value ? <Tag color="red">是</Tag> : '否' },
     {
@@ -169,6 +172,8 @@ export function QuestionListPage() {
         message="自动组卷池与待入库题已隔离"
         description="待入库题可查看题干、原始参考答案和技术问题，但不会被推荐算法选入学生作业。"
       />
+      {searchParams.get('exam_point_id') && <Alert type="info" showIcon message="正在查看指定考点下的题目"
+        action={<Button onClick={() => { const next = new URLSearchParams(searchParams); next.delete('exam_point_id'); next.delete('page'); setSearchParams(next) }}>清除考点筛选</Button>} />}
       <Card>
         <Form
           form={filterForm}
@@ -187,8 +192,13 @@ export function QuestionListPage() {
           <Row gutter={16} align="bottom">
             <Col xs={24} md={6}><Form.Item name="keyword" label="关键词或 qid"><Input allowClear prefix={<SearchOutlined />} /></Form.Item></Col>
             <Col xs={12} md={4}><Form.Item name="chapter_code" label="章节"><Select allowClear options={catalog.map((chapter) => ({ value: chapter.code, label: chapter.name }))} onChange={() => filterForm.setFieldsValue({ section: undefined, knowledge_point_code: undefined })} /></Form.Item></Col>
-            <Col xs={12} md={6}><Form.Item name="section" label="主属节"><Select allowClear disabled={!filterChapterCode} options={filterSections.map((value) => ({ value, label: value }))} /></Form.Item></Col>
-            <Col xs={24} md={8}><Form.Item name="knowledge_point_code" label="节内主属 KP"><Select allowClear showSearch optionFilterProp="label" disabled={!filterChapterCode} options={filterKnowledgePoints.map((point) => ({ value: point.code, label: point.name }))} /></Form.Item></Col>
+            <Col xs={12} md={6}><Form.Item name="section" label="主属节"><Select allowClear disabled={!filterChapterCode} options={filterSections.map((value) => ({ value, label: value }))} onChange={(value) => {
+              const selectedCode = filterForm.getFieldValue('knowledge_point_code') as string | undefined
+              if (value && selectedCode && !filterChapter?.knowledge_points.some((point) => point.code === selectedCode && point.section === value)) {
+                filterForm.setFieldValue('knowledge_point_code', undefined)
+              }
+            }} /></Form.Item></Col>
+            <Col xs={24} md={8}><Form.Item name="knowledge_point_code" label="节内主属 KP"><Select allowClear showSearch optionFilterProp="label" disabled={!filterChapterCode} placeholder={filterSection ? '仅显示本节知识点' : '可不选节，直接选择本章知识点'} options={filterKnowledgePoints.map((point) => ({ value: point.code, label: point.name }))} /></Form.Item></Col>
           </Row>
           <Row gutter={16} align="bottom">
             <Col xs={12} md={6}><Form.Item name="grading_readiness" label="题库状态"><Select allowClear options={[{ value: 'machine_ready', label: '自动组卷池' }, { value: 'raw_answer_only', label: '待入库验证' }]} /></Form.Item></Col>
@@ -207,7 +217,7 @@ export function QuestionListPage() {
           loading={loading}
           pagination={pagination}
           locale={{ emptyText: <Empty description="没有符合条件的题目" /> }}
-          scroll={{ x: 1650 }}
+          scroll={{ x: 1850 }}
         />
       </Card>
     </Space>
