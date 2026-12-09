@@ -872,6 +872,20 @@ export function QuestionImportPage() {
     })
   }
 
+  function locateBulkAnswerItems(itemId: string) {
+    if (!bulkDraft) return
+    if (!bulkDraft.selectedIds.includes(itemId) && bulkDraft.selectedIds.length >= 200) {
+      message.warning('每次最多选择 200 题，请先取消选择其他题目')
+      return
+    }
+    setBulkDraft((current) => current ? {
+      ...current,
+      selectedIds: current.selectedIds.includes(itemId) ? current.selectedIds : [...current.selectedIds, itemId],
+      preflight: null,
+    } : current)
+    window.setTimeout(() => document.getElementById(`question-import-bulk-item-${itemId}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 0)
+  }
+
   async function previewBulkReview(selectEligible = false) {
     if (!selectedBatchId || !bulkDraft) return
     const ids = selectEligible ? bulkPendingItems().slice(0, 200).map((item) => item.id) : bulkDraft.selectedIds
@@ -1381,28 +1395,37 @@ export function QuestionImportPage() {
   const duplicateCandidates = selectedBatch?.checkpoint?.s3?.global_dedupe?.status === 'completed' ? []
     : candidates.filter((item) => item.payload.duplicate_status === 'suspected' || suspectedIds.has(item.id))
   const candidateSource = showDuplicateCandidates ? candidates : candidates.filter((item) => !duplicateCandidates.includes(item))
-  const visibleCandidates = candidateSource.filter((item) => {
+  const candidateMatchesFilter = (item: Candidate, filter: string) => {
     const review = s5Reviews?.items.find((row) => row.item_id === item.id)
     const catalog = catalogReviewResult?.items.find((row) => row.item_id === item.id)
     const status = review?.valid ? review.decision : item.payload.teacher_decision === 'skipped_duplicate' ? 'skipped_duplicate' : 'pending'
     const hasFigureIssue = !(item.payload.content.asset_ids || []).length
       && !item.payload.figure_text_confirmation
       && !!(item.payload.extraction?.diagram_clues?.length || ['complete', 'uncertain'].includes(item.payload.extraction?.figure_status || ''))
-    const match = candidateFilter === 'all' || candidateFilter === status
-      || (candidateFilter === 'exact' && !!catalog?.matches.some((row) => row.kind === 'exact'))
-      || (candidateFilter === 'nearby' && !!catalog?.matches.some((row) => row.kind === 'nearby'))
-      || (candidateFilter === 'stale' && !!catalog && (catalog.candidate_stale || catalog.catalog_stale))
-      || (candidateFilter === 'missing_tag' && !hasImportLabels(item))
-      || (candidateFilter === 'missing_answer' && !item.payload.answers?.length)
-      || (candidateFilter === 'answer_confirmation' && !item.is_fake && hasPendingAnswerConfirmation(item))
-      || (candidateFilter === 'figure' && hasFigureIssue)
-      || (candidateFilter === 'issue' && reviewIssues.some((issue) => issue.kind !== 'fragment' && issue.candidate_item_ids.includes(item.id)
+    return filter === 'all' || filter === status
+      || (filter === 'exact' && !!catalog?.matches.some((row) => row.kind === 'exact'))
+      || (filter === 'nearby' && !item.is_fake && status === 'pending'
+        && !!catalog?.matches.some((row) => row.kind === 'nearby' && row.decision === 'pending'))
+      || (filter === 'nearby_all' && !!catalog?.matches.some((row) => row.kind === 'nearby'))
+      || (filter === 'stale' && !!catalog && (catalog.candidate_stale || catalog.catalog_stale))
+      || (filter === 'missing_tag' && !hasImportLabels(item))
+      || (filter === 'missing_answer' && !item.payload.answers?.some((answer) => !!answer.text?.trim()))
+      || (filter === 'answer_confirmation' && !item.is_fake && hasPendingAnswerConfirmation(item))
+      || (filter === 'figure' && hasFigureIssue)
+      || (filter === 'issue' && reviewIssues.some((issue) => issue.kind !== 'fragment' && issue.candidate_item_ids.includes(item.id)
         && !(issue.handling?.valid && ['acknowledged', 'ignored'].includes(issue.handling.decision))))
+  }
+  const visibleCandidates = candidateSource.filter((item) => {
     const query = candidateQuery.trim().toLowerCase()
-    return match && (!query || String(item.ordinal).includes(query)
+    return candidateMatchesFilter(item, candidateFilter) && (!query || String(item.ordinal).includes(query)
       || (item.payload.source.original_number || '').toLowerCase().includes(query)
       || item.payload.content.question_text.toLowerCase().includes(query))
   })
+  const candidateFilterCount = (filter: string) => candidateSource.filter((item) => candidateMatchesFilter(item, filter)).length
+  function focusCandidateFilter(filter: string) {
+    setCandidateFilter(filter)
+    window.setTimeout(() => document.getElementById('question-import-candidate-list')?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 0)
+  }
   const separateAnswers = selectedBatch?.checkpoint?.s3?.separate_answers
   const sourceAnswers = (selectedBatch?.source_mode === 'separate'
     ? separateAnswers?.units?.flatMap((unit) => unit.source_answers || [])
@@ -1679,7 +1702,11 @@ export function QuestionImportPage() {
               第 {item.ordinal} 题 · {item.payload.content.question_text.slice(0, 100)}
             </Checkbox>
             {bulkDraft.screening?.items.find((row) => row.item_id === item.id && !row.batch_eligible)?.blockers.map((problem, index) =>
-              <Tag key={`${item.id}-${index}`} color="orange">待处理：{problem.message}</Tag>)}
+              <Space key={`${item.id}-${index}`} wrap size={4}>
+                <Tag color="orange">待处理：{problem.message}</Tag>
+                {problem.message.includes('答案项与题干中识别到的小题或空位不一致') &&
+                  <Button size="small" type="link" onClick={() => locateBulkAnswerItems(item.id)}>定位并调整答案项</Button>}
+              </Space>)}
             {renderFigureTextAction(item)}
           </div>)}
           {!bulkPendingItems().length && <Empty description="没有可批量审核的待审题" />}
@@ -1693,7 +1720,7 @@ export function QuestionImportPage() {
           const catalog = catalogReviewResult?.items.find((row) => row.item_id === id)
           const check = bulkDraft.preflight?.items.find((row) => row.item_id === id)
           const units = bulkDraft.units[id] || [defaultAnswerUnit(item)]
-          return <Card key={id} size="small" title={`第 ${item.ordinal} 题 · 版本 ${item.revision}`}
+          return <Card key={id} id={`question-import-bulk-item-${id}`} size="small" title={`第 ${item.ordinal} 题 · 版本 ${item.revision}`}
             extra={check && <Tag color={check.batch_eligible ? 'green' : 'red'}>{check.batch_eligible ? '预检通过' : '有阻断项'}</Tag>}>
             <Typography.Paragraph type="secondary">原题号 {item.payload.source.original_number || '未识别'} · 第 {item.payload.source.page_start ?? '?'} 页 · 题型 {questionTypeLabels[item.payload.tags?.question_type || 'unknown']} · 难度 {item.payload.tags?.difficulty ?? '待确认'} · 知识点 {labelCatalog.find((point) => point.code === item.payload.tags?.main_kp_code)?.name || '待确认'}</Typography.Paragraph>
             <RichQuestionText text={item.payload.content.question_text} assets={[]} />
@@ -1965,6 +1992,23 @@ export function QuestionImportPage() {
         <Button type="primary" onClick={() => { setNewCandidateDraft(emptyCandidateDraft()); setNewCandidateOpen(true) }}>新增题目</Button>
         <Typography.Text type="secondary">新增题目请人工核对重复情况；可在打标签前或后修改。</Typography.Text>
       </Space>}
+      {!!candidates.length && <Card size="small" title="按待处理项快速找题" style={{ marginBottom: 16 }}>
+        <Space wrap>
+          {[
+            { filter: 'nearby', label: '待处理相似题' },
+            { filter: 'exact', label: '命中相同题' },
+            { filter: 'missing_answer', label: '无答案' },
+            { filter: 'missing_tag', label: '无标签或标签不完整' },
+            { filter: 'stale', label: '查重已过期' },
+            { filter: 'issue', label: '问题待处理' },
+            { filter: 'all', label: '全部候选' },
+          ].map(({ filter, label }) => <Button key={filter} type={candidateFilter === filter ? 'primary' : 'default'}
+            aria-label={`${label} ${candidateFilterCount(filter)} 题`} onClick={() => focusCandidateFilter(filter)}>
+            {label}（{candidateFilterCount(filter)}）
+          </Button>)}
+        </Space>
+        <div><Typography.Text type="secondary">已决定的相似题从“待处理相似题”退出；下方筛选可查看全部相似题。</Typography.Text></div>
+      </Card>}
       {s5Summary && <Card size="small" title="教师审核概况" style={{ marginBottom: 16 }}>
         <Button style={{ marginBottom: 10 }} type="primary" disabled={!canEditCandidates || s5Summary.counts.pending === 0}
           onClick={openBulkReview}>批量预检与审核</Button>
@@ -2140,12 +2184,13 @@ export function QuestionImportPage() {
         </div>
       </details>}
       {!!duplicateCandidates.length && <Typography.Paragraph><Button size="small" onClick={() => setShowDuplicateCandidates((value) => !value)}>{showDuplicateCandidates ? '收起' : '显示'}疑似重复候选 {duplicateCandidates.length} 条</Button><Typography.Text type="secondary"> 原始记录仍保留；确认不是重复题时可展开核对。</Typography.Text></Typography.Paragraph>}
+      <div id="question-import-candidate-list" />
       <Space wrap style={{ marginBottom: 12 }}>
         <Select aria-label="筛选候选题" value={candidateFilter} style={{ width: 220 }} onChange={setCandidateFilter}
           options={[{ value: 'all', label: '全部候选' }, { value: 'pending', label: '待审核' },
             { value: 'approved', label: '已确认' }, { value: 'rejected', label: '已拒绝' },
             { value: 'skipped_duplicate', label: '题库已有，不再入库' }, { value: 'exact', label: '命中相同题' },
-            { value: 'nearby', label: '命中相似题' }, { value: 'stale', label: '查重已过期' },
+            { value: 'nearby', label: '待处理相似题' }, { value: 'nearby_all', label: '全部相似题（含已处理）' }, { value: 'stale', label: '查重已过期' },
             { value: 'missing_tag', label: '无标签或标签不完整' }, { value: 'missing_answer', label: '缺少答案' },
             { value: 'answer_confirmation', label: '答案关联待确认' },
             { value: 'figure', label: '题图待核对' }, { value: 'issue', label: '问题待处理' }]} />
