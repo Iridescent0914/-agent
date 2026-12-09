@@ -69,6 +69,25 @@ def _allowed_exam_points(db: Session) -> dict[str, dict[str, Any]]:
             if exam.knowledge_point_key in kps}
 
 
+def _prompt_exam_point_tree(allowed: dict[str, dict]) -> list[dict[str, Any]]:
+    """Share grade/chapter/section/knowledge-point names without merging distinct IDs."""
+    grouped: dict[str, dict[tuple[str, str], dict[str, dict[str, dict[str, Any]]]]] = {}
+    for point_id, point in allowed.items():
+        grade = point["grade"]
+        chapter = (point.get("chapter_code") or point["chapter_name"], point["chapter_name"])
+        section = point["section"]
+        kp_key = point.get("main_kp_code") or point_id
+        knowledge_point = grouped.setdefault(grade, {}).setdefault(chapter, {}).setdefault(section, {}).setdefault(
+            kp_key, {"knowledge_point": point["name"], "exam_points": []})
+        knowledge_point["exam_points"].append([point_id, point.get("exam_point_name", point["name"])])
+    return [{"grade": grade, "chapters": [
+        {"chapter": chapter_name, "sections": [
+            {"section": section, "knowledge_points": list(knowledge_points.values())}
+            for section, knowledge_points in sections.items()]}
+        for (_, chapter_name), sections in chapters.items()]}
+        for grade, chapters in grouped.items()]
+
+
 def _fingerprint(item: QuestionImportItem) -> str:
     content = item.payload.get("content") or {}
     material = {"question_text": content.get("question_text"), "options": content.get("options"),
@@ -120,6 +139,7 @@ def _split_failed_group(state: dict[str, Any]) -> bool:
 
 
 def _text_cost(usage: dict[str, Any]) -> float | None:
+    # Keep the budget estimate conservative; cache discounts are not assumed.
     settings = get_settings()
     try:
         prompt = int(usage["prompt_tokens"])
@@ -267,26 +287,26 @@ class QwenLabelProvider:
 
     def suggest(self, group: list[dict[str, Any]], allowed: dict[str, dict],
                 images: dict[str, list[tuple[str, bytes]]]) -> tuple[list[dict], dict]:
-        catalog = [{"exam_point_id": point_id, "exam_point_name": point.get("exam_point_name", point["name"]),
-                    "knowledge_point": point["name"], "section": point["section"],
-                    "chapter": point["chapter_name"], "grade": point["grade"]}
-                   for point_id, point in allowed.items()]
+        catalog = _prompt_exam_point_tree(allowed)
         questions = [{key: value for key, value in entry.items()
                       if key in {"item_id", "question_text", "options", "subquestions", "asset_ids"}}
                      for entry in group]
         prompt = (
             "你是初中数学题目标签建议员。逐题只判断题型、难度和主属考点。"
             "题型只能是 choice、fill_blank、calculation、solution、true_false 或 unknown；"
-            "难度为1到5星，无法判断填null。主属考点必须从下列实时考点目录中选一个 exam_point_id，"
+            "难度为1到5星，无法判断填null。主属考点必须从下列实时考点树中选一个 exam_point_id，"
             "同名知识点须依据年级、章、节、知识点和考点完整路径区分。"
             "若题干残缺、关键题图缺失或依据不足，main_exam_point_id 填 null，"
             "并在 uncertainty 中说明原因。不要根据文件名或题号推断。"
             "不要输出知识点、节、章、年级、核心素养或必做标记；系统按考点关系派生。"
             "图片按相邻的 item_id 和 asset_id 对应题目。"
-            f"本次共有 {len(group)} 道题，suggestions 必须恰好返回 {len(group)} 条，"
+            "实时考点树按年级、章、节、知识点、考点逐级展开；exam_points 中每项依次为"
+            "[exam_point_id, exam_point_name]："
+            + json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+            + f"。本次共有 {len(group)} 道题，suggestions 必须恰好返回 {len(group)} 条，"
             "以下 item_id 均须且只须出现一次："
             + json.dumps([entry["item_id"] for entry in group], ensure_ascii=False)
-            + "。实时考点目录：" + json.dumps(catalog, ensure_ascii=False) + "。题目："
+            + "。题目："
             + json.dumps(questions, ensure_ascii=False)
         )
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]

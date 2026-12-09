@@ -21,7 +21,7 @@ from app.services import question_import as import_service
 from app.services import question_import_s3_labels as labels_service
 from app.services.question_import_s3_labels import (
     QwenLabelProvider, _allowed_exam_points, _allowed_kps, _apply_suggestions,
-    _groups, _split_failed_group, process_labels_one, start_labels,
+    _groups, _prompt_exam_point_tree, _split_failed_group, process_labels_one, start_labels,
     validate_suggestions,
 )
 
@@ -108,7 +108,8 @@ def test_label_provider_sends_question_images_and_requires_complete_response(mon
         captured.update(json.loads(request.content))
         return httpx.Response(200, json={"id": "labels-1", "choices": [{"finish_reason": "stop",
             "message": {"content": json.dumps({"suggestions": [_suggestion("item-1")]})}}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 50}})
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50,
+                      "prompt_tokens_details": {"cached_tokens": 70}}})
 
     monkeypatch.setattr(labels_service, "get_settings", lambda: Settings(
         question_import_s2_api_key="test-only",
@@ -117,6 +118,7 @@ def test_label_provider_sends_question_images_and_requires_complete_response(mon
         group, ALLOWED, {"item-1": [("asset-1", b"png-data")]})
     assert results[0]["main_kp_code"] == "R2"
     assert meta["estimated_cny"] is not None
+    assert meta["usage"]["prompt_tokens_details"]["cached_tokens"] == 70
     content = captured["messages"][0]["content"]
     assert content[1]["text"] == "题目 item-1 的图片 asset-1"
     assert content[2]["image_url"]["url"].startswith("data:image/png;base64,")
@@ -124,6 +126,43 @@ def test_label_provider_sends_question_images_and_requires_complete_response(mon
     assert "suggestions 必须恰好返回 1 条" in content[0]["text"]
     assert "is_required" not in json.dumps(captured["response_format"]["json_schema"]["schema"])
     assert "reason" not in json.dumps(captured["response_format"]["json_schema"]["schema"])
+
+
+def test_label_prompt_reuses_catalog_prefix_and_keeps_distinct_same_name_points(monkeypatch):
+    allowed = {
+        "exam-a": {"grade": "六年级上册", "chapter_code": "chapter-a", "chapter_name": "第一章",
+                   "section": "第一节", "main_kp_code": "kp-a", "name": "相同知识点",
+                   "exam_point_name": "考点甲"},
+        "exam-b": {"grade": "六年级上册", "chapter_code": "chapter-b", "chapter_name": "第二章",
+                   "section": "第一节", "main_kp_code": "kp-b", "name": "相同知识点",
+                   "exam_point_name": "考点乙"},
+    }
+    tree = _prompt_exam_point_tree(allowed)
+    assert [chapter["chapter"] for chapter in tree[0]["chapters"]] == ["第一章", "第二章"]
+    assert [chapter["sections"][0]["knowledge_points"][0]["exam_points"][0][0]
+            for chapter in tree[0]["chapters"]] == ["exam-a", "exam-b"]
+
+    prompts = []
+
+    def respond(request: httpx.Request):
+        prompt = json.loads(request.content)["messages"][0]["content"][0]["text"]
+        prompts.append(prompt)
+        item_id = json.loads(prompt.split("。题目：", 1)[1])[0]["item_id"]
+        return httpx.Response(200, json={"id": "labels-prefix", "choices": [{"finish_reason": "stop",
+            "message": {"content": json.dumps({"suggestions": [{"item_id": item_id,
+                "question_type": "calculation", "difficulty": 2,
+                "main_exam_point_id": "exam-a", "uncertainty": None}]})}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50}})
+
+    monkeypatch.setattr(labels_service, "get_settings", lambda: Settings(
+        question_import_s2_api_key="test-only",
+        question_import_s2_base_url="https://example.invalid/v1"))
+    provider = QwenLabelProvider(transport=httpx.MockTransport(respond))
+    provider.suggest(_groups([_item(1)])[0], allowed, {})
+    provider.suggest(_groups([_item(2)])[0], allowed, {})
+    assert prompts[0].split("。本次共有", 1)[0] == prompts[1].split("。本次共有", 1)[0]
+    assert "item-1" not in prompts[0].split("。本次共有", 1)[0]
+    assert "item-2" not in prompts[1].split("。本次共有", 1)[0]
 
 
 @pytest.fixture
@@ -149,12 +188,13 @@ def _pdf():
 
 def test_live_exam_point_catalog_and_uncoded_kp_are_derived(db, tmp_path, monkeypatch):
     monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    original_count = len(_allowed_exam_points(db))
     key, chapter, point = next(row for row in catalog_points() if row[1]["code"] is None)
     added = ExamPoint(knowledge_point_key=key, name="测试新增考点", is_default=False, sort_order=999)
     db.add(added)
     db.flush()
     allowed = _allowed_exam_points(db)
-    assert len(allowed) == 346
+    assert len(allowed) == original_count + 1
     assert allowed[str(added.id)]["main_kp_code"] == key
 
     batch = create_batch(db, source_mode="questions_only", files=[("questions", "questions.pdf", _pdf())])
