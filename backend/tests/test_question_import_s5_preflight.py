@@ -14,7 +14,7 @@ from app.main import app
 from app.models import Question, QuestionImportBatch, QuestionImportCatalogCheck, QuestionImportCatalogMatch, QuestionImportItem
 from app.models import QuestionImportAuditEvent
 from app.schemas.question_import_s5 import (
-    S5AnswerClaimRequest, S5AnswerSourceRequest, S5BulkDecisionRequest, S5BulkRevokeRequest,
+    S5AnswerClaimRequest, S5AnswerDraftRequest, S5AnswerSourceRequest, S5BulkDecisionRequest, S5BulkRevokeRequest,
     S5IssueDecisionRequest, S5ItemDecisionRequest,
     S5PreflightRequest, S5PreflightSelection,
 )
@@ -33,7 +33,7 @@ from app.services.question_import_s4_review import (
 from app.services.question_import_s5_preflight import import_review_summary, preflight_import
 from app.services.question_import_s5_review import (
     _signature, claim_source_answer, confirm_answer_source, decide_issue, decide_item, decide_items_bulk,
-    read_item_reviews, revoke_bulk_decision,
+    read_item_reviews, revoke_bulk_decision, save_answer_draft,
 )
 
 
@@ -107,6 +107,61 @@ def _second_item(db: Session, batch: QuestionImportBatch, first: QuestionImportI
 
 def _codes(result):
     return {issue["code"] for issue in result["items"][0]["blockers"]}
+
+
+def test_answer_draft_survives_reload_without_invalidating_catalog_check(db):
+    batch, item, check = _case(db)
+    original_signature = _candidate_signature(db, batch.id, item)
+    request = S5AnswerDraftRequest(expected_revision=item.revision, units=[{
+        "item_id": "answer-1", "subquestion_no": None, "blank_no": None,
+        "answer": "", "accepted_answers": "", "answer_match_type": "choice",
+    }])
+    save_answer_draft(db, batch.id, item.id, request)
+    db.expire(item)
+    assert item.payload["answer_review_draft"] == [request.units[0].model_dump(mode="json")]
+    assert item.payload["answer_review_draft_revision"] == item.revision == 1
+    assert _candidate_signature(db, batch.id, item) == original_signature
+    assert check.candidate_revision == item.revision
+
+
+def test_answer_draft_requires_pending_and_current_revision(db):
+    batch, item, _ = _case(db)
+    request = S5AnswerDraftRequest(expected_revision=1, units=[{
+        "item_id": "answer-1", "answer": "A", "accepted_answers": "",
+        "answer_match_type": "choice",
+    }])
+    item.payload = {**item.payload, "teacher_decision": "approved"}
+    db.flush()
+    with pytest.raises(ImportProblem) as error:
+        save_answer_draft(db, batch.id, item.id, request)
+    assert error.value.code == "ALREADY_DECIDED"
+    item.payload = {**item.payload, "teacher_decision": "pending"}
+    item.revision = 2
+    db.flush()
+    with pytest.raises(ImportProblem) as error:
+        save_answer_draft(db, batch.id, item.id, request)
+    assert error.value.code == "REVISION_CONFLICT"
+
+
+def test_answer_draft_http_can_be_read_back_from_candidate_list(db):
+    batch, item, _ = _case(db)
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        client = TestClient(app)
+        response = client.post(
+            f"/api/v1/question-imports/{batch.id}/s5/items/{item.id}/answer-draft",
+            json={"expected_revision": 1, "units": [{
+                "item_id": "answer-1", "answer": "A", "accepted_answers": "",
+                "answer_match_type": "choice",
+            }]},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["payload"]["answer_review_draft"][0]["answer"] == "A"
+        candidates = client.get(f"/api/v1/question-imports/{batch.id}/items")
+        assert candidates.status_code == 200, candidates.text
+        assert candidates.json()[0]["payload"]["answer_review_draft"][0]["answer"] == "A"
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_library_only_allows_missing_answer_and_preflight_is_read_only(db):

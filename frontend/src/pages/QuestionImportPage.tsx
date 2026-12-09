@@ -65,6 +65,8 @@ type Candidate = {
     answers?: Array<{ answer_id: string; answer_source: string; text: string | null; teacher_confirmed: boolean; evidence?: Array<{ file_id: string; page: number; quote: string }> }>
     selected_answer_id?: string | null
     answer_match_status?: string
+    answer_review_draft?: AnswerUnitDraft[]
+    answer_review_draft_revision?: number
     teacher_decision?: string
     commit_intent?: 'library_only' | 'direct_pool' | null
     imported_question_id?: string
@@ -201,6 +203,28 @@ function defaultAnswerUnit(item: Candidate): AnswerUnitDraft {
   return { item_id: 'answer-1', subquestion_no: null, blank_no: null,
     answer: selected?.text || '', accepted_answers: '',
     answer_match_type: questionType === 'choice' ? 'choice' : questionType === 'true_false' ? 'exact' : 'exact' }
+}
+
+function savedAnswerUnits(item: Candidate): AnswerUnitDraft[] | null {
+  return item.payload.answer_review_draft_revision === item.revision
+    && Array.isArray(item.payload.answer_review_draft) && item.payload.answer_review_draft.length
+    ? item.payload.answer_review_draft : null
+}
+
+function answerUnitsForItem(item: Candidate): AnswerUnitDraft[] {
+  return savedAnswerUnits(item) || [defaultAnswerUnit(item)]
+}
+
+function sameAnswerUnits(left: AnswerUnitDraft[], right: AnswerUnitDraft[]): boolean {
+  return left.length === right.length && left.every((unit, index) => {
+    const saved = right[index]
+    return unit.item_id === saved.item_id
+      && (unit.subquestion_no ?? null) === (saved.subquestion_no ?? null)
+      && (unit.blank_no ?? null) === (saved.blank_no ?? null)
+      && unit.answer === saved.answer
+      && unit.accepted_answers === saved.accepted_answers
+      && unit.answer_match_type === saved.answer_match_type
+  })
 }
 
 function answerMatchOptions(questionType?: string): Array<{ value: AnswerUnitDraft['answer_match_type']; label: string }> {
@@ -825,7 +849,7 @@ export function QuestionImportPage() {
     const current = s5Reviews?.items.find((row) => row.item_id === item.id)
     setReviewDraft({ itemId: item.id, revision: item.revision,
       route: current?.valid && current.route ? current.route : 'library_only',
-      reason: '', units: [defaultAnswerUnit(item)], preflight: null })
+      reason: '', units: answerUnitsForItem(item), preflight: null })
   }
 
   async function selectS5Answer(item: Candidate, answerId: string) {
@@ -904,7 +928,7 @@ export function QuestionImportPage() {
       const item = rows.find((row) => row.id === id)!
       return { item_id: id, expected_revision: item.revision, route: draft.route,
         ...(draft.route === 'direct_pool' ? {
-          answer_review_items: answerUnitsPayload(draft.units[id] || [defaultAnswerUnit(item)]),
+          answer_review_items: answerUnitsPayload(draft.units[id] || answerUnitsForItem(item)),
         } : {}) }
     })
   }
@@ -921,6 +945,21 @@ export function QuestionImportPage() {
       preflight: null,
     } : current)
     window.setTimeout(() => document.getElementById(`question-import-bulk-item-${itemId}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 0)
+  }
+
+  async function saveBulkAnswerDraft(item: Candidate) {
+    if (!selectedBatchId || !bulkDraft || bulkBusy) return
+    const units = bulkDraft.units[item.id] || answerUnitsForItem(item)
+    setBulkBusy(true)
+    try {
+      const updated = await apiPost<Candidate>(`/question-imports/${selectedBatchId}/s5/items/${item.id}/answer-draft`, {
+        expected_revision: item.revision, units,
+      })
+      setCandidates((current) => current.map((row) => row.id === item.id ? updated : row))
+      message.success(`第 ${item.ordinal} 题答案项草稿已保存；请重新预检后确认审核`)
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '答案项草稿保存失败')
+    } finally { setBulkBusy(false) }
   }
 
   async function previewBulkReview(selectEligible = false) {
@@ -961,7 +1000,7 @@ export function QuestionImportPage() {
           const item = candidates.find((row) => row.id === id)!
           return { item_id: id, expected_revision: item.revision,
             ...(decision === 'approved' && bulkDraft.route === 'direct_pool' ? {
-              answer_review_items: answerUnitsPayload(bulkDraft.units[id] || [defaultAnswerUnit(item)]),
+              answer_review_items: answerUnitsPayload(bulkDraft.units[id] || answerUnitsForItem(item)),
             } : {}) }
         }),
       })
@@ -1754,7 +1793,7 @@ export function QuestionImportPage() {
           onClick={() => void saveBulkReview('rejected')}>整批拒绝所选题目</Button>
       </Space>}>
       {bulkDraft && <Space direction="vertical" size="middle" style={{ width: '100%', maxHeight: '68vh', overflowY: 'auto' }}>
-        <Alert showIcon type="info" message="这里保存教师审核意向；审核完成后还需在正式提交区入库。任一所选题被阻断，本次整批操作都不会保存。" />
+        <Alert showIcon type="info" message="答案项调整后请逐题保存草稿，再重新预检；确认审核后还需在正式提交区入库。任一所选题被阻断，本次整批审核都不会保存。" />
         <Space wrap>
           <Typography.Text strong>拟入库路径</Typography.Text>
           <Select aria-label="批量拟入库路径" style={{ width: 280 }} value={bulkDraft.route}
@@ -1776,7 +1815,7 @@ export function QuestionImportPage() {
             {bulkDraft.screening?.items.find((row) => row.item_id === item.id && !row.batch_eligible)?.blockers.map((problem, index) =>
               <Space key={`${item.id}-${index}`} wrap size={4}>
                 <Tag color="orange">待处理：{problem.message}</Tag>
-                {problem.message.includes('答案项与题干中识别到的小题或空位不一致') &&
+                {['ANSWER_REVIEW_INVALID', 'ANSWER_UNITS_REQUIRED'].includes(problem.code) &&
                   <Button size="small" type="link" onClick={() => locateBulkAnswerItems(item.id)}>定位并调整答案项</Button>}
               </Space>)}
             {renderFigureTextAction(item)}
@@ -1791,7 +1830,9 @@ export function QuestionImportPage() {
           const linkedAnswer = item.payload.answers?.length === 1 ? item.payload.answers[0] : null
           const catalog = catalogReviewResult?.items.find((row) => row.item_id === id)
           const check = bulkDraft.preflight?.items.find((row) => row.item_id === id)
-          const units = bulkDraft.units[id] || [defaultAnswerUnit(item)]
+          const units = bulkDraft.units[id] || answerUnitsForItem(item)
+          const savedUnits = savedAnswerUnits(item)
+          const answerDraftSaved = !!savedUnits && sameAnswerUnits(units, savedUnits)
           return <Card key={id} id={`question-import-bulk-item-${id}`} size="small" title={`第 ${item.ordinal} 题 · 版本 ${item.revision}`}
             extra={check && <Tag color={check.batch_eligible ? 'green' : 'red'}>{check.batch_eligible ? '预检通过' : '有阻断项'}</Tag>}>
             <Typography.Paragraph type="secondary">原题号 {item.payload.source.original_number || '未识别'} · 第 {item.payload.source.page_start ?? '?'} 页 · 题型 {questionTypeLabels[item.payload.tags?.question_type || 'unknown']} · 难度 {item.payload.tags?.difficulty ?? '待确认'} · 考点 {examPointNameForTags(item.payload.tags)}</Typography.Paragraph>
@@ -1824,8 +1865,12 @@ export function QuestionImportPage() {
                 <Button size="small" danger disabled={units.length === 1} onClick={() => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null,
                   units: { ...current.units, [id]: units.filter((row) => row.item_id !== unit.item_id).map((row) => units.length === 2 ? { ...row, subquestion_no: null, blank_no: null } : row) } } : current)}>删除答案项</Button>
               </Space>)}
-              <Button size="small" disabled={units.length >= 50} onClick={() => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null,
-                units: { ...current.units, [id]: [...units, { ...defaultAnswerUnit(item), item_id: `answer-${crypto.randomUUID().slice(0, 8)}`, answer: '' }] } } : current)}>添加答案项</Button>
+              <Space wrap>
+                <Button size="small" disabled={units.length >= 50 || bulkBusy} onClick={() => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null,
+                  units: { ...current.units, [id]: [...units, { ...defaultAnswerUnit(item), item_id: `answer-${crypto.randomUUID().slice(0, 8)}`, answer: '' }] } } : current)}>添加答案项</Button>
+                <Button size="small" type="primary" disabled={bulkBusy || answerDraftSaved} onClick={() => void saveBulkAnswerDraft(item)}>保存本题答案项草稿</Button>
+                <Typography.Text type={answerDraftSaved ? 'success' : 'warning'}>{answerDraftSaved ? '已保存' : '未保存'}</Typography.Text>
+              </Space>
             </Card>}
             {check?.blockers.map((problem, index) => <Typography.Paragraph key={`b-${index}`} type="danger">阻断：{problem.message}</Typography.Paragraph>)}
             {check?.warnings.map((problem, index) => <Typography.Paragraph key={`w-${index}`} type="warning">提醒：{problem.message}</Typography.Paragraph>)}

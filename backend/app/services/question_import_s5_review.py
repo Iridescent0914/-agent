@@ -16,7 +16,7 @@ from app.models import (
     QuestionImportCatalogMatch, QuestionImportItem,
 )
 from app.schemas.question_import_s5 import (
-    S5AnswerClaimRequest, S5AnswerSourceRequest, S5BulkDecisionRequest, S5BulkRevokeRequest,
+    S5AnswerClaimRequest, S5AnswerDraftRequest, S5AnswerSourceRequest, S5BulkDecisionRequest, S5BulkRevokeRequest,
     S5IssueDecisionRequest, S5ItemDecisionRequest,
     S5PreflightSelection,
 )
@@ -116,6 +116,20 @@ def _event(db: Session, *, batch_id: uuid.UUID, item_id: uuid.UUID | None,
     )
     db.add(event)
     return event
+
+
+def save_answer_draft(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
+                      request: S5AnswerDraftRequest) -> QuestionImportItem:
+    """Persist incomplete answer edits without changing the reviewed candidate revision."""
+    item = _locked_batch_item(db, batch_id, item_id, request.expected_revision)
+    if (item.payload or {}).get("teacher_decision", "pending") != "pending":
+        raise ImportProblem("ALREADY_DECIDED", "请先撤销入库审核决定，再调整答案项", 409)
+    payload = dict(item.payload or {})
+    payload["answer_review_draft"] = [unit.model_dump(mode="json") for unit in request.units]
+    payload["answer_review_draft_revision"] = item.revision
+    item.payload = payload
+    db.flush()
+    return item
 
 
 def decide_item(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,

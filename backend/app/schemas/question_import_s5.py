@@ -36,6 +36,30 @@ class S5PreflightRequest(BaseModel):
         return self
 
 
+class S5AnswerDraftUnit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str = Field(min_length=1, max_length=180)
+    subquestion_no: int | None = Field(default=None, ge=1, le=99)
+    blank_no: int | None = Field(default=None, ge=1, le=99)
+    answer: str = Field(max_length=30000)
+    accepted_answers: str = Field(max_length=30000)
+    answer_match_type: Literal["choice", "numeric", "exact", "latex_exact"]
+
+
+class S5AnswerDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1, strict=True)
+    units: list[S5AnswerDraftUnit] = Field(min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def distinct_units(self):
+        if len({unit.item_id for unit in self.units}) != len(self.units):
+            raise ValueError("答案项编号不能重复")
+        return self
+
+
 class S5BulkItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
