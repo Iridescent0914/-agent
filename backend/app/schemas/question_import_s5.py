@@ -60,6 +60,28 @@ class S5AnswerDraftRequest(BaseModel):
         return self
 
 
+class S5AnswerCoordinate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subquestion_no: int = Field(ge=1, le=99, strict=True)
+    blank_no: int = Field(ge=1, le=99, strict=True)
+
+
+class S5AnswerStructureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1, strict=True)
+    coordinates: list[S5AnswerCoordinate] | None = Field(min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def distinct_coordinates(self):
+        if self.coordinates is not None:
+            pairs = [(row.subquestion_no, row.blank_no) for row in self.coordinates]
+            if len(pairs) != len(set(pairs)):
+                raise ValueError("同一小题中的空号不能重复")
+        return self
+
+
 class S5BulkItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

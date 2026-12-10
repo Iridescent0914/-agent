@@ -38,7 +38,7 @@ export function QuestionImportHelp() {
         },
         {
           key: 'files', label: '取消或结束任务后，上传的文件会怎样？',
-          children: <Typography.Paragraph>已完成和已结束任务会清理临时文件。取消不会立即删除文件；默认上传满 7 天后会自动清理，也可能在新上传触及保留文件上限时提前清理。清理临时文件不会删除已正式入库的题目。</Typography.Paragraph>,
+          children: <Typography.Paragraph>已完成和已结束任务会清理临时文件。取消不会立即删除文件；默认上传满 14 天后会自动清理，也可能在新上传触及保留文件上限时提前清理。清理临时文件不会删除已正式入库的题目。</Typography.Paragraph>,
         },
         {
           key: 'answers', label: '有资料答案的文件，还能为无答案题生成答案吗？',

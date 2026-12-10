@@ -356,8 +356,8 @@ def delete_terminal_batch(db: Session, batch_id: uuid.UUID) -> None:
     ).with_for_update())
     if batch is None:
         raise ImportProblem("NOT_FOUND", "导入批次不存在", 404)
-    if batch.status not in {"cancelled", "completed", "completed_with_unassigned"}:
-        raise ImportProblem("COMMIT_CONFLICT", "只能永久删除已取消或已完成的导入任务", 409)
+    if batch.status not in {"cancelled", "completed", "completed_with_unassigned", "ended_partial"}:
+        raise ImportProblem("COMMIT_CONFLICT", "只能永久删除已取消或已结束的导入任务", 409)
     if batch.status == "cancelled":
         formal_question = db.scalar(select(Question.id).where(
             or_(Question.import_batch_id == batch.id,

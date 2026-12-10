@@ -140,6 +140,11 @@ const isNotDuplicateDecision = (decision: CatalogReviewMatch['decision']) =>
   decision === 'not_duplicate' || decision === 'keep_variant' || decision === 'unrelated'
 
 type S5Problem = { code: string; message: string }
+type AnswerCoordinate = { subquestion_no: number | null; blank_no: number | null }
+type AnswerStructureSnapshot = { source: 'automatic' | 'teacher_confirmed'; automatic: AnswerCoordinate[];
+  effective: AnswerCoordinate[]; confirmation_stale: boolean; confirmed_at: string | null }
+type AnswerStructureDraft = { itemId: string; revision: number; snapshot: AnswerStructureSnapshot;
+  coordinates: AnswerCoordinate[]; answerCoordinates: AnswerCoordinate[] }
 type S5Summary = { counts: {
   active_real: number; active_fake: number; pending: number; approved: number; rejected: number;
   skipped_duplicate: number; invalid_review_records: number;
@@ -154,7 +159,8 @@ type S5ReviewRow = { item_id: string; decision: string; recorded_decision?: stri
   answer_confirmed: boolean; candidate_revision?: number; created_at?: string }
 type S5Reviews = { batch_id: string; items: S5ReviewRow[] }
 type S5PreflightRow = { item_id: string; current_revision: number | null; route: 'library_only' | 'direct_pool';
-  batch_eligible: boolean; blockers: S5Problem[]; warnings: S5Problem[]; confirmation_pending: boolean }
+  batch_eligible: boolean; blockers: S5Problem[]; warnings: S5Problem[]; confirmation_pending: boolean;
+  answer_structure?: AnswerStructureSnapshot | null }
 type S5Preflight = { items: S5PreflightRow[]; summary: { selected: number; eligible: number; blocked: number } }
 type AnswerUnitDraft = { item_id: string; subquestion_no: number | null; blank_no: number | null;
   answer: string; accepted_answers: string; answer_match_type: 'choice' | 'numeric' | 'exact' | 'latex_exact' }
@@ -225,6 +231,20 @@ function sameAnswerUnits(left: AnswerUnitDraft[], right: AnswerUnitDraft[]): boo
       && unit.accepted_answers === saved.accepted_answers
       && unit.answer_match_type === saved.answer_match_type
   })
+}
+
+function coordinateLabel(coordinates: AnswerCoordinate[]): string {
+  return coordinates.map((row) => `第 ${row.subquestion_no ?? '?'} 小题第 ${row.blank_no ?? '?'} 空`).join('、')
+}
+
+function coordinateDifference(left: AnswerCoordinate[], right: AnswerCoordinate[]): AnswerCoordinate[] {
+  const rightKeys = new Set(right.map((row) => `${row.subquestion_no}-${row.blank_no}`))
+  return left.filter((row) => !rightKeys.has(`${row.subquestion_no}-${row.blank_no}`))
+}
+
+function answerUnitCoordinates(units: AnswerUnitDraft[]): AnswerCoordinate[] {
+  return units.length === 1 ? [{ subquestion_no: 1, blank_no: 1 }]
+    : units.map((unit) => ({ subquestion_no: unit.subquestion_no, blank_no: unit.blank_no }))
 }
 
 function answerMatchOptions(questionType?: string): Array<{ value: AnswerUnitDraft['answer_match_type']; label: string }> {
@@ -430,6 +450,8 @@ export function QuestionImportPage() {
   const [reviewBusy, setReviewBusy] = useState(false)
   const [bulkDraft, setBulkDraft] = useState<S5BulkDraft | null>(null)
   const [bulkBusy, setBulkBusy] = useState(false)
+  const [structureDraft, setStructureDraft] = useState<AnswerStructureDraft | null>(null)
+  const [structureBusy, setStructureBusy] = useState(false)
   const [bulkRevokeBusy, setBulkRevokeBusy] = useState(false)
   const [s6Draft, setS6Draft] = useState<S6Draft | null>(null)
   const [s6Busy, setS6Busy] = useState(false)
@@ -443,6 +465,7 @@ export function QuestionImportPage() {
 
   function closeCandidateModal() {
     setCandidateEditor(null)
+    setStructureDraft(null)
     setNewCandidateOpen(false)
     setLabelEdits({})
     setLabelPathEdits({})
@@ -609,11 +632,11 @@ export function QuestionImportPage() {
   }
 
   function confirmDeleteBatch(batch: Batch) {
-    const completed = ['completed', 'completed_with_unassigned'].includes(batch.status)
+    const completed = ['completed', 'completed_with_unassigned', 'ended_partial'].includes(batch.status)
     Modal.confirm({
-      title: `永久删除${completed ? '已完成' : '已取消'}的导入任务？`,
+      title: `永久删除${batch.status === 'ended_partial' ? '已结束（部分入库）' : completed ? '已完成' : '已取消'}的导入任务？`,
       content: completed
-        ? `将删除此批次的候选题、审核记录及剩余临时文件，${batch.imported_count || 0} 道已入库题目和正式题图会保留，但题目与该导入批次的关联将清除。删除后无法恢复批次记录。${batch.status === 'completed_with_unassigned' ? '部分来源材料尚未分配，也会一并删除。' : ''}`
+        ? `将删除此批次的候选题、审核记录及剩余临时文件，${batch.imported_count || 0} 道已入库题目和正式题图会保留，但题目与该导入批次的关联将清除。删除后无法恢复批次记录。${batch.status === 'completed_with_unassigned' ? '部分来源材料尚未分配，也会一并删除。' : batch.status === 'ended_partial' ? '未入库的候选题也会一并删除。' : ''}`
         : '将删除该批次的源文件、模型响应与题图文件，以及暂存的题目、答案、标签和处理记录。删除后无法恢复。',
       okText: '永久删除', okType: 'danger', cancelText: '保留任务',
       onOk: async () => {
@@ -960,6 +983,46 @@ export function QuestionImportPage() {
     } catch (error) {
       message.error(error instanceof Error ? error.message : '答案项草稿保存失败')
     } finally { setBulkBusy(false) }
+  }
+
+  async function openAnswerStructure(item: Candidate, units: AnswerUnitDraft[]) {
+    if (!selectedBatchId) return
+    setStructureBusy(true)
+    try {
+      const snapshot = await apiGet<AnswerStructureSnapshot>(
+        `/question-imports/${selectedBatchId}/s5/items/${item.id}/answer-structure${units.length > 1 ? '?grouped_answer=true' : ''}`)
+      setStructureDraft({ itemId: item.id, revision: item.revision, snapshot,
+        coordinates: snapshot.effective.map((row) => ({ ...row })),
+        answerCoordinates: answerUnitCoordinates(units) })
+    } catch (error) { message.error(error instanceof Error ? error.message : '读取题目结构失败') }
+    finally { setStructureBusy(false) }
+  }
+
+  async function saveAnswerStructure(reset = false) {
+    if (!selectedBatchId || !structureDraft || structureBusy) return
+    const coordinates = structureDraft.coordinates
+    if (!reset && (coordinates.length === 0 || coordinates.some((row) =>
+      !Number.isInteger(row.subquestion_no) || !Number.isInteger(row.blank_no)
+      || (row.subquestion_no ?? 0) < 1 || (row.blank_no ?? 0) < 1))) {
+      message.warning('请给每个答案位置填写小题号和空号')
+      return
+    }
+    if (!reset && new Set(coordinates.map((row) => `${row.subquestion_no}-${row.blank_no}`)).size !== coordinates.length) {
+      message.warning('同一小题中的空号不能重复')
+      return
+    }
+    setStructureBusy(true)
+    try {
+      const updated = await apiPost<Candidate>(
+        `/question-imports/${selectedBatchId}/s5/items/${structureDraft.itemId}/answer-structure`,
+        { expected_revision: structureDraft.revision, coordinates: reset ? null : coordinates })
+      setCandidates((current) => current.map((row) => row.id === updated.id ? updated : row))
+      setBulkDraft((current) => current ? { ...current, preflight: null, screening: null } : current)
+      setReviewDraft((current) => current?.itemId === updated.id ? { ...current, preflight: null } : current)
+      setStructureDraft(null)
+      message.success(reset ? '已恢复系统识别；请重新预检' : '题目结构已确认；请核对答案项并重新预检')
+    } catch (error) { message.error(error instanceof Error ? error.message : '保存题目结构失败') }
+    finally { setStructureBusy(false) }
   }
 
   async function previewBulkReview(selectEligible = false) {
@@ -1764,6 +1827,8 @@ export function QuestionImportPage() {
   }
 
   const activeReviewItem = candidates.find((item) => item.id === reviewDraft?.itemId)
+  const structureItem = candidates.find((item) => item.id === structureDraft?.itemId)
+  const structureCanEdit = canEditCandidates && (structureItem?.payload.teacher_decision || 'pending') === 'pending'
   const activeReviewCatalog = catalogReviewResult?.items.find((row) => row.item_id === reviewDraft?.itemId)
   const effectiveReview = activeReviewItem && s5Reviews?.items.find((row) => row.item_id === activeReviewItem.id)
   const activeSelectedAnswer = activeReviewItem?.payload.answers?.find((answer) => answer.answer_id === activeReviewItem.payload.selected_answer_id)
@@ -1816,7 +1881,9 @@ export function QuestionImportPage() {
               <Space key={`${item.id}-${index}`} wrap size={4}>
                 <Tag color="orange">待处理：{problem.message}</Tag>
                 {['ANSWER_REVIEW_INVALID', 'ANSWER_UNITS_REQUIRED'].includes(problem.code) &&
-                  <Button size="small" type="link" onClick={() => locateBulkAnswerItems(item.id)}>定位并调整答案项</Button>}
+                  <><Button size="small" type="link" onClick={() => locateBulkAnswerItems(item.id)}>定位并调整答案项</Button>
+                    <Button size="small" type="link" loading={structureBusy} onClick={() => void openAnswerStructure(item,
+                      bulkDraft.units[item.id] || answerUnitsForItem(item))}>查看并校对题目结构</Button></>}
               </Space>)}
             {renderFigureTextAction(item)}
           </div>)}
@@ -1843,6 +1910,10 @@ export function QuestionImportPage() {
             <Typography.Paragraph>{selectedAnswer ? '当前答案' : linkedAnswer ? '已关联但未选定的答案' : '来源答案'}：{selectedAnswer?.text || linkedAnswer?.text || '无'}</Typography.Paragraph>
             <Typography.Paragraph type="secondary">查重：{!catalog ? '尚未检查' : catalog.candidate_stale || catalog.catalog_stale ? '检查已过期' : catalog.matches.length ? catalog.matches.map((match) => `${match.kind === 'exact' ? '相同' : '相似'} ${match.original_qid}（${match.decision === 'pending' ? '待决定' : match.decision}）`).join('；') : '未发现需人工决定的匹配'}</Typography.Paragraph>
             {bulkDraft.route === 'direct_pool' && <Card size="small" title="逐题答案审核草稿">
+              <Space wrap style={{ marginBottom: 8 }}>
+                <Button size="small" loading={structureBusy} onClick={() => void openAnswerStructure(item, units)}>查看并校对题目结构</Button>
+                {check?.answer_structure && <Typography.Text type="secondary">{check.answer_structure.source === 'teacher_confirmed' ? '教师确认' : '系统识别'}的位置：{coordinateLabel(check.answer_structure.effective)}</Typography.Text>}
+              </Space>
               <Typography.Paragraph type="secondary">只有一个答案项时无需填写小题号和空号。多个小题或空须逐项添加答案项、填写编号并核对答案；未填好时可先选“仅题目入库”。</Typography.Paragraph>
               {item.payload.tags?.question_type === 'choice' && <Typography.Paragraph type="secondary">选择题按选项字母判分；本题有效选项：{choiceOptionKeys(item)}。</Typography.Paragraph>}
               {units.map((unit, index) => <Space key={unit.item_id} wrap style={{ marginBottom: 8 }}>
@@ -1880,6 +1951,52 @@ export function QuestionImportPage() {
           message={`预检 ${bulkDraft.preflight.summary.selected} 题：通过 ${bulkDraft.preflight.summary.eligible}，阻断 ${bulkDraft.preflight.summary.blocked}`} />}
         <label>批量拒绝理由（拒绝时必填）<Input.TextArea rows={2} maxLength={500} value={bulkDraft.reason}
           onChange={(event) => setBulkDraft((current) => current ? { ...current, reason: event.target.value } : current)} /></label>
+      </Space>}
+    </Modal>
+    <Modal title={`第 ${structureItem?.ordinal ?? '?'} 题 · 校对题目结构`} open={!!structureDraft} width={900}
+      onCancel={() => { if (!structureBusy) setStructureDraft(null) }}
+      footer={<Space wrap>
+        <Button disabled={structureBusy} onClick={() => setStructureDraft(null)}>关闭</Button>
+        <Button disabled={structureBusy || !structureCanEdit || !structureDraft || (structureDraft.snapshot.source === 'automatic' && !structureDraft.snapshot.confirmation_stale)}
+          onClick={() => void saveAnswerStructure(true)}>撤销人工确认，恢复系统识别</Button>
+        <Button type="primary" loading={structureBusy} disabled={!structureDraft || !structureCanEdit}
+          onClick={() => void saveAnswerStructure()}>确认并保存题目结构</Button>
+      </Space>}>
+      {structureDraft && structureItem && <Space direction="vertical" style={{ width: '100%', maxHeight: '65vh', overflowY: 'auto' }} size="middle">
+        <Alert showIcon type="info" message="请对照题干确认每个需要作答的位置；没有下划线但需要回答的小题，也用空号 1 表示第一个答案位置。确认后仍需调整答案项并重新预检。题干或题型变化时，原确认自动失效。" />
+        {!structureCanEdit && <Alert showIcon type="warning" message="当前题目不可修改结构；如已有入库审核决定，请先撤回审核。" />}
+        <RichQuestionText text={structureItem.payload.content.question_text} assets={[]} />
+        {structureItem.payload.content.asset_ids?.map((assetId) => selectedBatch && images?.files_available &&
+          <img key={assetId} alt="题图" src={apiUrl(`/question-imports/${selectedBatch.id}/s3/images/${assetId}/content`)} className="question-import-review-image" />)}
+        <Typography.Paragraph>系统识别：{coordinateLabel(structureDraft.snapshot.automatic)}</Typography.Paragraph>
+        <Typography.Paragraph>当前答案项：{coordinateLabel(structureDraft.answerCoordinates)}</Typography.Paragraph>
+        {structureDraft.snapshot.confirmation_stale && <Alert showIcon type="warning" message="题干或题型已变化，之前确认的结构已失效；请重新核对。" />}
+        {!!coordinateDifference(structureDraft.coordinates, structureDraft.answerCoordinates).length &&
+          <Typography.Text type="danger">结构中有、答案项缺少：{coordinateLabel(coordinateDifference(structureDraft.coordinates, structureDraft.answerCoordinates))}</Typography.Text>}
+        {!!coordinateDifference(structureDraft.answerCoordinates, structureDraft.coordinates).length &&
+          <Typography.Text type="warning">答案项中有、结构中没有：{coordinateLabel(coordinateDifference(structureDraft.answerCoordinates, structureDraft.coordinates))}</Typography.Text>}
+        <Typography.Text strong>题目实际需要作答的位置</Typography.Text>
+        {structureDraft.coordinates.map((row, index) => <Space key={index} wrap>
+          <Typography.Text>位置 {index + 1}</Typography.Text>
+          <InputNumber aria-label={`结构位置 ${index + 1} 小题号`} min={1} max={99} placeholder="小题号" value={row.subquestion_no} disabled={!structureCanEdit}
+            onChange={(value) => setStructureDraft((current) => current ? { ...current,
+              coordinates: current.coordinates.map((entry, number) => number === index ? { ...entry, subquestion_no: value } : entry) } : current)} />
+          <InputNumber aria-label={`结构位置 ${index + 1} 空号`} min={1} max={99} placeholder="空号" value={row.blank_no} disabled={!structureCanEdit}
+            onChange={(value) => setStructureDraft((current) => current ? { ...current,
+              coordinates: current.coordinates.map((entry, number) => number === index ? { ...entry, blank_no: value } : entry) } : current)} />
+          <Button size="small" danger disabled={!structureCanEdit || structureDraft.coordinates.length === 1} onClick={() => setStructureDraft((current) => current ? { ...current,
+            coordinates: current.coordinates.filter((_, number) => number !== index) } : current)}>删除</Button>
+        </Space>)}
+        <Space wrap>
+          <Button size="small" disabled={!structureCanEdit || structureDraft.coordinates.length >= 50} onClick={() => setStructureDraft((current) => current ? { ...current,
+            coordinates: [...current.coordinates, { subquestion_no: null, blank_no: null }] } : current)}>添加位置</Button>
+          <Button size="small" disabled={!structureCanEdit} onClick={() => setStructureDraft((current) => current ? { ...current,
+            coordinates: current.answerCoordinates.map((row) => ({ ...row })) } : current)}>按当前答案项填入</Button>
+          <Button size="small" disabled={!structureCanEdit} onClick={() => setStructureDraft((current) => current ? { ...current,
+            coordinates: current.snapshot.automatic.map((row) => ({ ...row })) } : current)}>按系统识别填入</Button>
+        </Space>
+        {coordinateLabel(structureDraft.coordinates) !== coordinateLabel(structureDraft.answerCoordinates) &&
+          <Alert showIcon type="warning" message="题目结构与当前答案项位置不同；保存结构后，请返回答案项编辑区逐项调整。" />}
       </Space>}
     </Modal>
     <Modal title="正式提交题目" open={!!s6Draft} width={1050}
@@ -2003,6 +2120,10 @@ export function QuestionImportPage() {
           onChange={(route: 'library_only' | 'direct_pool') => setReviewDraft((current) => current ? { ...current, route, preflight: null } : current)}
           options={[{ value: 'library_only', label: '仅题目入库，答案后续审核' }, { value: 'direct_pool', label: '题目和答案拟直接入池' }]} /></Space>
         {reviewDraft.route === 'direct_pool' && <Card size="small" title="逐小题／空的答案审核">
+          <Space wrap style={{ marginBottom: 8 }}>
+            <Button size="small" loading={structureBusy} onClick={() => void openAnswerStructure(activeReviewItem, reviewDraft.units)}>查看并校对题目结构</Button>
+            {reviewDraft.preflight?.answer_structure && <Typography.Text type="secondary">{reviewDraft.preflight.answer_structure.source === 'teacher_confirmed' ? '教师确认' : '系统识别'}的位置：{coordinateLabel(reviewDraft.preflight.answer_structure.effective)}</Typography.Text>}
+          </Space>
           <Typography.Paragraph type="secondary">请核对每项答案。只有一个答案项时无需填写小题号和空号；多个小题或空须逐项添加答案项并填写编号。未填好时可先选“仅题目入库”。只有点击“确认审核意向”才会保存教师决定。</Typography.Paragraph>
           {activeReviewItem.payload.tags?.question_type === 'choice' && <Typography.Paragraph type="secondary">选择题按选项字母判分；本题有效选项：{choiceOptionKeys(activeReviewItem)}。</Typography.Paragraph>}
           {reviewDraft.units.map((unit, index) => <Card key={unit.item_id} size="small" style={{ marginBottom: 8 }} title={`答案项 ${index + 1}`}
@@ -2057,7 +2178,7 @@ export function QuestionImportPage() {
           options={Object.entries(modeLabels).map(([value, label]) => ({ value, label }))} style={{ width: 260 }} />
         <label>题目文件（PDF/DOCX） <input type="file" accept=".pdf,.docx" onChange={(event) => setQuestionFile(event.target.files?.[0] || null)} /></label>
         {mode === 'separate' && <label>答案文件（PDF/DOCX） <input type="file" accept=".pdf,.docx" onChange={(event) => setAnswerFile(event.target.files?.[0] || null)} /></label>}
-        <Typography.Text type="secondary">单文件不超过 30 MB；PDF 不超过 50 页；临时文件最多保留 7 天、最近 100 批。</Typography.Text>
+        <Typography.Text type="secondary">单文件不超过 30 MB；PDF 不超过 50 页；临时文件最多保留 14 天、最近 100 批。</Typography.Text>
         <Space><Button type="primary" onClick={upload} loading={uploading}>上传并建立批次</Button><Button onClick={() => void reload()}>刷新</Button></Space>
         <Space wrap><Typography.Text>操作口令</Typography.Text><Input.Password aria-label="模型任务操作口令" value={operatorToken} onChange={(event) => setOperatorToken(event.target.value)} autoComplete="off" style={{ width: 220 }} /><Typography.Text>单批估算费用停机阈值（元）</Typography.Text><InputNumber min={0.01} max={s2Config?.max_budget_cny || 20} step={0.5} value={budget} onChange={setBudget} />
           <Typography.Text type="secondary">{s2Config?.ready ? `已配置 ${s2Config.model}；每段主体 ${s2Config.pages_per_unit} 页，向后重叠 ${s2Config.overlap_pages} 页` : '百炼尚未在服务端启用；仍可上传与校验'}</Typography.Text></Space>
@@ -2094,7 +2215,7 @@ export function QuestionImportPage() {
              {skippableS2Page(batch) !== null && <Button danger disabled={loading} onClick={() => confirmSkipS2Page(batch, skippableS2Page(batch)!)}>跳过第 {skippableS2Page(batch)} 页并继续</Button>}
              {['review_pending', 'failed', 'cancelled'].includes(batch.status) && !!batch.imported_count && (batch.status === 'cancelled' || !!batch.remaining_count) && <Button disabled={loading} onClick={() => confirmEndPartial(batch)}>{batch.status === 'cancelled' ? batch.remaining_count ? '改为已结束（部分入库）' : '标记为已完成' : '结束（部分入库）'}</Button>}
              {!['cancelled', 'completed', 'completed_with_unassigned', 'ended_partial'].includes(batch.status) && !batch.imported_count && <Button disabled={loading} onClick={() => confirmCancel(batch)}>取消</Button>}
-             {((batch.status === 'cancelled' && !batch.imported_count) || ['completed', 'completed_with_unassigned'].includes(batch.status)) && <Button danger disabled={loading} onClick={() => confirmDeleteBatch(batch)}>永久删除</Button>}
+             {((batch.status === 'cancelled' && !batch.imported_count) || ['completed', 'completed_with_unassigned', 'ended_partial'].includes(batch.status)) && <Button danger disabled={loading} onClick={() => confirmDeleteBatch(batch)}>永久删除</Button>}
            </Space> },
         ]} />
     </Card>

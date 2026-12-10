@@ -14,7 +14,8 @@ from app.main import app
 from app.models import Question, QuestionImportBatch, QuestionImportCatalogCheck, QuestionImportCatalogMatch, QuestionImportItem
 from app.models import QuestionImportAuditEvent
 from app.schemas.question_import_s5 import (
-    S5AnswerClaimRequest, S5AnswerDraftRequest, S5AnswerSourceRequest, S5BulkDecisionRequest, S5BulkRevokeRequest,
+    S5AnswerClaimRequest, S5AnswerDraftRequest, S5AnswerSourceRequest, S5AnswerStructureRequest,
+    S5BulkDecisionRequest, S5BulkRevokeRequest,
     S5IssueDecisionRequest, S5ItemDecisionRequest,
     S5PreflightRequest, S5PreflightSelection,
 )
@@ -33,7 +34,7 @@ from app.services.question_import_s4_review import (
 from app.services.question_import_s5_preflight import import_review_summary, preflight_import
 from app.services.question_import_s5_review import (
     _signature, claim_source_answer, confirm_answer_source, decide_issue, decide_item, decide_items_bulk,
-    read_item_reviews, revoke_bulk_decision, save_answer_draft,
+    read_answer_structure, read_item_reviews, revoke_bulk_decision, save_answer_draft, save_answer_structure,
 )
 
 
@@ -160,6 +161,73 @@ def test_answer_draft_http_can_be_read_back_from_candidate_list(db):
         candidates = client.get(f"/api/v1/question-imports/{batch.id}/items")
         assert candidates.status_code == 200, candidates.text
         assert candidates.json()[0]["payload"]["answer_review_draft"][0]["answer"] == "A"
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+def test_teacher_structure_confirmation_controls_preflight_and_stales_with_text(db):
+    batch, item, check = _case(db)
+    item.payload = {**item.payload,
+                    "content": {"question_text": "先填____，再填____。", "options": [], "asset_ids": []},
+                    "tags": {**item.payload["tags"], "question_type": "fill_blank"},
+                    "selected_answer_id": "a1", "answer_match_status": "matched",
+                    "answers": [{"answer_id": "a1", "text": "甲；乙", "teacher_confirmed": False}]}
+    db.flush()
+    check.candidate_signature = _candidate_signature(db, batch.id, item)
+    db.flush()
+    request = _request(item, route="direct_pool", answer_review_items=[
+        {"item_id": "a", "subquestion_no": 1, "blank_no": 1, "answer": "甲", "answer_match_type": "exact"},
+        {"item_id": "b", "subquestion_no": 2, "blank_no": 1, "answer": "乙", "answer_match_type": "exact"}])
+    assert "ANSWER_REVIEW_INVALID" in _codes(preflight_import(db, batch.id, request))
+
+
+    signature_before = _signature(item, None)
+    coordinates = [{"subquestion_no": 1, "blank_no": 1}, {"subquestion_no": 2, "blank_no": 1}]
+    save_answer_structure(db, batch.id, item.id, S5AnswerStructureRequest(
+        expected_revision=1, coordinates=coordinates))
+    assert item.revision == 1 and _signature(item, None) != signature_before
+    assert preflight_import(db, batch.id, request)["items"][0]["batch_eligible"] is True
+    item.payload = {**item.payload, "content": {**item.payload["content"],
+                    "question_text": "先填写____，再填____。"}}
+    db.flush()
+    assert read_answer_structure(db, batch.id, item.id)["confirmation_stale"] is True
+    assert "ANSWER_REVIEW_INVALID" in _codes(preflight_import(db, batch.id, request))
+    save_answer_structure(db, batch.id, item.id, S5AnswerStructureRequest(
+        expected_revision=1, coordinates=coordinates))
+    assert "ANSWER_REVIEW_INVALID" not in _codes(preflight_import(db, batch.id, request))
+    save_answer_structure(db, batch.id, item.id, S5AnswerStructureRequest(
+        expected_revision=1, coordinates=None))
+    assert read_answer_structure(db, batch.id, item.id)["source"] == "automatic"
+    assert "ANSWER_REVIEW_INVALID" in _codes(preflight_import(db, batch.id, request))
+    save_answer_structure(db, batch.id, item.id, S5AnswerStructureRequest(
+        expected_revision=1, coordinates=coordinates))
+    check.candidate_signature = _candidate_signature(db, batch.id, item)
+    db.flush()
+    decide_item(db, batch.id, item.id, S5ItemDecisionRequest(
+        expected_revision=1, decision="approved", route="direct_pool",
+        answer_review_items=request.items[0].answer_review_items))
+    assert read_item_reviews(db, batch.id)["items"][0]["valid"] is True
+    with pytest.raises(ImportProblem) as error:
+        save_answer_structure(db, batch.id, item.id, S5AnswerStructureRequest(
+            expected_revision=item.revision, coordinates=None))
+    assert error.value.code == "ALREADY_DECIDED"
+
+
+def test_answer_structure_http_rejects_duplicate_coordinates(db):
+    batch, item, _ = _case(db)
+    path = f"/api/v1/question-imports/{batch.id}/s5/items/{item.id}/answer-structure"
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        client = TestClient(app)
+        duplicate = client.post(path, json={"expected_revision": 1, "coordinates": [
+            {"subquestion_no": 1, "blank_no": 1},
+            {"subquestion_no": 1, "blank_no": 1}]})
+        assert duplicate.status_code == 422
+        saved = client.post(path, json={"expected_revision": 1, "coordinates": [
+            {"subquestion_no": 1, "blank_no": 1},
+            {"subquestion_no": 2, "blank_no": 1}]})
+        assert saved.status_code == 200, saved.text
+        assert client.get(path).json()["source"] == "teacher_confirmed"
     finally:
         app.dependency_overrides.pop(get_db, None)
 

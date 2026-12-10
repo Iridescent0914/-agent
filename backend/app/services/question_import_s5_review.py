@@ -16,17 +16,19 @@ from app.models import (
     QuestionImportCatalogMatch, QuestionImportItem,
 )
 from app.schemas.question_import_s5 import (
-    S5AnswerClaimRequest, S5AnswerDraftRequest, S5AnswerSourceRequest, S5BulkDecisionRequest, S5BulkRevokeRequest,
+    S5AnswerClaimRequest, S5AnswerDraftRequest, S5AnswerSourceRequest, S5AnswerStructureRequest,
+    S5BulkDecisionRequest, S5BulkRevokeRequest,
     S5IssueDecisionRequest, S5ItemDecisionRequest,
     S5PreflightSelection,
 )
 from app.services.question_import import (
-    ImportProblem, OWNER_SCOPE, active_candidate, require_unexpired_import_batch,
+    ImportProblem, OWNER_SCOPE, active_candidate, get_batch, require_unexpired_import_batch,
     require_unskipped_candidate,
 )
 from app.services.question_import_s3 import linked_source_answer_item, source_answer_identity
 from app.services.question_import_s3_review import list_review_issues
 from app.services.question_import_s5_preflight import _context, _evaluate
+from app.services.question_import_answer_structure import _content_signature, answer_structure
 from app.services.question_review import prepare_pool_review
 
 
@@ -59,6 +61,10 @@ def _signature(item: QuestionImportItem, review: dict[str, Any] | None, *, legac
         "selected_answer": selected, "answer_match_status": payload.get("answer_match_status"),
         "s4": s4,
     }
+    if payload.get("answer_structure_confirmation"):
+        structure = answer_structure(payload)
+        if structure["source"] == "teacher_confirmed":
+            raw["answer_structure"] = structure["effective"]
     return hashlib.sha256(json.dumps(raw, sort_keys=True, ensure_ascii=False,
                                      default=str).encode("utf-8")).hexdigest()
 
@@ -128,6 +134,44 @@ def save_answer_draft(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
     payload["answer_review_draft"] = [unit.model_dump(mode="json") for unit in request.units]
     payload["answer_review_draft_revision"] = item.revision
     item.payload = payload
+    db.flush()
+    return item
+
+
+def read_answer_structure(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
+                          *, grouped_answer: bool | None = None) -> dict[str, Any]:
+    get_batch(db, batch_id)
+    item = db.scalar(select(QuestionImportItem).where(
+        QuestionImportItem.batch_id == batch_id, QuestionImportItem.id == item_id,
+    ))
+    if item is None or not active_candidate(item) or item.is_fake:
+        raise ImportProblem("NOT_FOUND", "真实候选题不存在", 404)
+    return answer_structure(item.payload or {}, grouped_answer=grouped_answer)
+
+
+def save_answer_structure(db: Session, batch_id: uuid.UUID, item_id: uuid.UUID,
+                          request: S5AnswerStructureRequest) -> QuestionImportItem:
+    item = _locked_batch_item(db, batch_id, item_id, request.expected_revision)
+    if (item.payload or {}).get("teacher_decision", "pending") != "pending":
+        raise ImportProblem("ALREADY_DECIDED", "请先撤销入库审核决定，再调整题目结构", 409)
+    payload = dict(item.payload or {})
+    if request.coordinates is None:
+        payload.pop("answer_structure_confirmation", None)
+    else:
+        if len(request.coordinates) == 1 and (request.coordinates[0].subquestion_no,
+                                               request.coordinates[0].blank_no) != (1, 1):
+            raise ImportProblem("ANSWER_STRUCTURE_INVALID", "只有一个答案位置时编号应为小题 1、空 1", 422)
+        payload["answer_structure_confirmation"] = {
+            "content_signature": _content_signature(payload),
+            "coordinates": [row.model_dump(mode="json") for row in request.coordinates],
+            "confirmed_at": datetime.now(timezone.utc).isoformat(),
+        }
+    item.payload = payload
+    _event(db, batch_id=batch_id, item_id=item_id, kind="answer_structure",
+           decision="confirmed" if request.coordinates is not None else "reset",
+           revision=item.revision, signature=_content_signature(payload),
+           detail={"coordinates": [row.model_dump(mode="json") for row in request.coordinates]
+                   if request.coordinates is not None else None})
     db.flush()
     return item
 

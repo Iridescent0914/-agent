@@ -161,16 +161,25 @@ def test_delete_batch_rejects_non_cancelled_status(db, tmp_path, monkeypatch):
                for route in router.routes if isinstance(route, APIRoute))
 
 
-@pytest.mark.parametrize("status", ["completed", "completed_with_unassigned"])
-def test_delete_completed_batch_removes_staging_record(db, tmp_path, monkeypatch, status):
+@pytest.mark.parametrize("status", ["completed", "completed_with_unassigned", "ended_partial"])
+def test_delete_finished_batch_removes_staging_record(db, tmp_path, monkeypatch, status):
     monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
     batch = create_batch(db, source_mode="questions_only", files=[
         ("questions", "questions.pdf", _pdf())])
     batch.status = status
+    item = add_candidate(db, batch, {
+        "source": {"file_id": batch.files[0]["file_id"], "page_start": 1,
+                   "page_end": 1, "original_number": "1"},
+        "content": {"question_text": "计算 1+1", "options": []},
+        "answers": [], "tags": {},
+    })
+    item_id = item.id
     folder = get_settings().question_import_dir / str(batch.id)
 
     delete_terminal_batch(db, batch.id)
     db.commit()
+    db.expire_all()
 
     assert db.get(QuestionImportBatch, batch.id) is None
+    assert db.get(QuestionImportItem, item_id) is None
     assert not folder.exists()

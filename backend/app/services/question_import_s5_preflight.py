@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.models import ExamPoint, QuestionImportItem
 from app.schemas.question_import_s5 import S5PreflightRequest, S5PreflightSelection
 from app.services.answer_units import _BLANK_RE, _expected_coordinates, _prefix_subquestion_markers
+from app.services.question_import_answer_structure import answer_structure
 from app.services.knowledge_catalog import CATALOG_PATH
 from app.services.profile_evidence import PROFILE_QUESTION_TYPES
 from app.services.question_import import active_candidate, get_batch, import_batch_expired
@@ -190,15 +191,21 @@ def _answer_issues(selection: S5PreflightSelection, item: QuestionImportItem,
                 question_type == "choice" and isinstance(source_answer_text, str)
                 and len(_prefix_subquestion_markers(source_answer_text)) > 1
             )
-            expected = _expected_coordinates(
-                question_type, question_text,
-                grouped_answer=len(review_items) > 1 or source_has_subanswers,
-            )
-            if len(expected) > 1:
-                actual = [(row.subquestion_no, row.blank_no) for row in review_items]
+            structure = answer_structure(payload, grouped_answer=len(review_items) > 1 or source_has_subanswers)
+            expected = [(row["subquestion_no"], row["blank_no"])
+                        for row in structure["effective"]]
+            if structure["source"] == "automatic":
+                expected = _expected_coordinates(
+                    question_type, question_text,
+                    grouped_answer=len(review_items) > 1 or source_has_subanswers,
+                )
+            actual = [(row.subquestion_no, row.blank_no) for row in review_items]
+            if structure["source"] == "teacher_confirmed" and len(expected) == 1:
+                expected = [(None, None)]
+            if len(expected) > 1 or structure["source"] == "teacher_confirmed":
                 if len(review_items) != len(expected) or set(actual) != set(expected):
                     raise QuestionReviewValidation("答案项与题干中识别到的小题或空位不一致；请核对编号，或选择仅题目入库")
-            elif len(review_items) > 1:
+            elif len(review_items) > 1 and structure["source"] == "automatic":
                 if question_type == "fill_blank" and _BLANK_RE.search(question_text):
                     raise QuestionReviewValidation("答案项数量与题干中的空位数量不一致；请按每个空位分别填写")
                 coordinates = {(row.subquestion_no, row.blank_no) for row in review_items}
@@ -273,6 +280,9 @@ def _evaluate(ctx: dict[str, Any], selection: S5PreflightSelection) -> dict[str,
         "blockers": blockers, "warnings": warnings,
         "teacher_decision": (item.payload or {}).get("teacher_decision", "pending") if item else None,
         "confirmation_pending": True,
+        "answer_structure": answer_structure(item.payload or {}, grouped_answer=
+            True if selection.answer_review_items and len(selection.answer_review_items) > 1 else None)
+            if item and selection.route == "direct_pool" else None,
     }
 
 

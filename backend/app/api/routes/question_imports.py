@@ -12,7 +12,8 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import Question, QuestionImportBatch, QuestionImportItem
 from app.schemas.question_import_s5 import (
-    S5AnswerClaimRequest, S5AnswerDraftRequest, S5AnswerSourceRequest, S5IssueDecisionRequest,
+    S5AnswerClaimRequest, S5AnswerDraftRequest, S5AnswerSourceRequest, S5AnswerStructureRequest,
+    S5IssueDecisionRequest,
     S5BulkDecisionRequest, S5BulkRevokeRequest, S5ItemDecisionRequest, S5PreflightRequest,
 )
 from app.schemas.question_import_s6 import S6CommitRequest, S6PreflightRequest
@@ -42,7 +43,7 @@ from app.services.question_import_figure_review import set_figure_text_confirmat
 from app.services.question_import_s5_preflight import import_review_summary, preflight_import
 from app.services.question_import_s5_review import (
     claim_source_answer, confirm_answer_source, decide_issue, decide_item, decide_items_bulk,
-    read_item_reviews, revoke_bulk_decision, save_answer_draft,
+    read_answer_structure, read_item_reviews, revoke_bulk_decision, save_answer_draft, save_answer_structure,
 )
 from app.services.question_import_s6_preflight import preflight_commit
 from app.services.question_import_s6_commit import (
@@ -358,6 +359,20 @@ def read_s5_reviews(batch_id: UUID, db: Session = Depends(get_db)):
 def save_s5_answer_draft(batch_id: UUID, item_id: UUID, request: S5AnswerDraftRequest,
                          db: Session = Depends(get_db)):
     result = save_answer_draft(db, batch_id, item_id, request)
+    db.commit()
+    return result
+
+
+@router.get("/{batch_id}/s5/items/{item_id}/answer-structure")
+def read_s5_answer_structure(batch_id: UUID, item_id: UUID,
+                             grouped_answer: bool | None = Query(None), db: Session = Depends(get_db)):
+    return read_answer_structure(db, batch_id, item_id, grouped_answer=grouped_answer)
+
+
+@router.post("/{batch_id}/s5/items/{item_id}/answer-structure", response_model=CandidateOut)
+def save_s5_answer_structure(batch_id: UUID, item_id: UUID, request: S5AnswerStructureRequest,
+                             db: Session = Depends(get_db)):
+    result = save_answer_structure(db, batch_id, item_id, request)
     db.commit()
     return result
 

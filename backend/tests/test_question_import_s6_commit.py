@@ -117,12 +117,14 @@ def test_library_commit_creates_formal_question_and_replays_once(db):
     assert error.value.code == "OPERATION_CONFLICT"
 
 
-def test_delete_completed_batch_preserves_formal_question(db):
+@pytest.mark.parametrize("status", ["completed", "ended_partial"])
+def test_delete_finished_batch_preserves_formal_question(db, status):
     batch, item, _ = _case(db)
     approval = _approve(db, batch, item)
     result = commit_import(db, batch.id, _request([(item, approval)]))
     question_id = uuid.UUID(result["items"][0]["question_id"])
     source_file = db.get(Question, question_id).source_file
+    batch.status = status
     db.commit()
 
     delete_terminal_batch(db, batch.id)
