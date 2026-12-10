@@ -147,6 +147,8 @@ class ImportTeacher(TimestampMixin, Base):
     password_hash: Mapped[str] = mapped_column(String(200), nullable=False)
     is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    auth_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    password_reset_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 class ImportTeacherSession(TimestampMixin, Base):
@@ -159,6 +161,7 @@ class ImportTeacherSession(TimestampMixin, Base):
     # This public identifier coordinates tabs; only the hashed cookie authenticates.
     session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), default=uuid.uuid4, nullable=False)
     last_activity_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    auth_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
 
 

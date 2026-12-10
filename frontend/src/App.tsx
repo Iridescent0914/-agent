@@ -6,6 +6,7 @@ import { TeachingAccess, TeachingAccessProvider, useTeachingAccess } from './com
 import { AuthPage } from './pages/AuthPage'
 import { AdministratorAccess } from './components/AdministratorAccess'
 import { accountHome } from './utils/authNavigation'
+import { PasswordPage } from './pages/PasswordPage'
 
 const ClassAnalyticsPage = lazy(() => import('./pages/ClassAnalyticsPage').then((module) => ({ default: module.ClassAnalyticsPage })))
 const AssignmentCreatePage = lazy(() => import('./pages/AssignmentCreatePage').then((module) => ({ default: module.AssignmentCreatePage })))
@@ -40,8 +41,10 @@ export default function App() {
         <Routes>
           <Route path="/login" element={<AuthPage />} />
           <Route path="/register" element={<AuthPage registering />} />
+          <Route path="/reset-password" element={<PasswordPage recovery />} />
           <Route element={<TeachingAccess><AppShell><Outlet /></AppShell></TeachingAccess>}>
           <Route path="/" element={<AccountHome />} />
+          <Route path="/account/security" element={<PasswordPage />} />
           <Route path="/questions" element={<QuestionListPage />} />
           <Route path="/question-imports" element={<ImportAccessPage />} />
           <Route path="/questions/:questionId" element={<QuestionDetailPage />} />

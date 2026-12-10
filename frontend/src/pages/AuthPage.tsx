@@ -35,6 +35,7 @@ export function AuthPage({ registering = false }: { registering?: boolean }) {
         <Button type="primary" htmlType="submit" aria-label="登录" loading={submitting} disabled={submitting} block>登录</Button>
       </Form>
       <Link to={`/register?returnTo=${encodeURIComponent(returnToForAccount(returnTo, false))}`}>注册教师账号</Link>
+      <Typography.Paragraph style={{ marginTop: 12 }}><Link to="/reset-password">忘记密码？使用管理员提供的重置码</Link></Typography.Paragraph>
     </>}
   </Card></main>
 }

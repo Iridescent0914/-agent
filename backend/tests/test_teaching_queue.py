@@ -250,3 +250,27 @@ def test_lifespan_configures_reserved_teaching_execution_capacity(monkeypatch):
             name = await asyncio.get_running_loop().run_in_executor(executors[0], lambda: current_thread().name)
             assert name.startswith("teaching")
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("lane", ["identity", "page", "text"])
+@pytest.mark.parametrize("flag", ["disabled", "password_reset"])
+def test_inactive_accounts_pause_claims_and_reenable_resumes_pending_work(parallel, lane, flag):
+    owners, _ = enqueue(parallel, 2, lane)
+    paused = next(iter(owners.values()))
+    worker = {"identity": answer_upload_worker, "page": vision_page_worker, "text": assessment_worker}[lane]
+    with parallel.begin() as db:
+        teacher = db.get(ImportTeacher, paused)
+        if flag == "disabled": teacher.is_active = False
+        else: teacher.password_reset_required = True
+    claims = [worker.claim_one(parallel), worker.claim_one(parallel)]
+    assert all(claims)
+    assert worker.claim_one(parallel) is None  # The other teacher has reached its personal limit.
+    model = {"identity": AnswerUploadImage, "page": VisionPageTask, "text": AssessmentTask}[lane]
+    with parallel() as db:
+        running = list(db.scalars(select(model).where(model.status == "running")))
+        assert len(running) == 2
+        assert all(owners[row.request_payload["request_id"]] != paused for row in running)
+    with parallel.begin() as db:
+        teacher = db.get(ImportTeacher, paused)
+        teacher.is_active, teacher.password_reset_required = True, False
+    assert worker.claim_one(parallel) is not None

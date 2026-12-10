@@ -4,6 +4,7 @@ const protectedPaths = [
   '/',
   '/admin/invitations',
   '/admin/overview',
+  '/account/security',
   '/analytics', '/questions', '/questions/:questionId', '/question-imports', '/knowledge-exam-tree',
   '/students', '/students/:studentId', '/classes', '/assignments', '/assignments/new',
   '/assignments/weekly-summary/new', '/assignments/:assignmentId', '/assignments/:assignmentId/answer-uploads',

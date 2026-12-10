@@ -47,6 +47,7 @@ class FakeImportProvider:
 
 
 def claim_one(db: Session, *, now: datetime | None = None) -> tuple[uuid.UUID, uuid.UUID] | None:
+    from app.services.account_tasks import active_owner
     current = now or datetime.now(timezone.utc)
     exhausted = db.scalar(select(QuestionImportBatch).where(
         QuestionImportBatch.owner_scope == OWNER_SCOPE,
@@ -63,6 +64,7 @@ def claim_one(db: Session, *, now: datetime | None = None) -> tuple[uuid.UUID, u
         exhausted.worker_token = None
         exhausted.lease_until = None
     row = db.scalar(select(QuestionImportBatch).where(
+        active_owner(QuestionImportBatch.teacher_id),
         QuestionImportBatch.owner_scope == OWNER_SCOPE,
         QuestionImportBatch.files_purged_at.is_(None),
         QuestionImportBatch.expires_at > current,

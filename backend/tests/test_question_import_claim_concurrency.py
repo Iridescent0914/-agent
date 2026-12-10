@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import delete
 
 from app.core.database import SessionLocal, engine
-from app.models import QuestionImportBatch
+from app.models import ImportTeacher, QuestionImportBatch
 from app.services.question_import import OWNER_SCOPE
 from app.services.question_import_worker import claim_one
 from app.services.question_import_claim import iter_locked_batches
@@ -77,3 +77,28 @@ def test_parallel_workers_claim_distinct_batches(status, stage, claim):
         with SessionLocal() as db:
             db.execute(delete(QuestionImportBatch).where(QuestionImportBatch.id.in_(ids)))
             db.commit()
+
+
+@pytest.mark.parametrize("status,stage,claim", [
+    ("uploaded", "files_saved", claim_one),
+    ("uploaded", "s2_queued", claim_s2),
+    ("review_pending", "s2_completed", claim_s3_batch),
+])
+@pytest.mark.parametrize("reset", [False, True])
+def test_disabled_or_recovering_owner_is_not_claimed_until_restored(status, stage, claim, reset):
+    assert engine.url.database.endswith("_test")
+    with SessionLocal() as db:
+        teacher = ImportTeacher(username="paused_" + uuid4().hex[:16], password_hash="unused",
+            is_active=reset, is_admin=False, password_reset_required=reset)
+        db.add(teacher); db.flush()
+        batch = QuestionImportBatch(owner_scope=OWNER_SCOPE, teacher_id=teacher.id,
+            request_fingerprint=str(uuid4()), catalog_snapshot_sha256="0" * 64,
+            source_mode="questions_only", status=status, stage=stage,
+            files=[], checkpoint={}, expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+        db.add(batch); db.flush()
+        assert claim(db) is None
+        teacher.is_active, teacher.password_reset_required = True, False
+        db.flush()
+        claimed = claim(db)
+        assert claimed is not None and claimed[0] == batch.id
+        db.rollback()

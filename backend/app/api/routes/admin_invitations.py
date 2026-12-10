@@ -22,6 +22,7 @@ def administrator(request: Request, db: Session = Depends(get_db)) -> ImportTeac
     teacher = current_teacher(db, request)
     if not teacher.is_admin:
         raise HTTPException(403, "此操作需要管理员权限")
+    request.state.admin_teacher = teacher
     return teacher
 
 

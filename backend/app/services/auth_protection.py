@@ -48,12 +48,13 @@ def reserve_attempt(request: Request, username: str, action: str) -> AuthTicket 
     # Never read a caller-supplied X-Forwarded-For here. Proxy trust belongs to deployment.
     source = digest("source:" + (request.client.host if request.client else "unknown"))
     subject = digest("username:" + username.strip().lower())
-    window = settings.auth_login_window_seconds if action == "login" else settings.auth_registration_window_seconds
+    credential_action = action in {"login", "admin_action", "password_change", "password_reset"}
+    window = settings.auth_login_window_seconds if credential_action else settings.auth_registration_window_seconds
     start = datetime.fromtimestamp(math.floor(now.timestamp() / window) * window, timezone.utc)
     source_key = digest(f"{action}:source:{source}:{start.isoformat()}")
-    pair_key = digest(f"{action}:pair:{source}:{subject}:{start.isoformat()}") if action == "login" else None
+    pair_key = digest(f"{action}:pair:{source}:{subject}:{start.isoformat()}") if credential_action else None
     ticket = AuthTicket(action, subject, source, pair_key)
-    limits = [(source_key, settings.auth_login_source_limit if action == "login" else settings.auth_registration_source_limit)]
+    limits = [(source_key, settings.auth_login_source_limit if credential_action else settings.auth_registration_source_limit)]
     if pair_key:
         limits.append((pair_key, settings.auth_login_pair_limit))
     blocked = False

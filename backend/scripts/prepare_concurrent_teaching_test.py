@@ -60,6 +60,9 @@ def main() -> None:
         for index, (username, class_name) in enumerate(zip(USERNAMES, CLASS_NAMES), start=1):
             client = httpx.Client(base_url=args.api_base_url.rstrip("/") + "/", timeout=60)
             clients.append(client)
+            bootstrap = client.get("auth/me")
+            if bootstrap.headers.get("X-CSRF-Token"):
+                client.headers["X-CSRF-Token"] = bootstrap.headers["X-CSRF-Token"]
             payload = {"username": username, "password": account_settings[username]["password"]}
             response = client.post("teaching-auth/login", json=payload)
             if response.status_code == 401:
@@ -67,6 +70,8 @@ def main() -> None:
                 teacher = checked(response, 201)
             else:
                 teacher = checked(response)
+            if response.headers.get("X-CSRF-Token"):
+                client.headers["X-CSRF-Token"] = response.headers["X-CSRF-Token"]
             if teacher["is_admin"]:
                 raise RuntimeError("Concurrency test accounts must be ordinary teachers")
             classes = checked(client.get("classes"))

@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
+from app.core.config import get_settings, stage6_runtime_enabled
 from app.models import (
     AssessmentCall, AssessmentInput, AssessmentTask, Attempt, ModelQualityFeedback,
     ModelQualityFeedbackRevision, PaperInstance, PaperInstanceItem, Question,
@@ -41,7 +41,7 @@ def now():
 
 
 def enabled():
-    if not get_settings().stage6_enabled or get_settings().app_env not in {"development", "test"}:
+    if not stage6_runtime_enabled():
         raise AssessmentProblem("MODEL_DISABLED", "阶段六内部建议功能尚未启用", 403)
 
 

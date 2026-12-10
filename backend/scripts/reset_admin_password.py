@@ -40,6 +40,11 @@ def reset_existing_admin_password(
         raise ValueError("目标必须是已启用的管理员；本命令不会授予权限或激活账号")
     encoded = hash_password(password)
     teacher.password_hash = encoded
+    teacher.password_reset_required = False
+    teacher.auth_version += 1
+    from app.services.business_audit import record
+    record(db, teacher, "administrator_cli_password_reset", "teacher", teacher.id,
+           reason="维护人员通过本机命令重置管理员密码")
     removed = db.execute(delete(ImportTeacherSession).where(
         ImportTeacherSession.teacher_id == teacher.id,
     ))
@@ -85,7 +90,12 @@ def _verify_login(base_url: str, username: str, password: str, expected_id: UUID
         raise ValueError("登录验证只允许本机服务地址")
     with httpx.Client(base_url=base_url.rstrip("/") + "/", timeout=15) as client:
         try:
+            bootstrap = client.get("auth/me")
+            if bootstrap.headers.get("X-CSRF-Token"):
+                client.headers["X-CSRF-Token"] = bootstrap.headers["X-CSRF-Token"]
             response = client.post("auth/login", json={"username": username, "password": password})
+            if response.headers.get("X-CSRF-Token"):
+                client.headers["X-CSRF-Token"] = response.headers["X-CSRF-Token"]
             if response.status_code != 200 or response.json().get("id") != str(expected_id):
                 raise ValueError("密码已修改，但 HTTP 登录验证未通过")
             for path in ("auth/me", "teaching-auth/me", "import-auth/me"):

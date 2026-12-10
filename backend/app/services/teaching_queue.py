@@ -9,6 +9,7 @@ from datetime import timedelta
 from sqlalchemy import and_, case, func, literal, or_, select, union_all
 
 from app.core.config import get_settings
+from app.services.account_tasks import active_owner
 from app.models import (
     AnswerCardArtifact, AnswerIdentityCall, AnswerPageCollection, AnswerUploadBatch,
     AnswerUploadImage, AssessmentCall, AssessmentInput, AssessmentTask, Assignment,
@@ -76,7 +77,8 @@ def next_candidate(db, lane, current):
     eligible = or_(task.c.status == "queued", and_(task.c.status == "running", task.c.lease_until <= current))
     query = select(task.c.id.label("task_id"), Assignment.__table__.c.teacher_id.label("owner_id"),
         task.c.created_at.label("created_at"),
-        (task.c.file_index if lane == "identity" else literal(0)).label("sequence")).select_from(parents).where(eligible)
+        (task.c.file_index if lane == "identity" else literal(0)).label("sequence")).select_from(parents).where(
+            eligible, active_owner(Assignment.__table__.c.teacher_id))
     if lane == "identity":
         query = query.where(AnswerUploadBatch.__table__.c.status.in_(["queued", "running"]))
     candidates = query.subquery()

@@ -39,10 +39,15 @@ def main() -> None:
             db.flush()
         else:
             teacher.password_hash = hash_password(password)
+            teacher.password_reset_required = False
+            teacher.auth_version += 1
             teacher.is_active = True
             if args.admin:
                 teacher.is_admin = True
             db.execute(delete(ImportTeacherSession).where(ImportTeacherSession.teacher_id == teacher.id))
+        from app.services.business_audit import record
+        record(db, teacher, "account_cli_create_or_reset", "teacher", teacher.id,
+               reason="维护人员通过本机命令创建或重置账号")
         fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(f"username={username}\npassword={password}\n")

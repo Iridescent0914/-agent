@@ -14,7 +14,7 @@ from app.main import app
 from app.models import (
     AnswerTranscription, AnswerUploadBatch, AnswerUploadImage, AssessmentTask, Assignment,
     AssignmentGradingJob, AssignmentGradingRun, Attempt, AttemptRevision,
-    StudentMastery, Submission, VisionPageCall, VisionPageTask,
+    StudentMastery, Submission, VisionPageCall, VisionPageTask, BusinessAuditEvent,
 )
 from app.schemas.answer_pages import CreatePageCollection
 from app.schemas.assignment_grading import AssignmentGradingAction, StartAssignmentGrading
@@ -150,6 +150,9 @@ def test_one_action_runs_extraction_grading_and_profiles_without_teacher_confirm
         .where(AttemptRevision.attempt_id == attempt.id)))
     mastery = db.scalar(select(StudentMastery).where(StudentMastery.student_id == paper.student_id))
     assert mastery.attempt_count == mastery.correct_count == 1
+    events = list(db.scalars(select(BusinessAuditEvent).where(BusinessAuditEvent.object_id == paper.id,
+        BusinessAuditEvent.action == "grading_job_completed")))
+    assert len(events) == 1
     before = protected_counts(db)
     assert service.start(db, paper.assignment_id, request)["id"] == str(run_id)
     tick(real_context)

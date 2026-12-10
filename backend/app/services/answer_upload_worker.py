@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import and_, exists, or_, select
 
-from app.core.config import get_settings
+from app.core.config import get_settings, stage6_runtime_enabled
 from app.services import answer_image_policy as image_policy
 from app.core.database import SessionLocal
 from app.services.teaching_queue import next_candidate
@@ -66,7 +66,7 @@ def finalize_ready(session_factory=SessionLocal):
 
 def claim_one(session_factory=SessionLocal):
     settings = get_settings()
-    if not settings.stage6_enabled or settings.app_env not in {"development", "test"}:
+    if not stage6_runtime_enabled(settings):
         return None
     try:
         config = service.configuration()
@@ -180,7 +180,7 @@ def finish(claim, raw, parsed, error, session_factory=SessionLocal, *, usage=Non
 
 def process_one(session_factory=SessionLocal, adapter=None):
     settings = get_settings()
-    if not settings.stage6_enabled or settings.app_env not in {"development", "test"}:
+    if not stage6_runtime_enabled(settings):
         return False
     if finalize_ready(session_factory):
         return True

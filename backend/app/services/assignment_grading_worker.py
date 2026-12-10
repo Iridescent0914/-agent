@@ -3,21 +3,24 @@ from datetime import timedelta
 
 from sqlalchemy import select
 
-from app.core.config import get_settings
+from app.core.config import get_settings, stage6_runtime_enabled
 from app.core.database import SessionLocal
-from app.models import AssignmentGradingJob, AssignmentGradingRun
+from app.models import AssignmentGradingJob, AssignmentGradingRun, Assignment
+from app.services.account_tasks import active_owner
 from app.services import assignment_grading as service
 from app.services.assessment import AssessmentProblem, now
 
 
 def process_one(session_factory=SessionLocal):
-    if not get_settings().stage6_enabled or get_settings().app_env not in {"development", "test"}:
+    if not stage6_runtime_enabled():
         return False
     run_id = None
     with session_factory.begin() as db:
         job = db.scalar(select(AssignmentGradingJob).join(AssignmentGradingRun,
             AssignmentGradingRun.id == AssignmentGradingJob.run_id)
+            .join(Assignment, Assignment.id == AssignmentGradingRun.assignment_id)
             .where(AssignmentGradingJob.status.in_(service.ACTIVE), AssignmentGradingJob.next_poll_at <= now(),
+                   active_owner(Assignment.teacher_id),
                    AssignmentGradingRun.status.in_(["queued", "running"]))
             .order_by(AssignmentGradingJob.next_poll_at, AssignmentGradingJob.created_at, AssignmentGradingJob.id)
             .with_for_update(skip_locked=True, of=AssignmentGradingJob).limit(1))

@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     )
     cors_origins: str = "http://localhost:5173"
     teaching_auth_enabled: bool = True
+    auth_csrf_enabled: bool = True
+    stage6_production_enabled: bool = False
     auth_idle_timeout_seconds: int = Field(default=900, ge=60, le=86400)
     auth_session_lifetime_seconds: int = Field(default=28800, ge=300, le=604800)
     auth_idle_warning_seconds: int = Field(default=60, ge=1, le=300)
@@ -159,3 +161,9 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def stage6_runtime_enabled(settings=None):
+    settings = settings or get_settings()
+    return settings.stage6_enabled and (settings.app_env in {"development", "test"}
+        or settings.app_env == "production" and settings.stage6_production_enabled)

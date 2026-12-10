@@ -5,6 +5,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from typing import Callable
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -34,6 +35,7 @@ from app.services.answer_upload_worker import process_one as process_answer_uplo
 from app.services.assignment_grading_worker import process_one as process_assignment_grading
 from app.services.import_teacher_auth import ensure_auth_configuration
 from app.services.protected_assets import LegacyAssetRedirect, ProtectedStaticFiles
+from app.services.csrf import CSRFMiddleware, AuditFailureMiddleware
 
 
 settings = get_settings()
@@ -53,6 +55,22 @@ def validate_startup_security() -> None:
         raise RuntimeError(f"Production requires secure authentication configuration: {exc.detail}") from exc
     if settings.app_env not in {"development", "test"} and not settings.question_import_secure_cookies:
         raise RuntimeError("Production requires secure session cookies")
+    if settings.app_env not in {"development", "test"}:
+        if not settings.cors_origin_list:
+            raise RuntimeError("Production requires explicit HTTPS origins")
+        for origin in settings.cors_origin_list:
+            parsed = urlsplit(origin)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+                or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment or "*" in origin):
+                raise RuntimeError("Production requires explicit HTTPS origins without paths or credentials")
+        if settings.stage6_production_enabled:
+            from app.services.vision_bailian import configuration as vision_configuration
+            from app.services.equivalence_bailian import configuration as text_configuration
+            try:
+                if vision_configuration()["provider"] != "bailian" or text_configuration()["provider"] != "bailian":
+                    raise ValueError()
+            except ValueError:
+                raise RuntimeError("Production model processing requires configured real providers") from None
 
 
 async def _maintenance_loop(stop: asyncio.Event) -> None:
@@ -196,12 +214,15 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+app.add_middleware(AuditFailureMiddleware)
+app.add_middleware(CSRFMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["X-CSRF-Token"],
 )
 app.include_router(api_router, prefix=settings.api_v1_prefix)
 for kind, directory in (

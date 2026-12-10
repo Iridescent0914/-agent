@@ -10,7 +10,7 @@ from app.api.routes.admin_invitations import administrator
 from app.core.database import get_db
 from app.models import (
     Assignment, AuthSecurityEvent, ImportTeacher, ImportTeacherSession,
-    Question, QuestionImportBatch, QuestionImportItem, SchoolClass, Student,
+    Question, QuestionImportBatch, QuestionImportItem, SchoolClass, Student, BusinessAuditEvent,
 )
 from app.services.auth_protection import digest
 from app.services.import_teacher_auth import _valid_session_conditions, session_now
@@ -42,14 +42,16 @@ def owner_filter(statement, column, teacher_id, legacy_only):
 def accounts(db: Session = Depends(get_db), keyword: str = Query("", max_length=80),
              active: bool | None = None, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
     sessions = select(ImportTeacherSession.teacher_id,
-        func.count().label("active_sessions")).where(*_valid_session_conditions(session_now())).group_by(
+        func.count().label("active_sessions")).join(ImportTeacher, ImportTeacher.id == ImportTeacherSession.teacher_id).where(
+        *_valid_session_conditions(session_now()), ImportTeacherSession.auth_version == ImportTeacher.auth_version,
+        ImportTeacher.is_active.is_(True), ImportTeacher.password_reset_required.is_(False)).group_by(
         ImportTeacherSession.teacher_id).subquery()
     logins = select(AuthSecurityEvent.teacher_id,
         func.max(AuthSecurityEvent.occurred_at).label("last_login_at")).where(
         AuthSecurityEvent.action == "login", AuthSecurityEvent.outcome == "success").group_by(
         AuthSecurityEvent.teacher_id).subquery()
     statement = select(ImportTeacher.id, ImportTeacher.username, ImportTeacher.is_admin,
-        ImportTeacher.is_active, ImportTeacher.created_at, logins.c.last_login_at,
+        ImportTeacher.is_active, ImportTeacher.password_reset_required, ImportTeacher.created_at, logins.c.last_login_at,
         func.coalesce(sessions.c.active_sessions, 0).label("active_sessions")).outerjoin(
         sessions, sessions.c.teacher_id == ImportTeacher.id).outerjoin(
         logins, logins.c.teacher_id == ImportTeacher.id)
@@ -136,6 +138,32 @@ def security_events(db: Session = Depends(get_db), teacher_id: UUID | None = Non
         statement = statement.where(e.c.action == action)
     if outcome:
         statement = statement.where(e.c.outcome == outcome)
+    if since:
+        statement = statement.where(e.c.occurred_at >= since)
+    if until:
+        statement = statement.where(e.c.occurred_at <= until)
+    return page_result(db, statement.order_by(e.c.occurred_at.desc(), e.c.id), page, page_size)
+
+
+@router.get("/business-events")
+def business_events(db: Session = Depends(get_db), teacher_id: UUID | None = None,
+                    action: str | None = Query(None, max_length=160), outcome: str | None = Query(None, max_length=32),
+                    object_id: UUID | None = None, since: datetime | None = None, until: datetime | None = None,
+                    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
+    if any(value is not None and value.utcoffset() is None for value in (since, until)):
+        raise HTTPException(422, "日志时间须包含时区")
+    if since and until and since > until:
+        raise HTTPException(422, "开始时间不能晚于结束时间")
+    e = BusinessAuditEvent.__table__
+    statement = select(e)
+    if teacher_id:
+        statement = statement.where(or_(e.c.actor_id == teacher_id, (e.c.object_type == "teacher") & (e.c.object_id == teacher_id)))
+    if action:
+        statement = statement.where(e.c.action.contains(action, autoescape=True))
+    if outcome:
+        statement = statement.where(e.c.outcome == outcome)
+    if object_id:
+        statement = statement.where(e.c.object_id == object_id)
     if since:
         statement = statement.where(e.c.occurred_at >= since)
     if until:

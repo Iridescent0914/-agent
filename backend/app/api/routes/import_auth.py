@@ -2,18 +2,21 @@
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import delete
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models import ImportTeacherSession
+from app.models import ImportTeacherSession, ImportTeacher, PasswordResetGrant
+from app.services.business_audit import record
+from app.services.registration_policy import validate_registration_password
 from app.services import auth_protection
 from app.services.import_teacher_auth import (
     COOKIE_NAME, authenticate, check_origin, current_teacher, ensure_auth_configuration,
     normalize_username, record_session_activity, register_teacher, start_session,
     teacher_session_response, token_hash,
 )
+from app.services import import_teacher_auth as auth
 
 router = APIRouter(prefix="/import-auth", tags=["import-auth"])
 
@@ -50,9 +53,9 @@ def create_session_response(db: Session, teacher, response: Response) -> dict:
     session = db.get(ImportTeacherSession, token_hash(token))
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
-        COOKIE_NAME, token, max_age=get_settings().auth_session_lifetime_seconds,
+        auth.session_cookie_name(), token, max_age=get_settings().auth_session_lifetime_seconds,
         httponly=True, secure=get_settings().question_import_secure_cookies,
-        samesite="strict", path="/api/v1",
+        samesite="strict", path=auth.session_cookie_path(),
     )
     return teacher_session_response(teacher, session)
 
@@ -124,8 +127,80 @@ def activity(request: Request, response: Response, db: Session = Depends(get_db)
 def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     check_origin(request)
     response.headers["Cache-Control"] = "no-store"
-    token = request.cookies.get(COOKIE_NAME)
+    token = request.cookies.get(auth.session_cookie_name())
     if token:
+        try:
+            teacher = current_teacher(db, request)
+            record(db, teacher, "logout", "teacher", teacher.id)
+        except HTTPException:
+            pass
         db.execute(delete(ImportTeacherSession).where(ImportTeacherSession.token_hash == token_hash(token)))
     db.commit()
-    response.delete_cookie(COOKIE_NAME, path="/api/v1")
+    response.delete_cookie(auth.session_cookie_name(), path=auth.session_cookie_path())
+
+
+class ChangePasswordIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=15, max_length=128)
+
+
+class ResetPasswordIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=3, max_length=40)
+    reset_code: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=15, max_length=128)
+
+
+def password_updated(db, teacher, new_password):
+    validate_registration_password(new_password, teacher.username)
+    if auth.verify_password(new_password, teacher.password_hash):
+        raise HTTPException(422, "新密码不能与原密码相同")
+    teacher.password_hash = auth.hash_password(new_password)
+    teacher.password_reset_required = False
+    from app.api.routes.admin_accounts import revoke
+    revoke(db, teacher)
+
+
+@router.post("/change-password", status_code=204)
+def change_password(payload: ChangePasswordIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    check_origin(request)
+    current = current_teacher(db, request)
+    ticket = auth_protection.reserve_attempt(request, current.username, "password_change")
+    teacher = db.scalar(select(ImportTeacher).where(ImportTeacher.id == current.id).with_for_update()
+        .execution_options(populate_existing=True))
+    # Recheck after the account lock: an admin may have revoked this cookie.
+    current_teacher(db, request)
+    if not auth.verify_password(payload.current_password, teacher.password_hash):
+        auth_protection.record_failure(ticket, "invalid_credentials")
+        raise HTTPException(403, "当前密码不正确")
+    password_updated(db, teacher, payload.new_password)
+    record(db, teacher, "password_change", "teacher", teacher.id)
+    auth_protection.record_success(db, ticket, teacher.id)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    response.delete_cookie(auth.session_cookie_name(), path=auth.session_cookie_path())
+
+
+@router.post("/reset-password", status_code=204)
+def reset_password(payload: ResetPasswordIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    check_origin(request)
+    ticket = auth_protection.reserve_attempt(request, payload.username, "password_reset")
+    try:
+        username = auth.normalize_username(payload.username)
+    except ValueError:
+        username = ""
+    teacher = db.scalar(select(ImportTeacher).where(ImportTeacher.username == username).with_for_update())
+    grant = db.scalar(select(PasswordResetGrant).where(PasswordResetGrant.code_hash == token_hash(payload.reset_code.strip()),
+        PasswordResetGrant.teacher_id == teacher.id).with_for_update()) if teacher else None
+    if not teacher or not teacher.is_active or not grant or grant.used_at or grant.revoked_at or (
+        grant.expires_at <= auth.session_now() or grant.auth_version != teacher.auth_version):
+        auth_protection.record_failure(ticket, "denied")
+        raise HTTPException(403, "重置码无效、已使用或已过期，请联系管理员")
+    grant.used_at = auth.session_now()
+    db.flush()
+    password_updated(db, teacher, payload.new_password)
+    record(db, teacher, "password_reset", "teacher", teacher.id)
+    auth_protection.record_success(db, ticket, teacher.id)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"

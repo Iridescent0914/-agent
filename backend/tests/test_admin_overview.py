@@ -115,7 +115,7 @@ def test_accounts_are_paginated_and_never_return_passwords_or_session_tokens(sco
     assert response.json()["total"] == 1
     assert row["active_sessions"] == 1  # idle-expired and absolute-expired rows excluded
     assert row["last_login_at"] == (scope.now - timedelta(minutes=2)).isoformat()
-    assert set(row) == {"id", "username", "is_admin", "is_active", "created_at", "last_login_at", "active_sessions"}
+    assert set(row) == {"id", "username", "is_admin", "is_active", "password_reset_required", "created_at", "last_login_at", "active_sessions"}
     assert "password_hash" not in response.text and "token_hash" not in response.text
     disabled = client.get("/api/v1/admin/overview/accounts", params={"keyword": scope.teachers[3].username, "active": False}).json()
     assert disabled["total"] == 1 and disabled["items"][0]["active_sessions"] == 0

@@ -1,4 +1,5 @@
 import { requestScope } from './session'
+import { captureCSRF, csrfHeaders } from './csrf'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1').replace(/\/$/, '')
 
@@ -37,8 +38,13 @@ async function apiResponse<T>(path: string, options: RequestInit, read: (respons
   const authentication = /^\/(?:auth|teaching-auth|import-auth)\//.test(path)
   const scope = requestScope(options.signal ?? undefined, authentication)
   try {
-    const response = await fetch(`${API_BASE_URL}${path}`, { ...options, signal: scope.signal, credentials: 'include' })
+    const headers = new Headers(options.headers)
+    if (!['GET', 'HEAD', 'OPTIONS'].includes((options.method ?? 'GET').toUpperCase())) {
+      for (const [name, value] of Object.entries(csrfHeaders())) headers.set(name, value)
+    }
+    const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers, signal: scope.signal, credentials: 'include' })
     scope.assertCurrent()
+    captureCSRF(response.headers.get('X-CSRF-Token'))
     if (!response.ok) {
       const body = await response.json().catch(() => ({})) as ApiErrorShape
       scope.assertCurrent()
@@ -68,12 +74,14 @@ export function apiUploadForm<T>(path: string, body: FormData, onProgress: (perc
     scope.signal.addEventListener('abort', abort, { once: true })
     request.open('POST', apiUrl(path))
     request.withCredentials = true
+    for (const [name, value] of Object.entries(csrfHeaders())) request.setRequestHeader(name, value)
     request.upload.onprogress = event => {
       if (event.lengthComputable && !scope.signal.aborted) onProgress(Math.round(event.loaded / event.total * 100))
     }
     request.onload = () => {
       try {
         scope.assertCurrent()
+        captureCSRF(request.getResponseHeader('X-CSRF-Token'))
         let value: unknown
         try { value = JSON.parse(request.responseText || '{}') }
         catch { if (request.status >= 200 && request.status < 300) throw new Error('上传响应格式无效'); value = {} }

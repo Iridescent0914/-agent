@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from pydantic import ValidationError
 from sqlalchemy import and_, or_, select, text
 
-from app.core.config import get_settings
+from app.core.config import get_settings, stage6_runtime_enabled
 from app.core.database import SessionLocal
 from app.services.teaching_queue import next_candidate
 from app.models import AssessmentCall, AssessmentTask
@@ -63,7 +63,7 @@ def budget_state(db, *, lock=False):
 
 
 def claim_one(session_factory=SessionLocal) -> Claim | None:
-    if not get_settings().stage6_enabled or get_settings().app_env not in {"development", "test"}:
+    if not stage6_runtime_enabled():
         return None
     current = now()
     with session_factory.begin() as db:

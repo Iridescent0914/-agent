@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import and_, or_, select
 
-from app.core.config import get_settings
+from app.core.config import get_settings, stage6_runtime_enabled
 from app.core.database import SessionLocal
 from app.services.teaching_queue import next_candidate
 from app.models import VisionPageCall, VisionPageTask
@@ -40,7 +40,7 @@ def _lock_context(db, task):
 
 def claim_one(session_factory=SessionLocal):
     settings = get_settings()
-    if not settings.stage6_enabled or settings.app_env not in {"development", "test"}:
+    if not stage6_runtime_enabled(settings):
         return None
     try:
         configuration()

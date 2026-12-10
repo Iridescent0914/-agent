@@ -286,6 +286,7 @@ def test_secure_production_configuration_still_starts(monkeypatch, mode):
     settings = get_settings()
     for key, value in {"app_env": "production", "teaching_auth_enabled": True,
         "question_import_auth_enabled": True, "question_import_secure_cookies": True,
+        "auth_csrf_enabled": True, "cors_origins": "https://math.school.example",
         "auth_rate_limit_enabled": True, "auth_registration_mode": mode}.items():
         monkeypatch.setattr(settings, key, value)
     validate_startup_security()

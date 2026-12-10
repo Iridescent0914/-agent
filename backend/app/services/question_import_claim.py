@@ -6,10 +6,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import QuestionImportBatch
+from app.services.account_tasks import active_owner
 
 
 def iter_locked_batches(db: Session, *conditions: object) -> Iterator[QuestionImportBatch]:
     """Do not lock every review batch merely to find one runnable stage task."""
+    conditions = (*conditions, active_owner(QuestionImportBatch.teacher_id))
     ids = list(db.scalars(select(QuestionImportBatch.id).where(*conditions)
                           .order_by(QuestionImportBatch.created_at, QuestionImportBatch.id)))
     for batch_id in ids:

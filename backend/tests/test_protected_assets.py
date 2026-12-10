@@ -19,7 +19,8 @@ def assets(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "app_env", "test")
     monkeypatch.setattr(settings, "teaching_auth_enabled", True)
     monkeypatch.setattr(settings, "question_import_auth_enabled", True)
-    teacher = SimpleNamespace(id="teacher-a", username="teacher-a", is_active=True, is_admin=False)
+    teacher = SimpleNamespace(id="teacher-a", username="teacher-a", is_active=True, is_admin=False,
+        auth_version=1, password_reset_required=False)
     checks = []
 
     class FakeSession:
@@ -32,7 +33,7 @@ def assets(monkeypatch, tmp_path):
         def scalar(self, statement):
             checks.append(statement)
             if token_hash("valid-session") in statement.compile().params.values():
-                return SimpleNamespace(teacher_id=teacher.id)
+                return SimpleNamespace(teacher_id=teacher.id, auth_version=1)
             return None
 
         def get(self, *_):

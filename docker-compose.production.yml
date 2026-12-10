@@ -1,0 +1,70 @@
+# Standalone file: do not merge with the development Compose file.
+name: math-agent-production
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: math_agent
+      POSTGRES_USER: math_agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a production database password}
+    volumes:
+      - production_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U math_agent -d math_agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    networks: [database]
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file: .env.production
+    environment:
+      APP_ENV: production
+      TEACHING_AUTH_ENABLED: "true"
+      QUESTION_IMPORT_AUTH_ENABLED: "true"
+      AUTH_CSRF_ENABLED: "true"
+      AUTH_RATE_LIMIT_ENABLED: "true"
+      AUTH_REGISTRATION_MODE: invite
+      QUESTION_IMPORT_SECURE_COOKIES: "true"
+      DATABASE_URL: ${DATABASE_URL:?Set production DATABASE_URL}
+      CORS_ORIGINS: ${PRODUCTION_ORIGIN:?Set the public HTTPS origin}
+      PRINT_FRONTEND_URL: http://frontend:8080
+      PUBLIC_ASSET_BASE_URL: ${PRODUCTION_ORIGIN}/assets
+      PUBLIC_TEACHER_ASSET_BASE_URL: ${PRODUCTION_ORIGIN}/assets/teacher
+      WEB_ASSET_DIR: /app/data/web
+      TEACHER_ASSET_DIR: /app/data/web/teacher
+      RECOGNITION_UPLOAD_DIR: /app/data/uploads/m6
+      QUESTION_IMPORT_DIR: /app/data/uploads/question_imports
+    command: >-
+      sh -c "python -m scripts.repair_migration_0034 && alembic upgrade head &&
+      uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=172.31.20.10"
+    user: "10001:10001"
+    volumes:
+      - ${PRODUCTION_DATA_DIR:?Set a separate writable production data directory}:/app/data
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: unless-stopped
+    networks: [edge, database]
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.production
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ${PRODUCTION_TLS_DIR:?Set the TLS certificate directory}:/etc/nginx/tls:ro
+    depends_on: [backend]
+    restart: unless-stopped
+    networks:
+      edge:
+        ipv4_address: 172.31.20.10
+volumes:
+  production_postgres:
+networks:
+  edge:
+    ipam:
+      config: [{subnet: 172.31.20.0/24}]
+  database:
+    internal: true

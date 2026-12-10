@@ -16,6 +16,7 @@ interface AccessState {
   login: (values: { username: string; password: string }) => Promise<void>
   register: (values: { username: string; password: string; invite_code?: string }) => Promise<void>
   logout: () => Promise<void>
+  acceptRevocation: () => void
 }
 const Access = createContext<AccessState | null>(null)
 const channelName = 'math-agent:auth'
@@ -260,7 +261,7 @@ export function TeachingAccessProvider({ children }: { children: ReactNode }) {
   return <Access.Provider value={{ teacher, status, error, locked, refresh,
     retry: retryLogout ? logout : locked ? verifyIdle : refresh,
     login: values => establishSession('/auth/login', values),
-    register: values => establishSession('/auth/register', values), logout }}>{children}
+    register: values => establishSession('/auth/register', values), logout, acceptRevocation: expire }}>{children}
     <IdleSessionWarning seconds={warning} onContinue={() => activity(true)} onLogout={logout} />
   </Access.Provider>
 }
@@ -287,6 +288,7 @@ export function TeachingAccount() {
     {access.teacher.is_admin && <Typography.Text type="secondary">管理员</Typography.Text>}
     {access.teacher.is_admin && <Link to="/admin/overview">管理员看板</Link>}
     {access.teacher.is_admin && <Link to="/admin/invitations">注册邀请</Link>}
+    {access.teacher.auth_enabled !== false && <Link to="/account/security">修改密码</Link>}
     <Button data-session-action size="small" onClick={() => void access.logout()}>退出登录</Button>
   </Space>
 }

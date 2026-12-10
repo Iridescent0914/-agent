@@ -18,6 +18,7 @@ os.environ["TEACHING_AUTH_ENABLED"] = "false"
 # explicitly enable invitation mode and shared limits on the isolated database.
 os.environ["AUTH_REGISTRATION_MODE"] = "open"
 os.environ["AUTH_RATE_LIMIT_ENABLED"] = "false"
+os.environ["AUTH_CSRF_ENABLED"] = "false"
 for _name, _path in {
     "WEB_ASSET_DIR": _root / "web",
     "TEACHER_ASSET_DIR": _root / "web" / "teacher",
