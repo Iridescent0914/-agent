@@ -8,17 +8,34 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from functools import lru_cache
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.models import ImportTeacher, ImportTeacherSession, QuestionImportBatch
+from app.models import ImportTeacher, ImportTeacherSession, QuestionImportBatch, RegistrationInvite
+from app.services.registration_policy import validate_registration_password
 
 COOKIE_NAME = "math_import_session"
-SESSION_DAYS = 7
 USERNAME_PATTERN = re.compile(r"^[a-z0-9_.-]{3,40}$")
+
+
+def session_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def ensure_auth_configuration() -> None:
+    settings = get_settings()
+    if settings.app_env not in {"development", "test"} and (
+        not settings.teaching_auth_enabled or not settings.question_import_auth_enabled
+    ):
+        raise HTTPException(403, "生产环境必须同时启用教学与导入账号校验")
+    if settings.app_env not in {"development", "test"} and (
+        not settings.auth_rate_limit_enabled or settings.auth_registration_mode == "open"
+    ):
+        raise HTTPException(403, "生产环境必须开启登录防护，注册须采用邀请或关闭模式")
 
 
 def normalize_username(username: str) -> str:
@@ -52,28 +69,53 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+@lru_cache(maxsize=1)
+def _dummy_password_hash() -> str:
+    return hash_password(secrets.token_urlsafe(24))
+
+
 def authenticate(db: Session, username: str, password: str) -> ImportTeacher | None:
     try:
         normalized = normalize_username(username)
     except ValueError:
+        verify_password(password, _dummy_password_hash())
         return None
     teacher = db.scalar(select(ImportTeacher).where(ImportTeacher.username == normalized))
-    if teacher is None or not teacher.is_active or not verify_password(password, teacher.password_hash):
+    verified = verify_password(password, teacher.password_hash if teacher else _dummy_password_hash())
+    if teacher is None or not teacher.is_active or not verified:
         return None
     return teacher
 
 
-def register_teacher(db: Session, username: str, password: str) -> ImportTeacher:
+def register_teacher(db: Session, username: str, password: str, invite_code: str | None = None) -> ImportTeacher:
     """Self-registration creates ordinary teachers only, never administrators."""
     username = normalize_username(username)
+    mode = get_settings().auth_registration_mode
+    if mode == "closed":
+        raise HTTPException(403, "当前暂停注册，请联系管理员")
+    validate_registration_password(password, username)
+    invitation = None
+    if mode == "invite":
+        if not invite_code or not invite_code.strip():
+            raise HTTPException(403, "注册需要管理员提供的一次性邀请码")
+        invitation = db.scalar(select(RegistrationInvite).where(
+            RegistrationInvite.code_hash == token_hash(invite_code.strip())).with_for_update())
+        if (invitation is None or invitation.used_at is not None or invitation.revoked_at is not None
+            or invitation.expires_at <= session_now()):
+            raise HTTPException(403, "邀请码无效、已使用或已过期，请联系管理员")
     if username == "admin":
         raise HTTPException(409, "该账号为管理员保留，请使用其他账号")
+    if db.scalar(select(ImportTeacher.id).where(ImportTeacher.username == username)):
+        raise HTTPException(409, "该账号已存在，请登录或使用其他账号")
     teacher = ImportTeacher(username=username, password_hash=hash_password(password),
                             is_admin=False, is_active=True)
     try:
         with db.begin_nested():
             db.add(teacher)
             db.flush()
+            if invitation is not None:
+                invitation.used_at, invitation.used_by = session_now(), teacher.id
+                db.flush()
     except IntegrityError:
         # The database uniqueness constraint also handles simultaneous signups.
         if db.scalar(select(ImportTeacher.id).where(ImportTeacher.username == username)):
@@ -83,23 +125,82 @@ def register_teacher(db: Session, username: str, password: str) -> ImportTeacher
 
 
 def start_session(db: Session, teacher: ImportTeacher) -> str:
+    now = session_now()
     token = secrets.token_urlsafe(32)
     db.add(ImportTeacherSession(token_hash=token_hash(token), teacher_id=teacher.id,
-                                expires_at=datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)))
+                                session_id=uuid.uuid4(), last_activity_at=now,
+                                expires_at=now + timedelta(seconds=get_settings().auth_session_lifetime_seconds)))
     db.flush()
     return token
 
 
+def session_metadata(row: ImportTeacherSession, *, now: datetime | None = None) -> dict:
+    settings = get_settings()
+    now = now or session_now()
+    return {
+        "session_id": str(row.session_id),
+        "server_time": now.isoformat(),
+        "idle_expires_at": min(row.last_activity_at + timedelta(seconds=settings.auth_idle_timeout_seconds),
+                               row.expires_at).isoformat(),
+        "absolute_expires_at": row.expires_at.isoformat(),
+        "idle_timeout_seconds": settings.auth_idle_timeout_seconds,
+        "warning_seconds": settings.auth_idle_warning_seconds,
+        "activity_throttle_seconds": settings.auth_activity_throttle_seconds,
+    }
+
+
+def teacher_session_response(teacher: ImportTeacher, row: ImportTeacherSession) -> dict:
+    return {"id": str(teacher.id), "username": teacher.username, "is_admin": teacher.is_admin,
+            "auth_enabled": True, "session": session_metadata(row)}
+
+
+def _valid_session_conditions(now: datetime):
+    return (
+        ImportTeacherSession.expires_at > now,
+        ImportTeacherSession.last_activity_at > now - timedelta(seconds=get_settings().auth_idle_timeout_seconds),
+    )
+
+
 def current_teacher(db: Session, request: Request) -> ImportTeacher:
+    """Read-only authorization: polling, assets and ordinary APIs never renew."""
+    ensure_auth_configuration()
     token = request.cookies.get(COOKIE_NAME)
     if not token:
         raise HTTPException(401, "请先登录导入账号")
     row = db.scalar(select(ImportTeacherSession).where(
         ImportTeacherSession.token_hash == token_hash(token),
-        ImportTeacherSession.expires_at > datetime.now(timezone.utc)))
+        *_valid_session_conditions(session_now())))
     teacher = db.get(ImportTeacher, row.teacher_id) if row else None
     if teacher is None or not teacher.is_active:
         raise HTTPException(401, "导入登录已失效，请重新登录")
+    request.state.auth_session = row
+    return teacher
+
+
+def record_session_activity(db: Session, request: Request) -> ImportTeacher:
+    """Renew only a still-valid cookie session, atomically with logout/expiry.
+
+    A concurrent DELETE can never be undone: there is no INSERT or upsert. Using
+    the later activity timestamp also prevents delayed concurrent requests from
+    moving the deadline backwards. The absolute expiry is never changed.
+    """
+    check_origin(request)
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        raise HTTPException(401, "请先登录教学账号")
+    now = session_now()
+    row = db.scalar(update(ImportTeacherSession).where(
+        ImportTeacherSession.token_hash == token_hash(token),
+        *_valid_session_conditions(now),
+        ImportTeacherSession.teacher_id.in_(select(ImportTeacher.id).where(ImportTeacher.is_active.is_(True))),
+    ).values(last_activity_at=case(
+        (ImportTeacherSession.last_activity_at < now, now),
+        else_=ImportTeacherSession.last_activity_at,
+    )).returning(ImportTeacherSession).execution_options(synchronize_session=False, populate_existing=True))
+    teacher = db.get(ImportTeacher, row.teacher_id) if row else None
+    if teacher is None or not teacher.is_active:
+        raise HTTPException(401, "登录已过期，请重新登录")
+    request.state.auth_session = row
     return teacher
 
 
@@ -118,6 +219,7 @@ def check_batch_owner(db: Session, batch_id: uuid.UUID, teacher: ImportTeacher) 
 
 
 def check_origin(request: Request) -> None:
+    ensure_auth_configuration()
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
     origin = request.headers.get("origin")
@@ -135,6 +237,7 @@ class PrivateImportRoute(APIRoute):
         original = super().get_route_handler()
 
         async def secured(request: Request):
+            ensure_auth_configuration()
             if not get_settings().question_import_auth_enabled:
                 return await original(request)
             check_origin(request)

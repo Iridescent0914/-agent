@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, with_loader_criteria
 from app import models
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.services.import_teacher_auth import check_origin, current_teacher
+from app.services.import_teacher_auth import check_origin, current_teacher, ensure_auth_configuration
 
 
 @dataclass(frozen=True)
@@ -92,9 +92,8 @@ def bind_principal(db, teacher):
 
 
 def authorize(request: Request, db: Session = Depends(get_db)):
+    ensure_auth_configuration()
     if not get_settings().teaching_auth_enabled:
-        if get_settings().app_env not in {"development", "test"}:
-            raise HTTPException(403, "教学账号校验未启用")
         return None
     check_origin(request)
     try:
@@ -123,6 +122,14 @@ def authorize(request: Request, db: Session = Depends(get_db)):
             continue  # Preserve FastAPI's normal 422 validation.
         if db.scalar(select(model.id).where(model.id == resource_id)) is None:
             raise HTTPException(404, "教学资料不存在")
+    return principal
+
+
+def require_admin(principal: TeachingPrincipal | None = Depends(authorize)):
+    # The explicit development/test bypass remains compatible with offline
+    # fixtures. Production cannot reach it because authorize fails closed.
+    if principal is not None and not principal.is_admin:
+        raise HTTPException(403, "此操作需要管理员权限")
     return principal
 
 

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import ExamPoint, KnowledgePoint, Question, QuestionImportItem
-from app.services.teaching_access import authorize
+from app.services.teaching_access import authorize, require_admin
 from pydantic import BaseModel
 from app.schemas.common import Page
 from app.schemas.questions import (
@@ -47,7 +47,7 @@ from app.services.question_review import (
 )
 
 
-router = APIRouter(prefix="/questions", tags=["questions"])
+router = APIRouter(prefix="/questions", tags=["questions"], dependencies=[Depends(authorize)])
 
 ALLOWED_QUESTION_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 
@@ -177,7 +177,7 @@ def _review_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=422, detail=str(exc))
 
 
-@router.post('/assets', response_model=AssetOut, status_code=201)
+@router.post('/assets', response_model=AssetOut, status_code=201, dependencies=[Depends(require_admin)])
 async def upload_question_asset(
     file: UploadFile = File(...), db: Session = Depends(get_db)
 ) -> AssetOut:
@@ -200,7 +200,7 @@ async def upload_question_asset(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.delete('/assets/{filename}', status_code=204)
+@router.delete('/assets/{filename}', status_code=204, dependencies=[Depends(require_admin)])
 def delete_question_asset(
     filename: str, db: Session = Depends(get_db)
 ) -> Response:
@@ -213,7 +213,7 @@ def delete_question_asset(
     return Response(status_code=204)
 
 
-@router.put('/{question_id}', response_model=QuestionDetail)
+@router.put('/{question_id}', response_model=QuestionDetail, dependencies=[Depends(require_admin)])
 def update_question(
     question_id: uuid.UUID,
     request: QuestionUpdateRequest,
@@ -325,7 +325,7 @@ def update_question(
     return _detail(db, question.id)
 
 
-@router.put('/{question_id}/exam-point', response_model=QuestionDetail, dependencies=[Depends(authorize)])
+@router.put('/{question_id}/exam-point', response_model=QuestionDetail, dependencies=[Depends(require_admin)])
 def assign_exam_point(
     question_id: uuid.UUID,
     request: QuestionExamPointRequest,
@@ -357,7 +357,7 @@ def assign_exam_point(
     return _detail(db, question.id)
 
 
-@router.delete('/{question_id}')
+@router.delete('/{question_id}', dependencies=[Depends(require_admin)])
 def archive_question(
     question_id: uuid.UUID,
     request: QuestionArchiveRequest,
@@ -570,7 +570,7 @@ def get_question(question_id: uuid.UUID, db: Session = Depends(get_db)) -> Quest
     return _detail(db, question_id)
 
 
-@router.put("/{question_id}/review-draft", response_model=QuestionDetail)
+@router.put("/{question_id}/review-draft", response_model=QuestionDetail, dependencies=[Depends(require_admin)])
 def update_review_draft(
     question_id: uuid.UUID,
     request: QuestionReviewRequest,
@@ -583,7 +583,7 @@ def update_review_draft(
         raise _review_error(exc) from exc
 
 
-@router.post("/{question_id}/promote", response_model=QuestionDetail)
+@router.post("/{question_id}/promote", response_model=QuestionDetail, dependencies=[Depends(require_admin)])
 def confirm_question_for_pool(
     question_id: uuid.UUID,
     request: QuestionReviewRequest,
@@ -596,7 +596,7 @@ def confirm_question_for_pool(
         raise _review_error(exc) from exc
 
 
-@router.post("/{question_id}/withdraw", response_model=QuestionDetail)
+@router.post("/{question_id}/withdraw", response_model=QuestionDetail, dependencies=[Depends(require_admin)])
 def withdraw_question_from_pool(
     question_id: uuid.UUID,
     request: QuestionWithdrawRequest,

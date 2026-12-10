@@ -1,3 +1,4 @@
+from app.models.auth_security import AuthRateLimit, AuthSecurityEvent, RegistrationInvite
 from app.models.answer_card import AnswerCardArtifact
 from app.models.maintenance import MaintenanceJob
 from app.models.assignment_grading import AssignmentGradingJob, AssignmentGradingRun
@@ -37,6 +38,7 @@ from app.models.entities import (
 )
 
 __all__ = [
+    "AuthRateLimit", "AuthSecurityEvent", "RegistrationInvite",
     "MaintenanceJob",
     "AnswerIdentityCall", "AnswerUploadBatch", "AnswerUploadImage",
     "PaperRecognitionReview", "PaperRecognitionReviewRevision",

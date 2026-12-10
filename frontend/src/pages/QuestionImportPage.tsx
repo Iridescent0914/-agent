@@ -1,8 +1,9 @@
 import { Alert, Button, Card, Checkbox, Empty, Input, InputNumber, List, Modal, Progress, Select, Space, Table, Tag, Typography, message } from 'antd'
 import { useEffect, useRef, useState } from 'react'
-import { ApiError, apiDelete, apiPost, apiPostForm, apiGet, apiPatch, apiUrl } from '../api/client'
+import { ApiError, apiDelete, apiPost, apiPostForm, apiGet, apiPatch, apiUrl, apiUploadForm } from '../api/client'
 import { RichQuestionText } from '../components/RichQuestionText'
 import { QuestionImportHelp } from '../components/QuestionImportHelp'
+import { privateStorageKey } from '../utils/privateStorage'
 
 type Batch = {
   id: string
@@ -180,7 +181,7 @@ type S6Result = { count: number; replayed: boolean; items: Array<{ item_id: stri
 type S6Draft = { selectedIds: string[]; preflight: S6Preflight | null; requestItems: S6Selection[] | null;
   pendingRequest: S6Request | null; result: S6Result | null; serverBlockers: S6PreflightRow[] | null }
 
-function s6PendingKey(batchId: string) { return `math-agent:s6-pending:${batchId}` }
+function s6PendingKey(batchId: string) { return privateStorageKey(`s6-pending:${batchId}`) }
 
 function readPendingS6(batchId: string): S6Request | null {
   try {
@@ -541,7 +542,7 @@ export function QuestionImportPage() {
     return () => window.clearInterval(timer)
   }, [selectedBatchId])
 
-  function upload() {
+  async function upload() {
     if (!questionFile || (mode === 'separate' && !answerFile)) {
       message.warning('请选择题目文件；分文件场景还需答案文件')
       return
@@ -557,29 +558,17 @@ export function QuestionImportPage() {
     if (mode === 'separate' && answerFile) body.set('answer_file', answerFile)
     setUploading(true)
     setProgress(0)
-    const request = new XMLHttpRequest()
-    request.open('POST', apiUrl('/question-imports'))
-    request.withCredentials = true
-    request.upload.onprogress = (event) => {
-      if (event.lengthComputable) setProgress(Math.round(event.loaded / event.total * 100))
-    }
-    request.onload = () => {
-      setUploading(false)
-      if (request.status >= 200 && request.status < 300) {
-        const batch = JSON.parse(request.responseText) as Batch
-        setFocusedBatchId(batch.id)
-        if (request.status === 200) message.info('文件内容与已有批次相同，已定位原批次；未重复创建')
-        else message.success('上传完成，已建立暂存批次')
-        setQuestionFile(null)
-        setAnswerFile(null)
-        void reload(batch.id)
-      } else {
-        try { message.error(JSON.parse(request.responseText).message || '上传失败') }
-        catch { message.error('上传失败') }
-      }
-    }
-    request.onerror = () => { setUploading(false); message.error('上传网络错误') }
-    request.send(body)
+    try {
+      let uploadStatus = 201
+      const batch = await apiUploadForm<Batch>('/question-imports', body, setProgress, status => { uploadStatus = status })
+      setFocusedBatchId(batch.id)
+      if (uploadStatus === 200) message.info('文件内容与已有批次相同，已定位原批次；未重复创建')
+      else message.success('上传完成，已建立暂存批次')
+      setQuestionFile(null); setAnswerFile(null)
+      void reload(batch.id)
+    } catch (cause) {
+      if (!(cause instanceof DOMException && cause.name === 'AbortError')) message.error(cause instanceof Error ? cause.message : '上传失败')
+    } finally { setUploading(false) }
   }
 
   async function act(id: string, action: 'retry' | 'cancel') {

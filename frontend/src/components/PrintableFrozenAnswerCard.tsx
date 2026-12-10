@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { apiGet, apiPost, apiUrl } from '../api/client'
+import { apiBlob, apiGet, apiPost } from '../api/client'
 import type { AnswerCardArtifact, PrintView } from '../types/recognition'
 import { PrintableAnswerCard } from './PrintableAnswerCard'
 
@@ -48,10 +48,8 @@ export const PrintableFrozenAnswerCard = forwardRef<AnswerCardPrintHandle, { dat
       try {
         // Sequential loading bounds memory/network usage for long papers.
         for (const number of numbers) {
-          const response = await fetch(apiUrl(`${prefix}/${artifact.id}/pages/${number}/image`), { signal: abort.signal, credentials: 'include' })
-          if (response.status === 401) window.dispatchEvent(new Event('teaching-session-expired'))
-          if (!response.ok) throw new Error(`答题卡第${number}页加载失败，请重新打印`)
-          const url = URL.createObjectURL(await response.blob())
+          const blob = await apiBlob(`${prefix}/${artifact.id}/pages/${number}/image`, { signal: abort.signal })
+          const url = URL.createObjectURL(blob)
           urls.push(url)
           const image = new Image()
           image.src = url

@@ -289,7 +289,6 @@ export function PaperGradingPage() {
             <Descriptions.Item label="归一化结果"><pre className="json-block compact-json">{JSON.stringify(item.attempt.normalized_answer, null, 2)}</pre></Descriptions.Item>
             <Descriptions.Item label="自动判定">{String(item.attempt.grading_details.reason_code ?? '—')} · {String(item.attempt.grading_details.auto_status ?? '—')}</Descriptions.Item>
             <Descriptions.Item label="当前状态">{gradeSource(item.attempt)}</Descriptions.Item>
-            <Descriptions.Item label="评分标准来源">{item.standard_answer_source === 'question_revision' ? '题库当前发布答案' : '试卷发布快照'}</Descriptions.Item>
             <Descriptions.Item label="当前修订">v{item.attempt.revision_no}</Descriptions.Item>
             <Descriptions.Item label="画像证据">{item.attempt.used_in_profile ? '已计入' : item.attempt.exclusion_reason === 'unsupported_profile_question_type' ? '该题型不参与当前画像评分' : data.is_active ? '待复核或证据异常，不计入' : '历史失效版本，不计入'}</Descriptions.Item>
             {data.source === 'image' && <Descriptions.Item label="识别状态">{item.attempt.recognition_status ?? '—'} · 置信度 {item.attempt.ocr_confidence == null ? '—' : item.attempt.ocr_confidence.toFixed(3)}（模型自报）</Descriptions.Item>}

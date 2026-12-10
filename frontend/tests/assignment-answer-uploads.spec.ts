@@ -48,7 +48,7 @@ async function workspace(page: Page, { failUpload = false, loseStart = false, co
   await page.route('**/api/v1/**', async route => {
     const req = route.request()
     const path = new URL(req.url()).pathname
-    if (path === '/api/v1/teaching-auth/me') return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
+    if (path === '/api/v1/auth/me') return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
     if (path.endsWith('/grading') && req.method() === 'GET') return route.fulfill({ json: {
       ready_count: status === 'completed' ? 1 : 0, student_count: 1,
       matching_in_progress: ['uploading', 'queued', 'running'].includes(status), can_start: status === 'completed',
@@ -122,7 +122,7 @@ test('one selection uploads all photos, matches in background and links to exact
   expect(state.counts().uploadPosts).toBe(2)
   expect(state.counts().startPosts).toBe(1)
   expect(state.unexpected).toEqual([])
-  expect(await page.evaluate(id => localStorage.getItem(`answer-card-upload:${id}`), assignmentId)).toBeNull()
+  expect(await page.evaluate(id => localStorage.getItem(`math-agent:private:fixture-teacher:answer-card-upload:${id}`), assignmentId)).toBeNull()
 })
 
 test('interrupted upload keeps operation and file indexes for a safe retry', async ({ page }) => {

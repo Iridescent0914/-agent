@@ -4,6 +4,7 @@ import type { DataNode } from 'antd/es/tree'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { apiDelete, apiGet, apiPost, apiPut } from '../api/client'
+import { useTeachingAccess } from '../components/TeachingAccess'
 
 interface ExamPoint {
   id: string
@@ -23,6 +24,8 @@ type Editor = { kind: 'add'; knowledgeKey: string; knowledgeName: string } |
   { kind: 'rename'; point: ExamPoint }
 
 export function KnowledgeExamTreePage() {
+  const { teacher } = useTeachingAccess()
+  const isAdmin = teacher?.is_admin === true
   const [tree, setTree] = useState<ExamTree | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
@@ -51,7 +54,7 @@ export function KnowledgeExamTreePage() {
     setEditor({ kind: 'rename', point })
   }
   const save = async () => {
-    if (!editor || !name.trim()) return
+    if (!isAdmin || !editor || !name.trim()) return
     setSaving(true)
     try {
       if (editor.kind === 'add') {
@@ -69,6 +72,7 @@ export function KnowledgeExamTreePage() {
     }
   }
   const remove = (point: ExamPoint) => {
+    if (!isAdmin) return
     Modal.confirm({
       title: `删除考点「${point.name}」？`,
       content: '删除后，该知识点仍须至少保留一个考点。',
@@ -106,7 +110,7 @@ export function KnowledgeExamTreePage() {
               key: knowledgeKey,
               title: <Space wrap size="small"><Typography.Text>{knowledge.name}</Typography.Text>
                 <Tag>{knowledge.exam_points.length} 个考点</Tag>
-                <Button size="small" icon={<PlusOutlined />} onClick={event => { event.stopPropagation(); openAdd(knowledge) }}>新增考点</Button>
+                {isAdmin && <Button size="small" icon={<PlusOutlined />} onClick={event => { event.stopPropagation(); openAdd(knowledge) }}>新增考点</Button>}
               </Space>,
               children: knowledge.exam_points.map(point => ({
                 key: `ep-${point.id}`,
@@ -114,8 +118,8 @@ export function KnowledgeExamTreePage() {
                   {point.is_default && <Tag color="blue">默认</Tag>}
                   {point.question_count > 0 && <Tag color="orange">{point.question_count} 道题</Tag>}
                   {point.question_count > 0 && <Link to={`/questions?exam_point_id=${point.id}`} onClick={event => event.stopPropagation()}>查看题目</Link>}
-                  <Button size="small" icon={<EditOutlined />} onClick={event => { event.stopPropagation(); openRename(point) }}>改名</Button>
-                  <Button size="small" danger icon={<DeleteOutlined />} onClick={event => { event.stopPropagation(); remove(point) }}>删除</Button>
+                  {isAdmin && <><Button size="small" icon={<EditOutlined />} onClick={event => { event.stopPropagation(); openRename(point) }}>改名</Button>
+                  <Button size="small" danger icon={<DeleteOutlined />} onClick={event => { event.stopPropagation(); remove(point) }}>删除</Button></>}
                 </Space>,
                 isLeaf: true,
               })),
@@ -129,12 +133,13 @@ export function KnowledgeExamTreePage() {
       if (chapters.length) nodes.push({ key: gradeKey, title: grade.name, children: chapters })
     }
     return { nodes, searchExpanded }
-  }, [tree, search])
+  }, [tree, search, isAdmin])
 
   return <Space direction="vertical" size="large" className="page-stack">
     {contextHolder}
     <div><Typography.Title level={2}>知识点-考点树</Typography.Title>
       <Typography.Paragraph type="secondary">按年级、章、节、知识点查看考点。改名会同步更新关联题目的考点名称；删除前需先调整关联题目。</Typography.Paragraph></div>
+    {!isAdmin && <Alert type="info" showIcon message="考点目录可查看，新增、改名和删除由管理员维护" />}
     {error && <Alert type="error" showIcon message="目录加载失败" description={error} action={<Button onClick={() => void reload()}>重试</Button>} />}
     <Card title="教材目录" extra={<Input allowClear prefix={<SearchOutlined />} placeholder="搜索年级、章节、知识点或考点" value={search} onChange={event => setSearch(event.target.value)} style={{ width: 320 }} />}>
       {tree && (nodes.length ? <Tree showLine blockNode treeData={nodes}

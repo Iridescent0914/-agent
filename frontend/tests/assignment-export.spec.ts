@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test'
 const assignmentId = '00000000-0000-4000-8000-000000000081'
 const paperId = '00000000-0000-4000-8000-000000000082'
 test.beforeEach(async ({ page }) => {
-  await page.route('**/api/v1/teaching-auth/me', route => route.fulfill({ json: {
+  await page.route('**/api/v1/auth/me', route => route.fulfill({ json: {
     id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true,
   } }))
 })

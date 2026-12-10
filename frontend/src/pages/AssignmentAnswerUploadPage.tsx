@@ -5,6 +5,7 @@ import { Link, useParams } from 'react-router-dom'
 import { apiGet, apiPost, apiPostForm, apiUrl } from '../api/client'
 import type { AnswerUploadBatch, AnswerUploadImage, AnswerUploadOverview, AnswerUploadStudent } from '../types/answerUploads'
 import { AssignmentBatchGradingPanel } from '../components/AssignmentBatchGradingPanel'
+import { privateStorageKey } from '../utils/privateStorage'
 
 interface UploadSession {
   operation_id: string
@@ -30,7 +31,7 @@ function readSession(key: string): UploadSession | null {
 export function AssignmentAnswerUploadPage() {
   const { assignmentId } = useParams()
   const base = `/internal/stage6/assignments/${assignmentId}/answer-uploads`
-  const storageKey = `answer-card-upload:${assignmentId}`
+  const storageKey = privateStorageKey(`answer-card-upload:${assignmentId}`)
   const [overview, setOverview] = useState<AnswerUploadOverview | null>(null)
   const [batchId, setBatchId] = useState<string>()
   const [batch, setBatch] = useState<AnswerUploadBatch | null>(null)

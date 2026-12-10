@@ -11,7 +11,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 
 from app.api.router import api_router
 from app.core.config import get_settings
@@ -33,6 +32,8 @@ from app.services.assessment_worker import process_one as process_assessment
 from app.services.vision_page_worker import process_one as process_vision_page
 from app.services.answer_upload_worker import process_one as process_answer_upload
 from app.services.assignment_grading_worker import process_one as process_assignment_grading
+from app.services.import_teacher_auth import ensure_auth_configuration
+from app.services.protected_assets import LegacyAssetRedirect, ProtectedStaticFiles
 
 
 settings = get_settings()
@@ -42,6 +43,16 @@ for chapter in ("rational", "expr"):
 settings.teacher_asset_dir.mkdir(parents=True, exist_ok=True)
 
 logger = logging.getLogger(__name__)
+
+
+def validate_startup_security() -> None:
+    """Reject a production configuration that could expose private records."""
+    try:
+        ensure_auth_configuration()
+    except HTTPException as exc:
+        raise RuntimeError(f"Production requires secure authentication configuration: {exc.detail}") from exc
+    if settings.app_env not in {"development", "test"} and not settings.question_import_secure_cookies:
+        raise RuntimeError("Production requires secure session cookies")
 
 
 async def _maintenance_loop(stop: asyncio.Event) -> None:
@@ -143,6 +154,7 @@ async def _assignment_grading_loop(stop: asyncio.Event, executor: ThreadPoolExec
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    validate_startup_security()
     stop = asyncio.Event()
     task = asyncio.create_task(_maintenance_loop(stop))
     import_lanes = (
@@ -192,24 +204,33 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(api_router, prefix=settings.api_v1_prefix)
-for chapter in ("rational", "expr"):
+for kind, directory in (
+    ("rational", settings.web_asset_dir / "rational"),
+    ("expr", settings.web_asset_dir / "expr"),
+    ("teacher", settings.teacher_asset_dir),
+):
+    protected_path = f"{settings.api_v1_prefix}/assets/{kind}"
     app.mount(
-        f"/assets/{chapter}",
-        StaticFiles(directory=settings.web_asset_dir / chapter),
-        name=f"assets-{chapter}",
+        protected_path,
+        ProtectedStaticFiles(directory=directory),
+        name=f"protected-assets-{kind}",
     )
-app.mount(
-    "/assets/teacher",
-    StaticFiles(directory=settings.teacher_asset_dir),
-    name="teacher-assets",
-)
+    app.mount(
+        f"/assets/{kind}",
+        LegacyAssetRedirect(api_path=protected_path),
+        name=f"assets-{kind}",
+    )
 
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
+    headers = dict(exc.headers or {})
+    if exc.status_code in {401, 403}:
+        headers["Cache-Control"] = "no-store"
     return JSONResponse(
         status_code=exc.status_code,
         content={"code": f"http_{exc.status_code}", "message": str(exc.detail), "details": None},
+        headers=headers,
     )
 
 
@@ -235,5 +256,22 @@ async def validation_exception_handler(
     return JSONResponse(
         status_code=422,
         content={"code": "validation_error", "message": "请求参数无效",
-                 "details": jsonable_encoder(exc.errors(), custom_encoder={ValueError: str})},
+                 "details": jsonable_encoder(safe_validation_errors(exc.errors()))},
     )
+
+
+def safe_validation_errors(errors: list[dict]) -> list[dict]:
+    """Keep validation locations and rules without reflecting submitted secrets.
+
+    Pydantic inputs can contain an entire request body, including passwords on
+    unrelated field errors. Context may also retain the original ValueError or
+    raw payload. Neither belongs in a client response. Custom validator messages
+    can interpolate those values, so use a stable message for those failures.
+    """
+    result = []
+    for error in errors:
+        safe = {key: value for key, value in error.items() if key in {"type", "loc", "msg", "url"}}
+        if safe.get("type") in {"value_error", "assertion_error"}:
+            safe["msg"] = "Invalid value"
+        result.append(safe)
+    return result

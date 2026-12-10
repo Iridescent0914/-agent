@@ -10,11 +10,11 @@ from uuid import UUID
 
 from app.services.profile_evidence import PROFILE_QUESTION_TYPES
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import (
-    Assignment, Attempt, KnowledgePoint, PaperInstance, PaperInstanceItem, Question,
+    Assignment, Attempt, ExamPoint, KnowledgePoint, PaperInstance, PaperInstanceItem, Question,
 )
 from app.schemas.profile import EvidenceRef
 from app.schemas.recommendations import (
@@ -496,13 +496,15 @@ def required_question_candidates(
     grades: list[str],
     knowledge_point_codes: list[str] | None = None,
     core_literacies: list[str] | None = None,
+    exam_point_ids: list[UUID] | None = None,
 ) -> list[Candidate]:
     """Load the shared, teacher-scoped pool used by mandatory questions.
 
     Mandatory questions are selected once per assignment, not once per student,
     and only questions explicitly marked ``is_required`` may enter this pool.
-    Knowledge-point and core-literacy filters are independent. When both are
-    provided, a question must match both scopes (their intersection).
+    Knowledge-point, exam-point and core-literacy filters intersect. Multiple
+    exam points form a union; a default point includes legacy NULL assignments
+    under its knowledge point as well as explicit assignments to that point.
     """
 
     filters = [
@@ -510,8 +512,17 @@ def required_question_candidates(
         Question.grade.in_(grades),
         Question.is_required.is_(True),
         Question.archived_at.is_(None),
-            Question.question_type.in_(PROFILE_QUESTION_TYPES),
+        Question.question_type.in_(PROFILE_QUESTION_TYPES),
     ]
+    if exam_point_ids:
+        filters.append(select(ExamPoint.id).where(
+            ExamPoint.id.in_(exam_point_ids),
+            ExamPoint.knowledge_point_key == KnowledgePoint.code,
+            or_(
+                ExamPoint.id == Question.exam_point_id,
+                and_(ExamPoint.is_default.is_(True), Question.exam_point_id.is_(None)),
+            ),
+        ).exists())
     rows = db.execute(
         select(Question, KnowledgePoint)
         .join(KnowledgePoint, KnowledgePoint.id == Question.main_knowledge_point_id)

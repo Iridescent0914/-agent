@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { apiDelete, apiGet } from '../api/client'
 import type { Page, QuestionCatalogChapter, QuestionCatalogStats, QuestionSummary } from '../types'
+import { useTeachingAccess } from '../components/TeachingAccess'
 
 const typeLabel: Record<string, string> = {
   choice: '选择题',
@@ -20,6 +21,8 @@ function cleanPreview(value: string) {
 }
 
 export function QuestionListPage() {
+  const { teacher } = useTeachingAccess()
+  const isAdmin = teacher?.is_admin === true
   const [filterForm] = Form.useForm()
   const [searchParams, setSearchParams] = useSearchParams()
   const [data, setData] = useState<Page<QuestionSummary> | null>(null)
@@ -67,6 +70,7 @@ export function QuestionListPage() {
   }, [])
 
   function deleteQuestion(record: QuestionSummary) {
+    if (!isAdmin) return
     Modal.confirm({
       title: `删除题目 ${record.original_qid}？`,
       content: '题目将退出题库和后续组卷；既有试卷快照与历史作答会保留。',
@@ -120,7 +124,7 @@ export function QuestionListPage() {
       width: 210,
       fixed: 'right',
       render: (_, record) => {
-        const canEdit = record.question_type === 'choice' || record.question_type === 'fill_blank' || record.question_type === 'true_false'
+        const canEdit = isAdmin && (record.question_type === 'choice' || record.question_type === 'fill_blank' || record.question_type === 'true_false')
         const isPending = record.grading_readiness === 'raw_answer_only'
         const label = canEdit ? (isPending ? '去审核' : '撤回/编辑') : '查看'
         return <Space>
@@ -132,7 +136,7 @@ export function QuestionListPage() {
               {label}
             </Button>
           </Link>
-          <Button danger type='text' icon={<DeleteOutlined />} onClick={() => deleteQuestion(record)}>删除</Button>
+          {isAdmin && <Button danger type='text' icon={<DeleteOutlined />} onClick={() => deleteQuestion(record)}>删除</Button>}
         </Space>
       },
     },
@@ -164,6 +168,7 @@ export function QuestionListPage() {
           <Typography.Text type='secondary'>可按年级、章、主属节和节内主属 KP 逐级筛选；只有结构化答案可靠的题目才进入自动组卷池。</Typography.Text>
         </div>
       </div>
+      {!isAdmin && <Alert type="info" showIcon message="正式题库为共享只读资料" description="全局题目修改由管理员维护；你可以在自己的导入批次中审核并入库题目。" />}
       <Row gutter={16}>
         <Col xs={24} md={8}><Card><Statistic title="原始题库" value={stats?.total ?? 0} suffix="组" /></Card></Col>
         <Col xs={12} md={8}><Card><Statistic title="自动组卷池" value={stats?.ready_count ?? 0} suffix="组" valueStyle={{ color: '#237804' }} /></Card></Col>

@@ -1,3 +1,5 @@
+import { requestScope } from './session'
+
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1').replace(/\/$/, '')
 
 export function apiUrl(path: string): string {
@@ -24,28 +26,68 @@ export class ApiError extends Error {
   }
 }
 
-async function apiRequest<T>(path: string, options: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, credentials: 'include' })
-  if (!response.ok) {
-    if (response.status === 401 && !path.startsWith('/import-auth') && !path.startsWith('/question-imports')
-      && !path.startsWith('/teaching-auth')) window.dispatchEvent(new Event('teaching-session-expired'))
-    let message = `请求失败（${response.status}）`
-    let code: string | undefined
-    let details: unknown
-    try {
-      const body = (await response.json()) as ApiErrorShape
-      details = body.details
-      code = body.code
-      const validationMessage = Array.isArray(details)
-        ? details.map((detail: { msg?: string }) => detail.msg).filter(Boolean).join('；') : ''
-      message = validationMessage || body.message || body.detail || message
-    } catch {
-      // Keep the status-based fallback when the server did not return JSON.
+function responseError(status: number, body: ApiErrorShape): ApiError {
+  const details = body.details
+  const validationMessage = Array.isArray(details)
+    ? details.map((detail: { msg?: string }) => detail.msg).filter(Boolean).join('；') : ''
+  return new ApiError(validationMessage || body.message || body.detail || `请求失败（${status}）`, status, body.code, details)
+}
+
+async function apiResponse<T>(path: string, options: RequestInit, read: (response: Response) => Promise<T>): Promise<T> {
+  const authentication = /^\/(?:auth|teaching-auth|import-auth)\//.test(path)
+  const scope = requestScope(options.signal ?? undefined, authentication)
+  try {
+    const response = await fetch(`${API_BASE_URL}${path}`, { ...options, signal: scope.signal, credentials: 'include' })
+    scope.assertCurrent()
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({})) as ApiErrorShape
+      scope.assertCurrent()
+      if (response.status === 401 && !authentication) scope.expire()
+      throw responseError(response.status, body)
     }
-    throw new ApiError(message, response.status, code, details)
-  }
-  if (response.status === 204) return undefined as T
-  return (await response.json()) as T
+    const value = response.status === 204 ? undefined as T : await read(response)
+    scope.assertCurrent()
+    return value
+  } finally { scope.close() }
+}
+
+async function apiRequest<T>(path: string, options: RequestInit): Promise<T> {
+  return apiResponse(path, options, response => response.json() as Promise<T>)
+}
+
+export function apiBlob(path: string, options: RequestInit = {}): Promise<Blob> {
+  return apiResponse(path, options, response => response.blob())
+}
+
+export function apiUploadForm<T>(path: string, body: FormData, onProgress: (percent: number) => void, onStatus?: (status: number) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const scope = requestScope()
+    const request = new XMLHttpRequest()
+    const abort = () => request.abort()
+    const close = () => { scope.signal.removeEventListener('abort', abort); scope.close() }
+    scope.signal.addEventListener('abort', abort, { once: true })
+    request.open('POST', apiUrl(path))
+    request.withCredentials = true
+    request.upload.onprogress = event => {
+      if (event.lengthComputable && !scope.signal.aborted) onProgress(Math.round(event.loaded / event.total * 100))
+    }
+    request.onload = () => {
+      try {
+        scope.assertCurrent()
+        let value: unknown
+        try { value = JSON.parse(request.responseText || '{}') }
+        catch { if (request.status >= 200 && request.status < 300) throw new Error('上传响应格式无效'); value = {} }
+        if (request.status < 200 || request.status >= 300) {
+          if (request.status === 401) scope.expire()
+          reject(responseError(request.status, value as ApiErrorShape))
+        } else { onStatus?.(request.status); resolve(value as T) }
+      } catch (cause) { reject(cause) }
+      finally { close() }
+    }
+    request.onerror = () => { close(); reject(new Error('上传网络错误')) }
+    request.onabort = () => { close(); reject(new DOMException('登录状态已变更', 'AbortError')) }
+    request.send(body)
+  })
 }
 
 export function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -53,13 +95,8 @@ export function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
 }
 
 export async function downloadAssignment(assignmentId: string, filename: string, signal?: AbortSignal): Promise<void> {
-  const response = await fetch(apiUrl(`/assignments/${assignmentId}/export`), { method: 'POST', signal, credentials: 'include' })
-  if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event('teaching-session-expired'))
-    const body = await response.json().catch(() => ({})) as ApiErrorShape
-    throw new Error(body.message || body.detail || `导出失败（${response.status}）`)
-  }
-  const url = URL.createObjectURL(await response.blob())
+  const blob = await apiBlob(`/assignments/${assignmentId}/export`, { method: 'POST', signal })
+  const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
   link.download = filename

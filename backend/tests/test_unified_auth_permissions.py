@@ -1,0 +1,345 @@
+"""Shared authentication and administrator-only catalog changes."""
+
+from contextlib import ExitStack
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+import pytest
+from pypdf import PdfWriter
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import get_settings
+from app.core.database import engine, get_db
+from app.main import app
+from app.models import (
+    Assignment, ExamPoint, ImportTeacher, PaperInstance, PaperInstanceItem,
+    Question, SchoolClass, Student,
+)
+from app.services import import_teacher_auth
+from app.services.assets import (
+    cleanup_orphan_teacher_assets, delete_teacher_asset_if_unreferenced,
+    referenced_teacher_assets,
+)
+from app.services.paper_snapshots import new_item, snapshot_payload
+from app.services.teaching_access import bind_principal
+
+
+PASSWORD = "unified-offline-test-password"
+
+
+@pytest.fixture
+def scope(monkeypatch):
+    assert engine.url.database.endswith("_test")
+    settings = get_settings()
+    monkeypatch.setattr(settings, "app_env", "test")
+    monkeypatch.setattr(settings, "teaching_auth_enabled", True)
+    monkeypatch.setattr(settings, "question_import_auth_enabled", True)
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        factory = sessionmaker(
+            bind=connection, expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
+        )
+        monkeypatch.setattr(import_teacher_auth, "SessionLocal", factory)
+        with factory() as db:
+            teachers = [ImportTeacher(
+                username="unified_" + uuid4().hex[:16],
+                password_hash=import_teacher_auth.hash_password(PASSWORD),
+                is_admin=is_admin, is_active=True,
+            ) for is_admin in (False, False, True)]
+            db.add_all(teachers)
+            template = db.scalar(select(Question).where(
+                Question.archived_at.is_(None),
+                Question.grading_readiness == "machine_ready",
+            ).order_by(Question.original_qid))
+            assert template is not None
+            values = {
+                column.name: deepcopy(getattr(template, column.name))
+                for column in Question.__table__.columns
+                if column.name not in {
+                    "id", "original_qid", "created_at", "updated_at",
+                    "import_batch_id", "import_item_id", "archived_at", "archived_by",
+                }
+            }
+            values.update(original_qid="unified-question-" + uuid4().hex, assets=[])
+            question = Question(**values)
+            db.add(question)
+            db.flush()
+            accounts = [{
+                "id": teacher.id, "username": teacher.username,
+                "is_admin": teacher.is_admin,
+            } for teacher in teachers]
+            question_id, knowledge_point_id = question.id, question.main_knowledge_point_id
+            knowledge_code = question.main_knowledge_point.code
+            default = db.scalar(select(ExamPoint).where(
+                ExamPoint.knowledge_point_key == knowledge_code,
+                ExamPoint.is_default.is_(True),
+            ))
+            assert default is not None
+            default_id = default.id
+            db.commit()
+
+        def database():
+            with factory() as db:
+                try:
+                    yield db
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+
+        app.dependency_overrides[get_db] = database
+        with ExitStack() as stack:
+            clients = [TestClient(app) for _ in accounts]
+            for client in clients:
+                stack.callback(client.close)
+            try:
+                yield {
+                    "factory": factory, "accounts": accounts, "clients": clients,
+                    "question_id": question_id, "knowledge_point_id": knowledge_point_id,
+                    "knowledge_code": knowledge_code, "default_id": default_id,
+                }
+            finally:
+                app.dependency_overrides.pop(get_db, None)
+                transaction.rollback()
+
+
+def login(scope, index=0, prefix="auth"):
+    client = scope["clients"][index]
+    account = scope["accounts"][index]
+    response = client.post(f"/api/v1/{prefix}/login", json={
+        "username": account["username"], "password": PASSWORD,
+    })
+    assert response.status_code == 200, response.text
+    return client
+
+
+@pytest.mark.parametrize("path", [
+    "/questions", "/questions/stats", "/questions/catalog",
+    "/questions/literacy-dimensions", "/questions/{question_id}", "/exam-points/tree",
+])
+def test_shared_catalog_reads_require_login(scope, path):
+    response = scope["clients"][0].get("/api/v1" + path.format(**scope))
+    assert response.status_code == 401, response.text
+
+
+CATALOG_WRITES = [
+    ("POST", "/questions/assets"),
+    ("DELETE", "/questions/assets/00000000000000000000000000000001.png"),
+    ("PUT", "/questions/{question_id}"),
+    ("DELETE", "/questions/{question_id}"),
+    ("PUT", "/questions/{question_id}/review-draft"),
+    ("POST", "/questions/{question_id}/promote"),
+    ("POST", "/questions/{question_id}/withdraw"),
+    ("PUT", "/questions/{question_id}/exam-point"),
+    ("POST", "/exam-points"),
+    ("PUT", "/exam-points/{default_id}"),
+    ("DELETE", "/exam-points/{default_id}"),
+]
+
+
+@pytest.mark.parametrize("method,path", CATALOG_WRITES)
+def test_catalog_writes_reject_anonymous_and_ordinary_teachers(scope, method, path):
+    client = scope["clients"][0]
+    url = "/api/v1" + path.format(**scope)
+    assert client.request(method, url, json={}).status_code == 401
+    login(scope)
+    response = client.request(method, url, json={})
+    assert response.status_code == 403, response.text
+    assert "管理员" in response.json()["message"]
+
+
+def test_ordinary_teacher_reads_shared_questions_and_exam_points(scope):
+    client = login(scope)
+    question = client.get(f"/api/v1/questions/{scope['question_id']}")
+    assert question.status_code == 200, question.text
+    assert question.json()["id"] == str(scope["question_id"])
+    assert client.get("/api/v1/questions").status_code == 200
+    points = client.get("/api/v1/exam-points/knowledge/" + scope["knowledge_code"])
+    assert points.status_code == 200, points.text
+    assert str(scope["default_id"]) in {point["id"] for point in points.json()}
+
+
+def test_ordinary_teacher_keeps_private_import_permissions(scope, tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "question_import_dir", tmp_path / "imports")
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    output = BytesIO()
+    writer.write(output)
+    owner, peer = login(scope), login(scope, 1)
+    uploaded = owner.post(
+        "/api/v1/question-imports", data={"source_mode": "questions_only"},
+        files={"question_file": ("teacher.pdf", output.getvalue(), "application/pdf")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    batch_id = uploaded.json()["id"]
+    assert owner.get(f"/api/v1/question-imports/{batch_id}").status_code == 200
+    assert owner.get("/api/v1/question-imports/page").json()["items"][0]["id"] == batch_id
+    assert peer.get(f"/api/v1/question-imports/{batch_id}").status_code == 404
+    assert peer.get("/api/v1/question-imports/page").json()["total"] == 0
+
+
+def test_admin_can_manage_shared_exam_points_and_archive_question(scope):
+    client = login(scope, 2)
+    created = client.post("/api/v1/exam-points", json={
+        "knowledge_point_key": scope["knowledge_code"],
+        "name": "administrator-exam-" + uuid4().hex,
+    })
+    assert created.status_code == 201, created.text
+    point_id = created.json()["id"]
+    renamed = client.put(f"/api/v1/exam-points/{point_id}", json={
+        "name": "administrator-renamed-" + uuid4().hex,
+    })
+    assert renamed.status_code == 200, renamed.text
+    question_url = f"/api/v1/questions/{scope['question_id']}"
+    detail = client.get(question_url).json()
+    assigned = client.put(question_url + "/exam-point", json={
+        "exam_point_id": point_id,
+        "expected_review_revision": detail["review_revision"],
+    })
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["exam_point_id"] == point_id
+    restored = client.put(question_url + "/exam-point", json={
+        "exam_point_id": str(scope["default_id"]),
+        "expected_review_revision": assigned.json()["review_revision"],
+    })
+    assert restored.status_code == 200, restored.text
+    assert client.delete(f"/api/v1/exam-points/{point_id}").status_code == 204
+    archived = client.request("DELETE", question_url, json={"operator_name": "管理员回归测试"})
+    assert archived.status_code == 200, archived.text
+    assert client.get(question_url).status_code == 404
+
+
+def test_admin_catalog_mutations_and_auth_reject_cross_origin(scope):
+    client = login(scope, 2)
+    headers = {"Origin": "https://untrusted.invalid"}
+    assert client.post("/api/v1/exam-points", headers=headers, json={
+        "knowledge_point_key": scope["knowledge_code"], "name": "cross-origin",
+    }).status_code == 403
+    for prefix in ("auth", "teaching-auth", "import-auth"):
+        assert client.post(f"/api/v1/{prefix}/login", headers=headers, json={
+            "username": scope["accounts"][2]["username"], "password": PASSWORD,
+        }).status_code == 403
+        assert client.post(f"/api/v1/{prefix}/logout", headers=headers).status_code == 403
+    assert client.get("/api/v1/auth/me").status_code == 200
+
+
+@pytest.mark.parametrize("prefix", ["auth", "teaching-auth", "import-auth"])
+def test_auth_aliases_share_identity_cookie_and_logout(scope, prefix):
+    client = login(scope, prefix=prefix)
+    for other in ("auth", "teaching-auth", "import-auth"):
+        response = client.get(f"/api/v1/{other}/me")
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == str(scope["accounts"][0]["id"])
+        assert response.json()["is_admin"] is False
+    canonical = client.get("/api/v1/auth/me").json()
+    assert canonical["auth_enabled"] is True
+    assert set(canonical) == {"id", "username", "is_admin", "auth_enabled", "session"}
+    assert set(canonical["session"]) == {"session_id", "server_time", "idle_expires_at", "absolute_expires_at",
+                                         "idle_timeout_seconds", "warning_seconds", "activity_throttle_seconds"}
+    assert client.post("/api/v1/auth/logout").status_code == 204
+    for other in ("auth", "teaching-auth", "import-auth"):
+        assert client.get(f"/api/v1/{other}/me").status_code == 401
+    assert client.get("/api/v1/questions").status_code == 401
+
+
+def test_canonical_registration_reuses_shared_ordinary_account_rules(scope):
+    client = scope["clients"][0]
+    username = "canonical_signup_" + uuid4().hex[:12]
+    registered = client.post("/api/v1/auth/register", json={
+        "username": username, "password": PASSWORD,
+    })
+    assert registered.status_code == 201, registered.text
+    identity = registered.json()
+    assert identity["username"] == username
+    assert identity["is_admin"] is False and identity["auth_enabled"] is True
+    cookie = registered.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=strict" in cookie and "path=/api/v1" in cookie
+    assert client.get("/api/v1/import-auth/me").json()["id"] == identity["id"]
+    assert client.get("/api/v1/teaching-auth/me").json()["id"] == identity["id"]
+    assert client.post("/api/v1/auth/register", json={
+        "username": "admin", "password": PASSWORD,
+    }).status_code == 409
+    assert client.post("/api/v1/auth/register", json={
+        "username": "forged_admin", "password": PASSWORD, "is_admin": True,
+    }).status_code == 422
+
+
+@pytest.mark.parametrize("disabled", ["teaching_auth_enabled", "question_import_auth_enabled"])
+def test_either_disabled_auth_switch_fails_closed_in_production(scope, monkeypatch, disabled):
+    client = login(scope)
+    monkeypatch.setattr(get_settings(), "app_env", "production")
+    monkeypatch.setattr(get_settings(), disabled, False)
+    for path in ("/questions", "/classes", "/question-imports", "/auth/me", "/teaching-auth/me", "/import-auth/me"):
+        response = client.get("/api/v1" + path)
+        assert response.status_code == 403, (path, response.text)
+    for prefix in ("auth", "teaching-auth", "import-auth"):
+        assert client.post(f"/api/v1/{prefix}/login", json={
+            "username": scope["accounts"][0]["username"], "password": PASSWORD,
+        }).status_code == 403
+
+
+def test_explicit_test_auth_bypass_remains_compatible(scope, monkeypatch):
+    monkeypatch.setattr(get_settings(), "teaching_auth_enabled", False)
+    monkeypatch.setattr(get_settings(), "question_import_auth_enabled", False)
+    client = scope["clients"][0]
+    assert client.get("/api/v1/auth/me").json()["auth_enabled"] is False
+    assert client.get("/api/v1/questions").status_code == 200
+    created = client.post("/api/v1/exam-points", json={
+        "knowledge_point_key": scope["knowledge_code"], "name": "test-bypass-" + uuid4().hex,
+    })
+    assert created.status_code == 201, created.text
+
+
+def test_asset_retention_scans_foreign_papers_without_exposing_them(scope, tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "teacher_asset_dir", tmp_path)
+    filename = uuid4().hex + ".png"
+    source_path = "assets/teacher/" + filename
+    target = tmp_path / filename
+    target.write_bytes(b"historical-shared-question-image")
+    with scope["factory"]() as db:
+        school_class = SchoolClass(
+            teacher_id=scope["accounts"][1]["id"], name="foreign-image-class-" + uuid4().hex,
+        )
+        db.add(school_class)
+        db.flush()
+        student = Student(
+            teacher_id=school_class.teacher_id, class_id=school_class.id,
+            class_name=school_class.name, student_code=uuid4().hex, display_name="foreign student",
+        )
+        assignment = Assignment(
+            teacher_id=school_class.teacher_id, class_id=school_class.id,
+            title="foreign historical paper", chapter_code="math.g6.rational",
+        )
+        db.add_all([student, assignment])
+        db.flush()
+        paper = PaperInstance(
+            assignment_id=assignment.id, student_id=student.id,
+            version_no=1, status="draft", edit_history=[], edit_revision=1,
+        )
+        db.add(paper)
+        db.flush()
+        question = db.get(Question, scope["question_id"])
+        payload = snapshot_payload(question)
+        payload["question_snapshot"]["assets"] = [{"path": source_path}]
+        item = new_item(paper_id=paper.id, order_no=1, payload=payload, selection_audit=None)
+        db.add(item)
+        db.flush()
+        item_id = item.id
+        db.commit()
+
+    with scope["factory"]() as db:
+        bind_principal(db, db.get(ImportTeacher, scope["accounts"][2]["id"]))
+        assert db.get(PaperInstanceItem, item_id) is None
+        assert source_path in referenced_teacher_assets(db)
+        assert db.get(PaperInstanceItem, item_id) is None
+        assert cleanup_orphan_teacher_assets(db, now=datetime.now(timezone.utc) + timedelta(days=30)) == 0
+        assert target.exists()
+        with pytest.raises(RuntimeError, match="历史试卷引用"):
+            delete_teacher_asset_if_unreferenced(db, source_path)
+        assert target.exists()

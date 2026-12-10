@@ -13,7 +13,7 @@ from app.core.database import get_db
 from app.models import ExamPoint, KnowledgePoint, Question
 from app.services.exam_point_catalog import catalog_points, knowledge_point_key
 from app.services.knowledge_catalog import load_catalog
-from app.services.teaching_access import authorize
+from app.services.teaching_access import authorize, require_admin
 
 
 router = APIRouter(prefix="/exam-points", tags=["exam-points"], dependencies=[Depends(authorize)])
@@ -122,7 +122,7 @@ def get_for_knowledge_point(knowledge_point_key: str, db: Session = Depends(get_
     return [_serialize(point, counts.get(point.id, 0)) for point in points]
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, dependencies=[Depends(require_admin)])
 def create_exam_point(request: ExamPointInput, db: Session = Depends(get_db)) -> dict:
     if request.knowledge_point_key not in {key for key, _, _ in catalog_points()}:
         raise HTTPException(status_code=404, detail="知识点不在目录中")
@@ -137,7 +137,7 @@ def create_exam_point(request: ExamPointInput, db: Session = Depends(get_db)) ->
     return _serialize(point)
 
 
-@router.put("/{point_id}")
+@router.put("/{point_id}", dependencies=[Depends(require_admin)])
 def rename_exam_point(point_id: uuid.UUID, request: ExamPointRename, db: Session = Depends(get_db)) -> dict:
     _lock_names(db)
     point = _get_point(db, point_id)
@@ -149,7 +149,7 @@ def rename_exam_point(point_id: uuid.UUID, request: ExamPointRename, db: Session
     return _serialize(point, counts.get(point.id, 0))
 
 
-@router.delete("/{point_id}", status_code=204)
+@router.delete("/{point_id}", status_code=204, dependencies=[Depends(require_admin)])
 def delete_exam_point(point_id: uuid.UUID, db: Session = Depends(get_db)) -> Response:
     _lock_names(db)
     point = _get_point(db, point_id)

@@ -3,6 +3,7 @@ import type { ColumnsType } from 'antd/es/table'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { apiGet, apiPost } from '../api/client'
+import { privateStorageKey } from '../utils/privateStorage'
 
 interface ExtractionPage {
   page_no: number
@@ -59,7 +60,7 @@ const pageLabels: Record<ExtractionPage['status'], string> = {
 
 export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assignmentId: string; refreshKey: string }) {
   const base = `/internal/stage6/assignments/${assignmentId}/grading`
-  const operationKey = `assignment-grading-operation:${assignmentId}`
+  const operationKey = privateStorageKey(`assignment-grading-operation:${assignmentId}`)
   const [overview, setOverview] = useState<GradingOverview | null>(null)
   const [runId, setRunId] = useState<string>()
   const [run, setRun] = useState<GradingRun | null>(null)

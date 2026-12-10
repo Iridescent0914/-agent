@@ -1,8 +1,11 @@
 import { Skeleton } from 'antd'
 import { lazy, Suspense } from 'react'
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Outlet, Route, Routes } from 'react-router-dom'
 import { AppShell } from './components/AppShell'
-import { TeachingAccess, TeachingAccessProvider } from './components/TeachingAccess'
+import { TeachingAccess, TeachingAccessProvider, useTeachingAccess } from './components/TeachingAccess'
+import { AuthPage } from './pages/AuthPage'
+import { AdministratorAccess } from './components/AdministratorAccess'
+import { accountHome } from './utils/authNavigation'
 
 const ClassAnalyticsPage = lazy(() => import('./pages/ClassAnalyticsPage').then((module) => ({ default: module.ClassAnalyticsPage })))
 const AssignmentCreatePage = lazy(() => import('./pages/AssignmentCreatePage').then((module) => ({ default: module.AssignmentCreatePage })))
@@ -22,21 +25,32 @@ const ImportAccessPage = lazy(() => import('./pages/ImportAccessPage').then((mod
 const StudentDetailPage = lazy(() => import('./pages/StudentDetailPage').then((module) => ({ default: module.StudentDetailPage })))
 const StudentListPage = lazy(() => import('./pages/StudentListPage').then((module) => ({ default: module.StudentListPage })))
 const ClassManagementPage = lazy(() => import('./pages/ClassManagementPage').then((module) => ({ default: module.ClassManagementPage })))
+const AdminInvitationsPage = lazy(() => import('./pages/AdminInvitationsPage').then((module) => ({ default: module.AdminInvitationsPage })))
+const AdminOverviewPage = lazy(() => import('./pages/AdminOverviewPage').then((module) => ({ default: module.AdminOverviewPage })))
+
+function AccountHome() {
+  const { teacher } = useTeachingAccess()
+  return <Navigate to={accountHome(teacher?.is_admin === true)} replace />
+}
 
 export default function App() {
   return (
-    <TeachingAccessProvider><AppShell>
+    <TeachingAccessProvider>
       <Suspense fallback={<Skeleton active paragraph={{ rows: 10 }} />}>
         <Routes>
-          <Route path="/" element={<Navigate to="/analytics" replace />} />
+          <Route path="/login" element={<AuthPage />} />
+          <Route path="/register" element={<AuthPage registering />} />
+          <Route element={<TeachingAccess><AppShell><Outlet /></AppShell></TeachingAccess>}>
+          <Route path="/" element={<AccountHome />} />
           <Route path="/questions" element={<QuestionListPage />} />
           <Route path="/question-imports" element={<ImportAccessPage />} />
           <Route path="/questions/:questionId" element={<QuestionDetailPage />} />
-          <Route element={<TeachingAccess />}>
           <Route path="/knowledge-exam-tree" element={<KnowledgeExamTreePage />} />
           <Route path="/analytics" element={<ClassAnalyticsPage />} />
           <Route path="/students" element={<StudentListPage />} />
           <Route path="/classes" element={<ClassManagementPage />} />
+          <Route path="/admin/invitations" element={<AdministratorAccess><AdminInvitationsPage /></AdministratorAccess>} />
+          <Route path="/admin/overview" element={<AdministratorAccess><AdminOverviewPage /></AdministratorAccess>} />
           <Route path="/students/:studentId" element={<StudentDetailPage />} />
           <Route path="/assignments" element={<AssignmentListPage />} />
           <Route path="/assignments/new" element={<AssignmentCreatePage />} />
@@ -48,10 +62,10 @@ export default function App() {
           <Route path="/paper-instances/:paperInstanceId" element={<PaperInstancePage />} />
           <Route path="/grading" element={<GradingQueuePage />} />
           <Route path="/paper-instances/:paperInstanceId/grading" element={<PaperGradingPage />} />
+          <Route path="*" element={<AccountHome />} />
           </Route>
-          <Route path="*" element={<Navigate to="/analytics" replace />} />
         </Routes>
       </Suspense>
-    </AppShell></TeachingAccessProvider>
+    </TeachingAccessProvider>
   )
 }

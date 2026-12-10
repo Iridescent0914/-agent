@@ -7,6 +7,8 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; min-height: 100vh; }
+.auth-session-locked :is(.ant-modal-root, .ant-drawer, .ant-dropdown, .ant-select-dropdown, .ant-popover, .ant-tooltip) { display: none !important; }
+.admin-invitation-workspace, .admin-invitation-workspace > .ant-space-item { min-width: 0; max-width: 100%; }
 a { color: inherit; }
 
 .app-layout { min-height: 100vh; }
@@ -32,6 +34,8 @@ a { color: inherit; }
 .no-margin { margin: 0 !important; }
 .teaching-login { max-width: 440px; margin: 32px auto; }
 .teaching-account { display: flex; justify-content: flex-end; margin-bottom: 16px; overflow-wrap: anywhere; }
+.student-list-workspace, .student-list-workspace > .ant-space-item { min-width: 0; max-width: 100%; }
+.student-list-workspace .student-heading > .ant-space { min-width: 0; max-width: 100%; }
 .table-card .ant-card-body { padding: 0; }
 .table-card .ant-table-cell-fix-right .ant-btn { font-weight: 600; }
 .question-rich-text { white-space: pre-wrap; font-size: 16px; line-height: 2; color: #111827; }
@@ -460,6 +464,8 @@ a { color: inherit; }
   .frozen-answer-page { page: frozen-answer; width: 210mm; height: 297mm; margin: 0; break-before: page; page-break-before: always; break-inside: avoid; }
   .frozen-answer-page img { width: 210mm; height: 297mm; }
 }
+.auth-screen { min-height: 100vh; width: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }
+.auth-card { width: 100%; max-width: 440px; }
 .equivalence-entry { margin-top: 16px; }
 .equivalence-panel { width: 100%; min-width: 0; overflow-wrap: anywhere; }
 .equivalence-panel > .ant-space-item { min-width: 0; max-width: 100%; }

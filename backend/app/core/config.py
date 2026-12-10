@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, SecretStr, model_validator
@@ -16,6 +17,28 @@ class Settings(BaseSettings):
     )
     cors_origins: str = "http://localhost:5173"
     teaching_auth_enabled: bool = True
+    auth_idle_timeout_seconds: int = Field(default=900, ge=60, le=86400)
+    auth_session_lifetime_seconds: int = Field(default=28800, ge=300, le=604800)
+    auth_idle_warning_seconds: int = Field(default=60, ge=1, le=300)
+    auth_activity_throttle_seconds: int = Field(default=60, ge=1, le=300)
+    auth_registration_mode: Literal["invite", "closed", "open"] = "invite"
+    auth_rate_limit_enabled: bool = True
+    auth_login_window_seconds: int = Field(default=600, ge=60, le=3600)
+    auth_login_source_limit: int = Field(default=180, ge=30, le=1000)
+    auth_login_pair_limit: int = Field(default=8, ge=3, le=30)
+    auth_registration_window_seconds: int = Field(default=3600, ge=60, le=86400)
+    auth_registration_source_limit: int = Field(default=60, ge=30, le=500)
+
+    @model_validator(mode="after")
+    def auth_valid_timeouts(self):
+        if self.auth_idle_warning_seconds >= self.auth_idle_timeout_seconds:
+            raise ValueError("登录提前提醒时间必须小于闲置期限")
+        if self.auth_activity_throttle_seconds > self.auth_idle_warning_seconds:
+            raise ValueError("登录活动上报间隔不能超过提前提醒时间")
+        if self.auth_session_lifetime_seconds < self.auth_idle_timeout_seconds:
+            raise ValueError("登录绝对期限不能短于闲置期限")
+        return self
+
     print_frontend_url: str = "http://localhost:5173"
     print_chromium_executable: str = ""
     print_export_timeout_seconds: int = Field(default=600, ge=30, le=1800)

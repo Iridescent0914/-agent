@@ -169,10 +169,15 @@ def _asset_paths(value: Any) -> set[str]:
 
 def referenced_teacher_assets(db: Session) -> set[str]:
     """Collect live and historical references so published paper snapshots stay valid."""
+    # Shared asset retention must include every teacher's historical papers.
+    # Select Core columns only: the caller's ORM ownership scope must remain
+    # intact, and no foreign private ORM objects may enter its identity map.
+    question_assets = Question.__table__.c.assets
+    paper_snapshots = PaperInstanceItem.__table__.c.question_snapshot
     paths: set[str] = set()
-    for assets in db.scalars(select(Question.assets)):
+    for assets in db.scalars(select(question_assets)):
         paths.update(_asset_paths(assets))
-    for snapshot in db.scalars(select(PaperInstanceItem.question_snapshot)):
+    for snapshot in db.scalars(select(paper_snapshots)):
         if isinstance(snapshot, dict):
             paths.update(_asset_paths(snapshot.get("assets")))
     return {path for path in paths if _teacher_asset_filename(path) is not None}

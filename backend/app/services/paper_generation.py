@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     Assignment,
+    ExamPoint,
     KnowledgePoint,
     PaperInstance,
     PaperInstanceItem,
@@ -29,6 +30,7 @@ from app.schemas.recommendations import (
     ScoreParts,
 )
 from app.services.paper_snapshots import load_questions, new_item, snapshot_payload
+from app.services.knowledge_catalog import formal_kp
 from app.services.personalized_preview import preview_personalized_questions
 from app.services.personalized_selection import PersonalizedSelectionResult
 from app.services.recommendations import (
@@ -102,6 +104,52 @@ def _school_class(
     if school_class is None:
         raise LookupError("class not found")
     return school_class
+
+
+def _required_exam_points(db: Session, request: AssignmentPlanRequest) -> list[ExamPoint]:
+    """Validate selected IDs against the current catalog and teacher scope."""
+
+    config = request.filter_config
+    if config is None or not config.required.exam_point_ids:
+        return []
+    points = list(db.scalars(select(ExamPoint).where(
+        ExamPoint.id.in_(config.required.exam_point_ids),
+    )))
+    by_id = {point.id: point for point in points}
+    if set(by_id) != set(config.required.exam_point_ids):
+        raise ValueError("必做题考点不存在，请刷新考点列表后重试")
+    knowledge_points = {
+        point.code: point for point in db.scalars(select(KnowledgePoint).where(
+            KnowledgePoint.code.in_([point.knowledge_point_key for point in points]),
+        ))
+    }
+    for point in points:
+        knowledge_point = knowledge_points.get(point.knowledge_point_key)
+        if knowledge_point is None:
+            raise ValueError("必做题考点所属知识点不存在")
+        if knowledge_point.chapter_code not in config.chapter_codes:
+            raise ValueError("必做题考点不属于所选章节")
+        if (
+            config.required.knowledge_point_codes
+            and point.knowledge_point_key not in config.required.knowledge_point_codes
+        ):
+            raise ValueError("必做题考点不属于所选必做题知识点")
+        try:
+            grade = formal_kp(point.knowledge_point_key)["grade"]
+        except ValueError as exc:
+            raise ValueError("必做题考点所属知识点不在当前目录中") from exc
+        if grade not in config.grade_codes:
+            raise ValueError("必做题考点不属于所选年级")
+    return [by_id[point_id] for point_id in config.required.exam_point_ids]
+
+
+def _exam_point_audit(points: list[ExamPoint]) -> list[dict]:
+    return [{
+        "id": str(point.id),
+        "knowledge_point_key": point.knowledge_point_key,
+        "name": point.name,
+        "is_default": point.is_default,
+    } for point in points]
 
 
 def _validate_personalized_filter(db: Session, request: AssignmentPlanRequest) -> None:
@@ -231,6 +279,7 @@ def preview_assignment(db: Session, request: AssignmentPlanRequest, *,
     at = as_of or datetime.now(timezone.utc)
     students = _students_for_request(db, request)
     school_class = _school_class(db, students, request.class_id)
+    _required_exam_points(db, request)
     _validate_personalized_filter(db, request)
     if request.filter_config is not None:
         required = request.filter_config.required
@@ -242,6 +291,7 @@ def preview_assignment(db: Session, request: AssignmentPlanRequest, *,
         candidates = required_question_candidates(
             db, chapter_codes, request.filter_config.grade_codes,
             scope_codes, required.core_literacies,
+            exam_point_ids=required.exam_point_ids,
         )
         effective_scope_codes = scope_codes or sorted({
             candidate.knowledge_point_code for candidate in candidates
@@ -453,6 +503,10 @@ def preview_assignment(db: Session, request: AssignmentPlanRequest, *,
 
 def request_fingerprint(request: AssignmentCreateRequest) -> str:
     payload = request.model_dump(mode="json", exclude={"idempotency_key"})
+    # Keep retries of requests created before this optional filter was added
+    # compatible with their stored fingerprint.
+    if payload.get("filter_config") and not payload["filter_config"]["required"]["exam_point_ids"]:
+        payload["filter_config"]["required"].pop("exam_point_ids")
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -474,6 +528,7 @@ def create_assignment(db: Session, request: AssignmentCreateRequest, *,
         filter_config=request.filter_config,
     )
     result = preview_assignment(db, plan, as_of=as_of)
+    required_exam_points = _exam_point_audit(_required_exam_points(db, plan))
     personalized_shortfalls = [
         student
         for student in result.students
@@ -528,6 +583,7 @@ def create_assignment(db: Session, request: AssignmentCreateRequest, *,
             "resolved_student_ids": [str(value.student_id) for value in result.students],
             "recommendation_parameters": params,
             "filter_config": filter_config,
+            "required_exam_points": required_exam_points,
             "personalized_score_policy": {
                 "score_source": "computed",
                 "score_type": "rounded_integer",

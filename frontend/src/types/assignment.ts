@@ -3,6 +3,7 @@ import type { Recommendation, RecommendationParams, RecommendedQuestion } from '
 
 export interface RequiredQuestionFilter {
   knowledge_point_codes: string[]
+  exam_point_ids?: string[]
   core_literacies: string[]
   difficulty_counts: Record<string, number>
 }

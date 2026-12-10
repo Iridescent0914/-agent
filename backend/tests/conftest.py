@@ -14,6 +14,10 @@ _test_storage = tempfile.TemporaryDirectory(prefix="math-agent-pytest-")
 _root = Path(_test_storage.name)
 os.environ["QUESTION_IMPORT_AUTH_ENABLED"] = "false"
 os.environ["TEACHING_AUTH_ENABLED"] = "false"
+# Legacy business fixtures bypass admission controls; dedicated security tests
+# explicitly enable invitation mode and shared limits on the isolated database.
+os.environ["AUTH_REGISTRATION_MODE"] = "open"
+os.environ["AUTH_RATE_LIMIT_ENABLED"] = "false"
 for _name, _path in {
     "WEB_ASSET_DIR": _root / "web",
     "TEACHER_ASSET_DIR": _root / "web" / "teacher",

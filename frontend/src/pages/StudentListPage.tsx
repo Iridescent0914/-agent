@@ -101,7 +101,7 @@ export function StudentListPage() {
   ]
 
   return (
-    <Space direction="vertical" size="large" className="page-stack">
+    <Space direction="vertical" size="large" className="page-stack student-list-workspace">
       <div className='student-heading'>
         <div>
           <Typography.Title level={2}>学生管理</Typography.Title>
@@ -134,6 +134,7 @@ export function StudentListPage() {
         <Table
           rowKey="id"
           columns={columns}
+          scroll={{ x: 1100 }}
           dataSource={data?.items || []}
           loading={loading}
           pagination={{

@@ -7,7 +7,7 @@ import {
   SettingOutlined, ThunderboltOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { apiGet, apiPost } from '../api/client'
 import type { ClassSummary, QuestionCatalogChapter } from '../types'
@@ -23,6 +23,7 @@ interface FormValues extends RecommendationParams {
   grade_codes: string[]
   chapter_codes: string[]
   required_knowledge_point_codes: string[]
+  required_exam_point_ids: string[]
   required_core_literacies: string[]
   difficulty_counts: Record<string, number>
   personalized_knowledge_point_codes: string[]
@@ -32,7 +33,7 @@ interface FormValues extends RecommendationParams {
 
 const defaults: Partial<FormValues> = {
   title: '数学作业', class_id: '',
-  grade_codes: [], chapter_codes: [], required_knowledge_point_codes: [],
+  grade_codes: [], chapter_codes: [], required_knowledge_point_codes: [], required_exam_point_ids: [],
   required_core_literacies: [], difficulty_counts: { '1': 0, '2': 6, '3': 0, '4': 0, '5': 0 },
   personalized_knowledge_point_codes: [], primary_competency: undefined,
   history_assignment_id: undefined, new_knowledge_point_codes: [],
@@ -43,6 +44,26 @@ const defaults: Partial<FormValues> = {
 }
 
 type FilterModule = 'required' | 'personalized' | 'history' | null
+
+interface ExamPointOption {
+  id: string
+  name: string
+  knowledge_point_key: string
+  grade: string
+}
+
+interface ExamPointTree {
+  grades: Array<{
+    name: string
+    chapters: Array<{
+      sections: Array<{
+        knowledge_points: Array<{
+          exam_points: Array<{ id: string; name: string; knowledge_point_key: string }>
+        }>
+      }>
+    }>
+  }>
+}
 
 const ALL_KNOWLEDGE_POINTS = '__all_knowledge_points__'
 const ALL_CHAPTER_KNOWLEDGE_POINTS = '__all_chapter_knowledge_points__:'
@@ -93,12 +114,42 @@ export function AssignmentCreatePage() {
   const [chapters, setChapters] = useState<QuestionCatalogChapter[]>([])
   const [literacyDimensions, setLiteracyDimensions] = useState<string[]>([])
   const [catalog, setCatalog] = useState<KnowledgePoint[]>([])
+  const [examPoints, setExamPoints] = useState<ExamPointOption[] | null>(null)
+  const [examPointsLoading, setExamPointsLoading] = useState(false)
+  const [examPointsError, setExamPointsError] = useState<string | null>(null)
+  const examPointsRequest = useRef<AbortController | null>(null)
   const [recentAssignments, setRecentAssignments] = useState<AssignmentListItem[]>([])
   const [activeModule, setActiveModule] = useState<FilterModule>('required')
   const [preview, setPreview] = useState<AssignmentPreview | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const key = useRef(crypto.randomUUID())
+
+  const loadExamPoints = useCallback(async () => {
+    examPointsRequest.current?.abort()
+    const controller = new AbortController()
+    examPointsRequest.current = controller
+    setExamPointsLoading(true)
+    try {
+      const tree = await apiGet<ExamPointTree>('/exam-points/tree', controller.signal)
+      if (controller.signal.aborted) return
+      setExamPoints(tree.grades.flatMap((grade) => grade.chapters.flatMap((chapter) => (
+        chapter.sections.flatMap((section) => section.knowledge_points.flatMap((point) => (
+          point.exam_points.map((examPoint) => ({ ...examPoint, grade: grade.name }))
+        )))
+      ))))
+      setExamPointsError(null)
+    } catch (reason) {
+      if (!controller.signal.aborted) setExamPointsError((reason as Error).message)
+    } finally {
+      if (!controller.signal.aborted) setExamPointsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadExamPoints()
+    return () => examPointsRequest.current?.abort()
+  }, [loadExamPoints])
 
   useEffect(() => {
     Promise.all([
@@ -121,6 +172,7 @@ export function AssignmentCreatePage() {
   }, [form])
 
   const selectedClassId = Form.useWatch('class_id', form)
+  const selectedGradeSelection: string[] = Form.useWatch('grade_codes', form) ?? []
   const selectedChapterSelection = Form.useWatch('chapter_codes', form) ?? []
   const selectedChapterCodes = useMemo(
     () => expandChapterSelection(selectedChapterSelection, chapters),
@@ -218,7 +270,6 @@ export function AssignmentCreatePage() {
   const personalizedKnowledgePointSelectOptions = buildKnowledgePointOptions(
     available, (point) => point.available_question_count,
   )
-  const sectionOptions = Array.from(new Set(selectedChapters.flatMap((item) => item.sections))).map((value) => ({ value, label: value }))
   const coreLiteracyOptions = literacyDimensions.map((value) => ({ value, label: value }))
   const gradeValues = Array.from(new Set(
     chapters.flatMap((item) => item.grades ?? []).filter(isConfiguredGrade),
@@ -279,6 +330,36 @@ export function AssignmentCreatePage() {
     ]
   }
   const selectedRequiredKpCount = expandKnowledgePointSelection(selectedRequiredKps, requiredAvailable).length
+  const requiredExamKnowledgePoints = new Set(
+    selectedRequiredKpCount
+      ? expandKnowledgePointSelection(selectedRequiredKps, requiredAvailable)
+      : requiredAvailable.map((point) => point.code),
+  )
+  const requiredExamGrades = new Set(
+    selectedGradeSelection.includes(ALL_GRADES) ? gradeValues : selectedGradeSelection,
+  )
+  const examPointSelectOptions = requiredAvailable
+    .filter((point) => requiredExamKnowledgePoints.has(point.code) && selectedChapterCodes.includes(point.chapter_code))
+    .map((point) => ({
+      label: point.name,
+      options: (examPoints ?? [])
+        .filter((examPoint) => examPoint.knowledge_point_key === point.code && requiredExamGrades.has(examPoint.grade))
+        .map((examPoint) => ({ value: examPoint.id, label: examPoint.name })),
+    }))
+    .filter((group) => group.options.length > 0)
+  const allowedExamPointIdsKey = JSON.stringify(examPointSelectOptions.flatMap((group) => group.options.map((point) => point.value)))
+
+  useEffect(() => {
+    if (examPoints === null) return
+    const allowed = new Set<string>(JSON.parse(allowedExamPointIdsKey))
+    const selected: string[] = form.getFieldValue('required_exam_point_ids') ?? []
+    const retained = selected.filter((id) => allowed.has(id))
+    if (retained.length !== selected.length) {
+      form.setFieldValue('required_exam_point_ids', retained)
+      setPreview(null)
+    }
+  }, [allowedExamPointIdsKey, examPoints, form])
+
   const selectedPersonalizedKpCount = expandKnowledgePointSelection(selectedPersonalizedKps, available).length
   const selectedPersonalizedKpCodes = expandKnowledgePointSelection(selectedPersonalizedKps, available)
   const personalizedCompetencies = Array.from(new Set(
@@ -337,6 +418,7 @@ export function AssignmentCreatePage() {
       knowledge_point_codes: expandKnowledgePointSelection(
         values.required_knowledge_point_codes ?? [], requiredAvailable,
       ),
+      exam_point_ids: values.required_exam_point_ids ?? [],
       core_literacies: values.required_core_literacies ?? [],
       difficulty_counts: values.difficulty_counts ?? defaults.difficulty_counts ?? {},
     },
@@ -503,10 +585,20 @@ export function AssignmentCreatePage() {
         <div hidden={activeModule !== 'required'}>
           <Card size="small" className="assignment-filter-panel" title="必做题筛选" extra={<Button type="link" onClick={() => setActiveModule(null)}>收起</Button>}>
           <div className="assignment-filter-grid">
-            <Form.Item label="节（知识点，可选）" name="required_knowledge_point_codes"><Select mode="multiple" showSearch optionFilterProp="label" options={requiredKnowledgePointSelectOptions} onChange={handleKnowledgePointChange} placeholder="不选表示覆盖所选章节" /></Form.Item>
+            <Form.Item label="知识点（可选）" name="required_knowledge_point_codes"><Select mode="multiple" showSearch optionFilterProp="label" options={requiredKnowledgePointSelectOptions} onChange={handleKnowledgePointChange} placeholder="不选表示覆盖所选章节" /></Form.Item>
+            <Form.Item label="考点（可选，可多选）" name="required_exam_point_ids">
+              <Select
+                mode="multiple" showSearch allowClear optionFilterProp="label"
+                options={examPointSelectOptions} loading={examPointsLoading}
+                onOpenChange={(open) => { if (open) void loadExamPoints() }}
+                placeholder="不选表示不限制考点"
+                notFoundContent={examPointsLoading ? '正在加载考点…' : '当前范围暂无考点'}
+              />
+            </Form.Item>
             <Form.Item label="核心素养（可选，可多选）" name="required_core_literacies"><Select mode="multiple" options={coreLiteracyOptions} placeholder="可独立选择核心素养，与知识点取交集" /></Form.Item>
           </div>
-          {sectionOptions.length > 0 && <Typography.Text type="secondary">已按所选章节提供节与知识点选项</Typography.Text>}
+          {examPointsError && <Alert type="warning" showIcon message="考点加载失败" description={examPointsError} action={<Button size="small" onClick={() => void loadExamPoints()}>重新加载</Button>} />}
+          <Typography.Text type="secondary">考点随所选年级、章节和知识点更新；多个考点可同时选用，不选表示不限制考点。</Typography.Text>
           <Divider plain><SettingOutlined /> 按难度设置必做题数量</Divider>
           <div className="difficulty-count-grid">{[1, 2, 3, 4, 5].map((difficulty) => <Form.Item key={difficulty} label={`${difficulty} 星`} name={['difficulty_counts', String(difficulty)]} initialValue={difficulty === 2 ? 6 : 0}><InputNumber min={0} max={30} precision={0} /></Form.Item>)}</div>
           </Card>
@@ -573,7 +665,7 @@ export function AssignmentCreatePage() {
           pagination={false}
         />
       </Card>}
-      {sharedRequiredItems.length === 0 && <Alert type="warning" showIcon message="当前筛选条件没有可用的必做题" description="请减少难度题量，或放宽年级、章节、知识点和核心素养筛选范围。" />}
+      {sharedRequiredItems.length === 0 && <Alert type="warning" showIcon message="当前筛选条件没有可用的必做题" description="请减少难度题量，或放宽年级、章节、知识点、考点和核心素养筛选范围。" />}
       <div className="assignment-generate-action"><Typography.Text type="secondary">{personalizedShortfallStudentCount ? '请先处理个性化缺题；完整后才能生成正式草稿。' : '确认预检结果后，系统将按创建时的最新素养分重新选题并冻结审计。'}</Typography.Text><Button type="primary" size="large" onClick={generate} loading={loading} disabled={personalizedShortfallStudentCount > 0}>确认并生成草稿</Button></div>
     </Card>}
   </Space>

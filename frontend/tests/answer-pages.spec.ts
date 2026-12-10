@@ -55,7 +55,7 @@ async function mockWorkspace(page: Page, { failSecond = false, archived = false,
   await page.route('**/api/v1/**', async route => {
     const request = route.request()
     const url = new URL(request.url()).pathname
-    if (url.endsWith('/teaching-auth/me')) return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
+    if (url.endsWith('/auth/me')) return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
     if (url.endsWith('/internal/stage6/status')) return route.fulfill({ json: { enabled: true } })
     if (url.endsWith('/submission')) return route.fulfill({ json: { student_code: 'S001', instance_code: 'PAPER-001', version_no: 1, is_active: !archived,
       assignment_id: 'assignment-test', submission_id: submitted ? 'saved-grade' : null } })
@@ -425,7 +425,7 @@ test('disabled stage or failed status never exposes the retired recognition flow
   let fail = true
   const requests: string[] = []
   await page.route('**/api/v1/**', route => {
-    if (new URL(route.request().url()).pathname.endsWith('/teaching-auth/me')) return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
+    if (new URL(route.request().url()).pathname.endsWith('/auth/me')) return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
     requests.push(new URL(route.request().url()).pathname)
     return route.fulfill({ status: fail ? 503 : 200, json: fail ? { message: '暂时不可用' } : { enabled: false } })
   })

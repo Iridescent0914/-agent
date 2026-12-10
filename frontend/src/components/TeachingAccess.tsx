@@ -1,121 +1,305 @@
-import { Alert, Button, Card, Form, Input, Space, Spin, Typography } from 'antd'
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Outlet, useLocation } from 'react-router-dom'
+import { Alert, Button, Modal, Space, Spin, Typography, message } from 'antd'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Link, Navigate, Outlet, useLocation } from 'react-router-dom'
 import { ApiError, apiGet, apiPost } from '../api/client'
-import { TeacherRegistration } from './TeacherRegistration'
+import { changeSession, sessionGeneration } from '../api/session'
+import { frozenExportPath, safeReturnTo } from '../utils/authNavigation'
+import { clearPrivateTaskStorage } from '../utils/privateStorage'
+import { mergeSession, sessionDeadline, type SessionMetadata } from '../types/auth'
+import { IdleSessionWarning, useIdleSession } from './IdleSession'
 
-interface Teacher { id: string; username: string; is_admin: boolean; auth_enabled: boolean }
+export interface Teacher { id: string; username: string; is_admin: boolean; auth_enabled?: boolean; session?: SessionMetadata }
+type Status = 'checking' | 'authenticated' | 'anonymous' | 'error'
 interface AccessState {
-  teacher: Teacher | null; checking: boolean; error: string
-  refresh: () => Promise<void>; login: (values: { username: string; password: string }) => Promise<void>
-  register: (values: { username: string; password: string }) => Promise<void>
+  teacher: Teacher | null; status: Status; error: string; locked: boolean
+  refresh: () => Promise<void>; retry: () => Promise<void>
+  login: (values: { username: string; password: string }) => Promise<void>
+  register: (values: { username: string; password: string; invite_code?: string }) => Promise<void>
   logout: () => Promise<void>
 }
 const Access = createContext<AccessState | null>(null)
+const channelName = 'math-agent:auth'
+const storageEventKey = 'math-agent:auth-event'
+// Event IDs are deduplication hints, never credentials. The isolated PDF
+// renderer also loads this module on an internal HTTP origin.
+const eventId = () => typeof crypto.randomUUID === 'function'
+  ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('')
 
 export function TeachingAccessProvider({ children }: { children: ReactNode }) {
   const [teacher, setTeacher] = useState<Teacher | null>(null)
-  const [checking, setChecking] = useState(true)
+  const [status, setStatus] = useState<Status>('checking')
   const [error, setError] = useState('')
+  const [retryLogout, setRetryLogout] = useState(false)
+  const [locked, setLocked] = useState(false)
+  // AntD renders business dialogs/dropdowns in body portals outside the hidden
+  // workspace. Keep those hidden too while server session verification is pending.
+  useLayoutEffect(() => {
+    document.body.classList.toggle('auth-session-locked', locked)
+    return () => document.body.classList.remove('auth-session-locked')
+  }, [locked])
+  const lockedRef = useRef(false)
+  const verifying = useRef(false)
+  const verifyRef = useRef<() => Promise<void>>(async () => undefined)
+  const clockOffset = useRef(0)
+  const lastActivity = useRef({ sessionId: '', at: 0 })
+  const activityRequest = useRef<object | null>(null)
+  const teacherRef = useRef<Teacher | null>(null)
   const generation = useRef(0)
-  const refresh = useCallback(async () => {
-    const current = ++generation.current
-    try {
-      const value = await apiGet<Teacher>('/teaching-auth/me')
-      if (current === generation.current) { setTeacher(value); setError('') }
-    } catch (cause) {
-      if (current === generation.current) {
-        setTeacher(null)
-        setError(cause instanceof ApiError && cause.status === 401 ? '' : '无法检查登录状态，请重试')
-      }
-    } finally { if (current === generation.current) setChecking(false) }
+  const authenticating = useRef(false)
+  const pendingLogout = useRef(false)
+  const source = useRef(eventId())
+  const channel = useRef<BroadcastChannel | null>(null)
+  const seenEvents = useRef(new Set<string>())
+
+  const clearPage = useCallback(() => {
+    changeSession(null)
+    teacherRef.current = null
+    setTeacher(null)
+    lockedRef.current = false; setLocked(false)
+    Modal.destroyAll()
+    message.destroy()
   }, [])
+  const mergeTeacher = useCallback((value: Teacher): Teacher => {
+    const previous = teacherRef.current
+    if (previous?.id === value.id && previous.session && value.session
+      && previous.session.session_id === value.session.session_id) {
+      if (Date.parse(previous.session.server_time) > Date.parse(value.session.server_time)) return previous
+      return { ...value, session: mergeSession(previous.session, value.session) }
+    }
+    return value
+  }, [])
+  const updateTeacher = useCallback((incoming: Teacher) => {
+    const value = mergeTeacher(incoming)
+    const oldSession = teacherRef.current?.session
+    if (value.session) {
+      if (oldSession?.session_id !== value.session.session_id || oldSession.server_time !== value.session.server_time) {
+        clockOffset.current = Date.parse(value.session.server_time) - Date.now()
+      }
+      if (lastActivity.current.sessionId !== value.session.session_id) {
+        const lastTouch = Date.parse(value.session.idle_expires_at) - value.session.idle_timeout_seconds * 1000
+        lastActivity.current = { sessionId: value.session.session_id,
+          at: Date.now() - Math.max(0, Date.parse(value.session.server_time) - lastTouch) }
+      }
+    }
+    teacherRef.current = value
+    setTeacher(value)
+  }, [mergeTeacher])
+  const establish = useCallback((value: Teacher) => {
+    clearPrivateTaskStorage()
+    changeSession(value.id)
+    lockedRef.current = false; setLocked(false)
+    updateTeacher(value); setError(''); setStatus('authenticated'); setRetryLogout(false)
+  }, [updateTeacher])
+  const announce = useCallback((session?: SessionMetadata) => {
+    const event = { source: source.current, id: eventId(), ...(session ? { kind: 'activity', session } : {}) }
+    channel.current?.postMessage(event)
+    try { localStorage.setItem(storageEventKey, JSON.stringify(event)) } catch { /* BroadcastChannel still works. */ }
+  }, [])
+  const expire = useCallback(() => {
+    generation.current++
+    clearPrivateTaskStorage(teacherRef.current?.id)
+    clearPage(); setStatus('anonymous'); setError(''); setRetryLogout(false)
+    announce()
+  }, [announce, clearPage])
+  const refresh = useCallback(async (blocking = true) => {
+    if (authenticating.current || pendingLogout.current) return
+    if (lockedRef.current) { await verifyRef.current(); return }
+    const session = teacherRef.current?.session
+    if (session && sessionDeadline(session) <= Date.now() + clockOffset.current) { await verifyRef.current(); return }
+    const current = ++generation.current
+    if (blocking) { clearPage(); setStatus('checking'); setError(''); setRetryLogout(false) }
+    try {
+      const value = mergeTeacher(await apiGet<Teacher>('/auth/me'))
+      if (current === generation.current) {
+        if (!blocking && teacherRef.current?.id === value.id && teacherRef.current.is_admin === value.is_admin
+          && teacherRef.current.session?.session_id === value.session?.session_id) {
+          updateTeacher(value); setError(''); setStatus('authenticated')
+        } else establish(value)
+      }
+    } catch (cause) {
+      if (current !== generation.current) return
+      clearPage()
+      if (cause instanceof ApiError && cause.status === 401) setStatus('anonymous')
+      else {
+        setStatus('error')
+        setError(cause instanceof ApiError && cause.status === 403
+          ? '当前账号无权进入系统，请联系管理员' : '无法确认登录状态，请检查网络后重试')
+      }
+    }
+  }, [clearPage, establish, mergeTeacher, updateTeacher])
+
+  const verifyIdle = useCallback(async () => {
+    if (verifying.current || pendingLogout.current || authenticating.current || !teacherRef.current) return
+    verifying.current = true
+    const previous = teacherRef.current
+    const current = ++generation.current
+    clearPrivateTaskStorage(previous.id)
+    changeSession(null)
+    lockedRef.current = true; setLocked(true); setError('')
+    Modal.destroyAll(); message.destroy()
+    try {
+      const value = mergeTeacher(await apiGet<Teacher>('/auth/me'))
+      if (current !== generation.current) return
+      if (value.session && sessionDeadline(value.session) <= Date.parse(value.session.server_time)) { expire(); return }
+      if (previous.id === value.id && previous.session?.session_id === value.session?.session_id) {
+        changeSession(value.id)
+        updateTeacher(value)
+        lockedRef.current = false; setLocked(false); setError('')
+      } else establish(value)
+    } catch (cause) {
+      if (current !== generation.current) return
+      if (cause instanceof ApiError && cause.status === 401) expire()
+      else setError(cause instanceof ApiError && cause.status === 403
+        ? '当前账号无权进入系统，请联系管理员' : '无法确认会话是否仍然有效，请检查网络后重试')
+    } finally { verifying.current = false }
+  }, [establish, expire, mergeTeacher, updateTeacher])
+  verifyRef.current = verifyIdle
+
+  const activity = useCallback(async (force = false) => {
+    const previous = teacherRef.current
+    const session = previous?.session
+    if (!previous || !session || lockedRef.current || pendingLogout.current || authenticating.current
+      || document.visibilityState !== 'visible' || activityRequest.current) return
+    if (sessionDeadline(session) <= Date.now() + clockOffset.current) { await verifyIdle(); return }
+    if (!force && Date.now() - lastActivity.current.at < session.activity_throttle_seconds * 1000) return
+    lastActivity.current = { sessionId: session.session_id, at: Date.now() }
+    const request = {}
+    activityRequest.current = request
+    const started = sessionGeneration()
+    try {
+      const value = await apiPost<Teacher>('/auth/activity', {})
+      if (started !== sessionGeneration() || teacherRef.current?.session?.session_id !== session.session_id) return
+      if (value.id !== previous.id || value.session?.session_id !== session.session_id) { await verifyIdle(); return }
+      updateTeacher(value)
+      announce(value.session)
+    } catch (cause) {
+      if (started !== sessionGeneration() || cause instanceof DOMException && cause.name === 'AbortError') return
+      if (cause instanceof ApiError && cause.status === 401) expire()
+      else {
+        generation.current++
+        clearPrivateTaskStorage(previous.id)
+        changeSession(null)
+        lockedRef.current = true; setLocked(true)
+        setError(cause instanceof ApiError && cause.status === 403
+          ? '当前账号无权继续此会话，请联系管理员' : '无法确认会话是否仍然有效，请检查网络后重试')
+      }
+    } finally { if (activityRequest.current === request) activityRequest.current = null }
+  }, [announce, expire, updateTeacher, verifyIdle])
+  const remaining = useIdleSession(teacher?.session, status === 'authenticated' && !locked && teacher?.auth_enabled !== false,
+    clockOffset.current, activity, verifyIdle)
+
   useEffect(() => {
-    if (window.__PAPER_EXPORT__) { setChecking(false); return }
-    void refresh()
-    const expire = () => { generation.current++; setTeacher(null); setChecking(false) }
-    const focus = () => { void refresh() }
-    window.addEventListener('teaching-session-expired', expire)
+    // Isolated server print views never establish API authentication.
+    if (frozenExportPath(window.location.pathname)) setStatus('anonymous')
+    else void refresh()
+    const focus = () => { if (!frozenExportPath(window.location.pathname)) void refresh(false) }
+    const receive = (event: { source?: string; id?: string; kind?: string; session?: SessionMetadata }) => {
+      if (!event.id || event.source === source.current || seenEvents.current.has(event.id)) return
+      seenEvents.current.add(event.id)
+      if (seenEvents.current.size > 100) seenEvents.current.delete(seenEvents.current.values().next().value!)
+      // Deadlines are shared only after a successful activity response. Validate
+      // this public session ID and confirm with the server before applying it.
+      if (event.kind === 'activity') {
+        if (event.session?.session_id === teacherRef.current?.session?.session_id) void refresh(false)
+      } else void refresh()
+    }
+    const storage = (event: StorageEvent) => {
+      if (event.key !== storageEventKey || !event.newValue) return
+      try { receive(JSON.parse(event.newValue)) } catch { /* Ignore unrelated/invalid messages. */ }
+    }
+    const visibility = () => { if (document.visibilityState === 'visible') focus() }
+    if ('BroadcastChannel' in window) {
+      channel.current = new BroadcastChannel(channelName)
+      channel.current.onmessage = event => receive(event.data ?? {})
+    }
+    window.addEventListener('session-expired', expire)
     window.addEventListener('focus', focus)
+    window.addEventListener('storage', storage)
+    document.addEventListener('visibilitychange', visibility)
     return () => {
       generation.current++
-      window.removeEventListener('teaching-session-expired', expire)
+      changeSession(null)
+      channel.current?.close(); channel.current = null
+      window.removeEventListener('session-expired', expire)
       window.removeEventListener('focus', focus)
+      window.removeEventListener('storage', storage)
+      document.removeEventListener('visibilitychange', visibility)
     }
-  }, [refresh])
-  const establishSession = async (path: string, values: { username: string; password: string }) => {
+  }, [expire, refresh])
+
+  const establishSession = async (path: string, values: { username: string; password: string; invite_code?: string }) => {
     const current = ++generation.current
-    const value = await apiPost<Teacher>(path, values)
-    if (current === generation.current) { setTeacher(value); setError(''); setChecking(false) }
+    pendingLogout.current = false
+    authenticating.current = true
+    clearPage()
+    try {
+      const value = await apiPost<Teacher>(path, values)
+      if (current === generation.current) { establish(value); announce() }
+    } finally { authenticating.current = false }
   }
-  const login = (values: { username: string; password: string }) => establishSession('/teaching-auth/login', values)
-  const register = (values: { username: string; password: string }) => establishSession('/teaching-auth/register', values)
   const logout = async () => {
-    generation.current++
-    await apiPost('/teaching-auth/logout', {})
-    setTeacher(null); setError('')
+    const current = ++generation.current
+    pendingLogout.current = true
+    authenticating.current = true
+    clearPrivateTaskStorage(teacherRef.current?.id)
+    clearPage(); setStatus('checking'); setError('')
+    try {
+      await apiPost('/auth/logout', {})
+      if (current === generation.current) {
+        pendingLogout.current = false
+        setStatus('anonymous'); setRetryLogout(false); announce()
+      }
+    } catch {
+      if (current === generation.current) {
+        setStatus('error'); setError('退出登录未完成，请重试退出登录'); setRetryLogout(true)
+      }
+    } finally { authenticating.current = false }
   }
-  return <Access.Provider value={{ teacher, checking, error, refresh, login, register, logout }}>{children}</Access.Provider>
+  const warning = status === 'authenticated' && teacher && !locked && remaining !== null && remaining > 0
+    && remaining <= (teacher?.session?.warning_seconds ?? 60) ? remaining : null
+  return <Access.Provider value={{ teacher, status, error, locked, refresh,
+    retry: retryLogout ? logout : locked ? verifyIdle : refresh,
+    login: values => establishSession('/auth/login', values),
+    register: values => establishSession('/auth/register', values), logout }}>{children}
+    <IdleSessionWarning seconds={warning} onContinue={() => activity(true)} onLogout={logout} />
+  </Access.Provider>
+}
+
+export function useTeachingAccess() {
+  const access = useContext(Access)
+  if (!access) throw new Error('登录状态尚未初始化')
+  return access
+}
+
+export function SessionStatus() {
+  const access = useTeachingAccess()
+  if ((access.locked && !access.error) || access.status === 'checking') return <div className="auth-screen"><Spin tip="检查登录状态"><div style={{ minHeight: 160 }} /></Spin></div>
+  if (access.status === 'error' || access.locked && access.error) return <div className="auth-screen"><Alert type="error" showIcon message={access.error}
+    action={<Button aria-label="重试" onClick={() => void access.retry()}>重试</Button>} /></div>
+  return null
 }
 
 export function TeachingAccount() {
-  const access = useContext(Access)
-  const location = useLocation()
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  if (!access?.teacher || !access.teacher.auth_enabled) return null
-  if (location.pathname.startsWith('/questions') || location.pathname.startsWith('/question-imports')) return null
-  const logout = async () => {
-    setBusy(true); setError('')
-    try { await access.logout() }
-    catch { setError('退出失败，请重试') }
-    finally { setBusy(false) }
-  }
+  const access = useTeachingAccess()
+  if (!access.teacher) return null
   return <Space wrap className="teaching-account">
     <span>当前教师：{access.teacher.username}</span>
-    <Button size="small" onClick={logout} loading={busy}>退出登录</Button>
-    {error && <Typography.Text type="danger">{error}</Typography.Text>}
+    {access.teacher.is_admin && <Typography.Text type="secondary">管理员</Typography.Text>}
+    {access.teacher.is_admin && <Link to="/admin/overview">管理员看板</Link>}
+    {access.teacher.is_admin && <Link to="/admin/invitations">注册邀请</Link>}
+    <Button data-session-action size="small" onClick={() => void access.logout()}>退出登录</Button>
   </Space>
 }
 
-export function TeachingAccess() {
-  const access = useContext(Access)!
+export function TeachingAccess({ children }: { children?: ReactNode }) {
+  const access = useTeachingAccess()
   const location = useLocation()
-  const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState('')
-  const [registering, setRegistering] = useState(false)
-  // Re-check a session established/changed in the separately maintained import
-  // module when entering another teaching page. It uses the same account ID.
-  useEffect(() => { if (!window.__PAPER_EXPORT__) void access.refresh() }, [location.pathname, access.refresh])
-  const frozenPrint = location.pathname.endsWith('/print')
-    && location.pathname === `/paper-instances/${window.__PAPER_EXPORT__?.view.paper_instance_id}/print`
-  if (frozenPrint) return <Outlet />
-  if (access.checking) return <Spin tip="检查教学登录状态"><div style={{ minHeight: 200 }} /></Spin>
-  if (access.teacher) return <div key={access.teacher.id}><Outlet /></div>
-  if (registering) return <Card title="注册教师账号" className="teaching-login">
-    <TeacherRegistration onRegister={async values => { await access.register(values); setRegistering(false) }}
-      onBack={() => { setRegistering(false); setError('') }} />
-  </Card>
-  const login = async (values: { username: string; password: string }) => {
-    setSubmitting(true); setError('')
-    try { await access.login(values) }
-    catch (cause) { setError(cause instanceof Error ? cause.message : '登录失败') }
-    finally { setSubmitting(false) }
+  if (frozenExportPath(location.pathname)) return <Outlet />
+  if (access.status === 'checking' || access.status === 'error') return <SessionStatus />
+  if (!access.teacher) {
+    const target = safeReturnTo(`${location.pathname}${location.search}${location.hash}`)
+    return <Navigate to={`/login?returnTo=${encodeURIComponent(target)}`} replace />
   }
-  return <Card title="教学账号登录" className="teaching-login">
-    <Typography.Paragraph>登录后可使用班级学情、学生学情、组卷和批改，无需重复登录。</Typography.Paragraph>
-    {(error || access.error) && <Alert type="error" showIcon message={error || access.error} style={{ marginBottom: 16 }} />}
-    <Form layout="vertical" onFinish={login} autoComplete="on">
-      <Form.Item label="教师账号" name="username" rules={[{ required: true, message: '请输入教师账号' }]}>
-        <Input autoComplete="username" maxLength={80} />
-      </Form.Item>
-      <Form.Item label="密码" name="password" rules={[{ required: true, message: '请输入密码' }]}>
-        <Input.Password autoComplete="current-password" maxLength={128} />
-      </Form.Item>
-      <Button type="primary" htmlType="submit" aria-label="登录教学模块" loading={submitting} disabled={submitting} block>登录教学模块</Button>
-    </Form>
-    <Button type="link" disabled={submitting} onClick={() => { setError(''); setRegistering(true) }}>注册教师账号</Button>
-    <Typography.Paragraph type="secondary">已有题目导入账号可直接登录。新注册账号只显示自己的教学资料。</Typography.Paragraph>
-    {access.error && <Button type="link" onClick={() => void access.refresh()}>重新检查登录状态</Button>}
-  </Card>
+  return <><div key={access.teacher.id} style={{ display: access.locked ? 'none' : undefined }} aria-hidden={access.locked || undefined}>{children ?? <Outlet />}</div>
+    {access.locked && <SessionStatus />}</>
 }

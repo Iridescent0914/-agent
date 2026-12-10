@@ -151,10 +151,14 @@ class ImportTeacher(TimestampMixin, Base):
 
 class ImportTeacherSession(TimestampMixin, Base):
     __tablename__ = "import_teacher_sessions"
+    __table_args__ = (UniqueConstraint("session_id", name="uq_import_teacher_sessions_session_id"),)
 
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     teacher_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("import_teachers.id", ondelete="CASCADE"), nullable=False, index=True)
+    # This public identifier coordinates tabs; only the hashed cookie authenticates.
+    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), default=uuid.uuid4, nullable=False)
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
 
 

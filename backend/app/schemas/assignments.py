@@ -21,6 +21,7 @@ class RequiredQuestionFilter(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     knowledge_point_codes: list[str] = Field(default_factory=list, max_length=54)
+    exam_point_ids: list[UUID] = Field(default_factory=list, max_length=1000)
     core_literacies: list[str] = Field(default_factory=list, max_length=32)
     difficulty_counts: dict[str, int] = Field(default_factory=dict)
 
@@ -94,6 +95,8 @@ class AssignmentFilterConfig(BaseModel):
             raise ValueError("chapter_codes must not contain duplicates")
         if len(set(self.required.knowledge_point_codes)) != len(self.required.knowledge_point_codes):
             raise ValueError("required knowledge points must not contain duplicates")
+        if len(set(self.required.exam_point_ids)) != len(self.required.exam_point_ids):
+            raise ValueError("required exam points must not contain duplicates")
         if len(set(self.personalized.knowledge_point_codes)) != len(self.personalized.knowledge_point_codes):
             raise ValueError("personalized knowledge points must not contain duplicates")
         return self

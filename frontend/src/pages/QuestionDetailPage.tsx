@@ -10,6 +10,7 @@ import { QuestionOptions } from '../components/QuestionOptions'
 import { QuestionContentEditor } from '../components/QuestionContentEditor'
 import type { QuestionDetail } from '../types'
 import { answerMatchTypeLabel } from '../utils/gradingLabels'
+import { useTeachingAccess } from '../components/TeachingAccess'
 
 const typeLabel: Record<string, string> = {
   choice: '选择题',
@@ -87,6 +88,8 @@ function ExamPointSelector({ question, onUpdated }: { question: QuestionDetail; 
 }
 
 export function QuestionDetailPage() {
+  const { teacher } = useTeachingAccess()
+  const isAdmin = teacher?.is_admin === true
   const { questionId } = useParams()
   const [question, setQuestion] = useState<QuestionDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -108,6 +111,7 @@ export function QuestionDetailPage() {
   return (
     <Space direction="vertical" size="large" className="page-stack">
       <div><Link to="/questions"><Button icon={<ArrowLeftOutlined />}>返回题库</Button></Link></div>
+      {!isAdmin && <Alert type="info" showIcon message="正式题库为共享只读资料" description="题干、答案和考点由管理员统一维护；自己的导入批次仍可正常审核入库。" />}
       <Card>
         <Space direction="vertical" size="middle" className="full-width">
           <Space wrap>
@@ -118,7 +122,7 @@ export function QuestionDetailPage() {
             {question.grading_readiness === 'machine_ready'
               ? <Tag color="green">自动组卷池</Tag>
               : <Tag color="orange">待入库验证</Tag>}
-            <QuestionContentEditor question={question} onUpdated={setQuestion} />
+            {isAdmin && <QuestionContentEditor question={question} onUpdated={setQuestion} />}
           </Space>
           {question.grading_readiness !== 'machine_ready' && (
             <Alert
@@ -133,7 +137,7 @@ export function QuestionDetailPage() {
             />
           )}
           {question.answer_normalization_rule.final_answer_only === true && <Alert type="info" showIcon message="保留最终答案匹配能力，供后续视觉识别专项验证；本题不进入日常自动组卷池，不参与当前画像评分。含 n 的表达式按 n 为正整数核对等价性，不评计算过程分。" />}
-          {(question.question_type === 'choice' || question.question_type === 'fill_blank' || question.question_type === 'true_false') && (
+          {isAdmin && (question.question_type === 'choice' || question.question_type === 'fill_blank' || question.question_type === 'true_false') && (
               <div className={'question-review-action' + (question.grading_readiness === 'machine_ready' ? ' is-ready' : '')}>
                 <QuestionReviewEditor question={question} onUpdated={setQuestion} />
                 <Typography.Text type="secondary">
@@ -163,7 +167,7 @@ export function QuestionDetailPage() {
             <Descriptions.Item label="章">{question.chapter.name}</Descriptions.Item>
             <Descriptions.Item label="主属节">{question.section}</Descriptions.Item>
             <Descriptions.Item label="节内主属 KP">{question.main_knowledge_point.name}</Descriptions.Item>
-            <Descriptions.Item label="考点"><ExamPointSelector question={question} onUpdated={setQuestion} /></Descriptions.Item>
+            <Descriptions.Item label="考点">{isAdmin ? <ExamPointSelector question={question} onUpdated={setQuestion} /> : question.exam_point_name}</Descriptions.Item>
             <Descriptions.Item label="核心素养">{question.core_literacy}</Descriptions.Item>
             <Descriptions.Item label="是否为必做题">{question.is_required ? '是' : '否'}</Descriptions.Item>
             <Descriptions.Item label={sourceNumberLabel[question.source_number_kind]}>{question.source_question_number}</Descriptions.Item>

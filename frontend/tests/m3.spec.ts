@@ -198,7 +198,7 @@ test('required filters use catalog grades and required-only inventory', async ({
   await grade.press('Escape')
 
   await page.getByRole('button', { name: /必做题/ }).click()
-  const requiredKnowledge = page.getByRole('combobox', { name: '节（知识点，可选）' })
+  const requiredKnowledge = page.getByRole('combobox', { name: '知识点（可选）' })
   await requiredKnowledge.click()
   await expect(
     page.locator('.ant-select-dropdown:visible .ant-select-item-option-content')
