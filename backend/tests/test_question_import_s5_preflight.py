@@ -291,6 +291,29 @@ def test_single_fill_blank_rejects_arbitrary_answer_coordinates(db):
     assert "答案项数量与题干中的空位数量不一致" in result["items"][0]["blockers"][0]["message"]
 
 
+def test_fill_blank_with_omitted_first_heading_accepts_numbered_nonblank_part(db):
+    batch, item, check = _case(db)
+    question_text = ("尝试：\n①甲____；\n②乙____；\n③丙____；\n④丁____。\n"
+                     "(2) 归纳：____。\n(3) 应用：____。\n(4) 拓展：写出条件。")
+    item.payload = {**item.payload,
+                    "content": {"question_text": question_text, "options": [], "asset_ids": []},
+                    "tags": {**item.payload["tags"], "question_type": "fill_blank"},
+                    "selected_answer_id": "a1", "answer_match_status": "matched",
+                    "answers": [{"answer_id": "a1", "text": "甲；乙；丙；丁；归纳；应用；条件",
+                                 "teacher_confirmed": False}]}
+    db.flush()
+    check.candidate_signature = _candidate_signature(db, batch.id, item)
+    db.flush()
+    coordinates = [(1, 1), (1, 2), (1, 3), (1, 4), (2, 1), (3, 1), (4, 1)]
+    units = [{"item_id": f"answer-{index}", "subquestion_no": subquestion,
+              "blank_no": blank, "answer": str(index), "answer_match_type": "exact"}
+             for index, (subquestion, blank) in enumerate(coordinates, start=1)]
+    result = preflight_import(db, batch.id, _request(item, route="direct_pool",
+                                                 answer_review_items=units))
+    assert result["items"][0]["batch_eligible"] is True
+    assert "ANSWER_REVIEW_INVALID" not in _codes(result)
+
+
 def test_multiple_answer_items_need_explicit_correct_coordinates_for_direct_pool(db):
     batch, item, check = _case(db)
     item.payload = {**item.payload,

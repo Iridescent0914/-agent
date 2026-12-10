@@ -14,6 +14,19 @@ def test_empty_set_braces_are_counted_as_fill_blank_answer_slots():
     assert _expected_coordinates("fill_blank", "求 x^{ } 的值，再填____", grouped_answer=True) == [(1, 1)]
 
 
+def test_omitted_first_heading_and_unfilled_last_subquestion_keep_correct_slots():
+    text = ("尝试：\n①甲____；\n②乙____；\n③丙____；\n④丁____。\n"
+            "(2) 归纳：____。\n(3) 应用：____。\n(4) 拓展：写出条件。")
+    assert _expected_coordinates("fill_blank", text, grouped_answer=True) == [
+        (1, 1), (1, 2), (1, 3), (1, 4), (2, 1), (3, 1), (4, 1),
+    ]
+
+
+def test_later_number_without_first_section_blanks_does_not_infer_missing_heading():
+    text = "阅读说明。\n(2) 结果____。"
+    assert _expected_coordinates("fill_blank", text, grouped_answer=True) == [(1, 1)]
+
+
 def normalize(question_type, text, answer, match_type="group", reference=""):
     return normalize_answer_structure(
         question_type=question_type,

@@ -13,6 +13,7 @@ AUTO_MATCH_TYPES = frozenset({"choice", "numeric", "exact", "latex_exact"})
 MANUAL_QUESTION_TYPES = frozenset({"calculation", "solution"})
 
 _MARKER_RE = re.compile(r"(?<![/^_])[（(]\s*(\d{1,2})\s*[）)](?!\s*/)")
+_LINE_MARKER_RE = re.compile(r"(?m)^[ \t]*[（(]\s*(\d{1,2})\s*[）)](?!\s*/)")
 _LINE_MARKER_TEMPLATE = r"(?m)^\s*[（(]\s*{number}\s*[）)]\s*"
 _BLANK_RE = re.compile(r"_{2,}|(?<![\^_])\{\s*\}")
 
@@ -41,8 +42,32 @@ def _prefix_subquestion_markers(text: str) -> list[tuple[int, int, int]]:
     return result
 
 
-def _blank_location_by_global_index(text: str) -> dict[int, tuple[int, int]]:
+def _body_subquestion_markers(text: str) -> list[tuple[int, int, int]]:
     markers = _prefix_subquestion_markers(text)
+    if markers:
+        return markers
+    # Some worksheets omit the outer (1) heading, list its blanks as ①②…,
+    # then resume with (2), (3)… on separate lines.
+    lines = list(_LINE_MARKER_RE.finditer(text or ""))
+    if not lines or int(lines[0].group(1)) != 2:
+        return []
+    first_section = text[:lines[0].start()]
+    if not (_BLANK_RE.search(first_section) or re.search(r"[①-⑳]", first_section)):
+        return []
+    result = [(1, 0, 0)]
+    expected = 2
+    for match in lines:
+        number = int(match.group(1))
+        if number == expected:
+            result.append((number, match.start(), match.end()))
+            expected += 1
+        elif number > expected:
+            break
+    return result
+
+
+def _blank_location_by_global_index(text: str) -> dict[int, tuple[int, int]]:
+    markers = _body_subquestion_markers(text)
     if not markers:
         return {
             index: (1, index)
@@ -81,10 +106,16 @@ def _expected_coordinates(
         return [(1, 1)]
 
     blank_locations = _blank_location_by_global_index(question_text)
+    markers = _body_subquestion_markers(question_text)
     if blank_locations:
-        return list(dict.fromkeys(blank_locations.values()))
+        coordinates = list(dict.fromkeys(blank_locations.values()))
+        if markers:
+            occupied = {subquestion for subquestion, _ in coordinates}
+            coordinates.extend((number, 1) for number, _, _ in markers if number not in occupied)
+            coordinates.sort()
+        return coordinates
 
-    marker_count = len(_prefix_subquestion_markers(question_text))
+    marker_count = len(markers)
     if marker_count:
         return [(number, 1) for number in range(1, marker_count + 1)]
     return [(1, 1)]
@@ -241,7 +272,7 @@ def normalize_answer_structure(
         expected_blank_count[subquestion_no] = max(
             expected_blank_count.get(subquestion_no, 0), blank_no
         )
-    marker_count = len(_prefix_subquestion_markers(question_text))
+    marker_count = len(_body_subquestion_markers(question_text))
     leaves: list[dict[str, Any]] = []
     next_blank_by_subquestion: dict[int, int] = {}
     split_count = 0
