@@ -108,9 +108,12 @@ code/
 
 只在第一次创建容器、镜像和数据库卷时执行：
 
+Compose 已为配置变量提供默认值，无需 `.env` 也能启动。只有需要覆盖默认值或填写密钥时，才复制 `.env.example` 为 `.env` 并编辑所需变量；不要覆盖已有的 `.env`。
+
+团队统一配置以 `docker-compose.yml` 的默认值为准，`.env.example` 记录同一组无真实凭据的示例值。两者修改时应一起提交。各人的 `.env` 由 Git 忽略，只保存本机需要覆盖的值和凭据；不要在团队之间复制整个 `.env`。更新共享默认值后，检查本机 `.env` 中是否有同名旧值，因为它会继续覆盖新默认值。需要启用 S2 题目导入时，每位使用者在自己的 `.env` 中设置 `QUESTION_IMPORT_S2_ENABLED=true`、模型服务地址和各自的密钥、操作令牌。
+
 ```powershell
 cd "D:\desktop\math-agent\code"
-Copy-Item .env.example .env
 docker compose up -d --build
 docker compose exec backend python -m scripts.seed_database --chapter all
 docker compose exec backend python -m scripts.sync_question_catalog --apply
@@ -265,9 +268,9 @@ docker compose exec backend python -m scripts.verify_m3
 
 ```text
 前端：http://localhost:5173
-后端文档：http://localhost:8000/docs
-健康检查：http://localhost:8000/api/v1/health
-就绪检查：http://localhost:8000/api/v1/ready
+后端文档：http://localhost:8100/docs
+健康检查：http://localhost:8100/api/v1/health
+就绪检查：http://localhost:8100/api/v1/ready
 PostgreSQL（宿主机）：localhost:55433
 ```
 

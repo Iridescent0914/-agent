@@ -47,9 +47,9 @@ services:
       ASSIGNMENT_EXPORT_LEASE_SECONDS: ${ASSIGNMENT_EXPORT_LEASE_SECONDS:-90}
       ASSIGNMENT_EXPORT_MAX_ATTEMPTS: ${ASSIGNMENT_EXPORT_MAX_ATTEMPTS:-2}
       ASSIGNMENT_EXPORT_MAX_ZIP_BYTES: ${ASSIGNMENT_EXPORT_MAX_ZIP_BYTES:-536870912}
-      PUBLIC_ASSET_BASE_URL: ${PUBLIC_ASSET_BASE_URL:-http://localhost:8000/assets}
+      PUBLIC_ASSET_BASE_URL: ${PUBLIC_ASSET_BASE_URL:-http://localhost:8100/assets}
       WEB_ASSET_DIR: ${WEB_ASSET_DIR:-/app/data/web}
-      PUBLIC_TEACHER_ASSET_BASE_URL: ${PUBLIC_TEACHER_ASSET_BASE_URL:-http://localhost:8000/assets/teacher}
+      PUBLIC_TEACHER_ASSET_BASE_URL: ${PUBLIC_TEACHER_ASSET_BASE_URL:-http://localhost:8100/assets/teacher}
       TEACHER_ASSET_DIR: ${TEACHER_ASSET_DIR:-/app/data/web/teacher}
       QUESTION_ASSET_MAX_UPLOAD_BYTES: ${QUESTION_ASSET_MAX_UPLOAD_BYTES:-8388608}
       QUESTION_ASSET_MAX_PIXELS: ${QUESTION_ASSET_MAX_PIXELS:-20000000}
@@ -142,7 +142,7 @@ services:
       sh -c "python -m scripts.repair_migration_0034 && alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     working_dir: /app/backend
     ports:
-      - "8000:8000"
+      - "8100:8000"
     volumes:
       - ./backend:/app/backend
       - ./data:/app/data
@@ -156,7 +156,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     environment:
-      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api/v1}
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8100/api/v1}
     command: npm run dev -- --host 0.0.0.0
     ports:
       - "5173:5173"
