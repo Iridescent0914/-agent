@@ -15,7 +15,15 @@ class Base(DeclarativeBase):
 
 settings = get_settings()
 engine = create_engine(settings.database_url, pool_pre_ping=True)
+if settings.app_env == "production":
+    from app.core.database_permissions import protect_runtime_engine
+    protect_runtime_engine(engine)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def verify_runtime_database() -> None:
+    with engine.connect():
+        pass  # Production pool connection hook checks effective privileges.
 
 
 def get_db(request: Request) -> Generator[Session, None, None]:

@@ -5,9 +5,9 @@ which migration actually ran. This command changes the version marker solely
 when the S4 column exists and the answer-card table does not.
 """
 
-from sqlalchemy import inspect, text
-
-from app.core.database import engine
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.pool import NullPool
+from app.core.config import get_settings
 
 
 def migration_action(version: str | None, has_s4_column: bool,
@@ -22,6 +22,8 @@ def migration_action(version: str | None, has_s4_column: bool,
 
 
 def main() -> None:
+    # This is an explicit migration command, not the guarded runtime pool.
+    engine = create_engine(get_settings().database_url, poolclass=NullPool)
     with engine.begin() as connection:
         inspector = inspect(connection)
         if not inspector.has_table("alembic_version"):

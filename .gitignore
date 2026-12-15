@@ -4,6 +4,7 @@ __pycache__/
 *.tsbuildinfo
 .env
 .env.production
+.secrets/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
