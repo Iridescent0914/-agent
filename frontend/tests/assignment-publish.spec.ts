@@ -25,6 +25,10 @@ async function workspace(page: Page, { empty = false, published = false, conflic
   await page.route('**/api/v1/**', async route => {
     const request = route.request()
     const url = new URL(request.url())
+    if (url.pathname === '/api/v1/auth/me') return route.fulfill({ json: {
+      id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true,
+    } })
+    if (url.pathname === `/api/v1/assignments/${assignmentId}/export-jobs`) return route.fulfill({ json: { items: [] } })
     if (url.pathname === `/api/v1/assignments/${assignmentId}`) {
       const include = url.searchParams.get('include_papers') === 'true'
       if (include) fullReads++

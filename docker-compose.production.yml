@@ -32,6 +32,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set production DATABASE_URL}
       CORS_ORIGINS: ${PRODUCTION_ORIGIN:?Set the public HTTPS origin}
       PRINT_FRONTEND_URL: http://frontend:8080
+      ASSIGNMENT_EXPORT_DIR: /app/data/uploads/assignment_exports
+      ASSIGNMENT_EXPORT_EMBEDDED_WORKER: "false"
       PUBLIC_ASSET_BASE_URL: ${PRODUCTION_ORIGIN}/assets
       PUBLIC_TEACHER_ASSET_BASE_URL: ${PRODUCTION_ORIGIN}/assets/teacher
       WEB_ASSET_DIR: /app/data/web
@@ -46,6 +48,12 @@ services:
       - ${PRODUCTION_DATA_DIR:?Set a separate writable production data directory}:/app/data
     depends_on:
       postgres: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
     restart: unless-stopped
     networks: [edge, database]
   frontend:
@@ -55,11 +63,50 @@ services:
     ports: ["80:80", "443:443"]
     volumes:
       - ${PRODUCTION_TLS_DIR:?Set the TLS certificate directory}:/etc/nginx/tls:ro
-    depends_on: [backend]
+    depends_on:
+      backend: {condition: service_healthy}
     restart: unless-stopped
     networks:
       edge:
         ipv4_address: 172.31.20.10
+  export-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: python -m scripts.run_assignment_export_worker
+    # Explicit environment: this worker receives no model-provider credentials.
+    environment:
+      APP_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?Set production DATABASE_URL}
+      TEACHING_AUTH_ENABLED: "true"
+      STAGE6_ENABLED: ${STAGE6_ENABLED:-false}
+      STAGE6_PRODUCTION_ENABLED: ${STAGE6_PRODUCTION_ENABLED:-false}
+      PRINT_FRONTEND_URL: http://frontend:8080
+      PRINT_EXPORT_TIMEOUT_SECONDS: ${PRINT_EXPORT_TIMEOUT_SECONDS:-600}
+      PUBLIC_ASSET_BASE_URL: ${PRODUCTION_ORIGIN}/assets
+      PUBLIC_TEACHER_ASSET_BASE_URL: ${PRODUCTION_ORIGIN}/assets/teacher
+      WEB_ASSET_DIR: /app/data/web
+      TEACHER_ASSET_DIR: /app/data/web/teacher
+      ASSIGNMENT_EXPORT_DIR: /app/data/uploads/assignment_exports
+      ASSIGNMENT_EXPORT_EMBEDDED_WORKER: "false"
+      ASSIGNMENT_EXPORT_CONCURRENCY: ${ASSIGNMENT_EXPORT_CONCURRENCY:-1}
+      ASSIGNMENT_EXPORT_TEACHER_PENDING_LIMIT: ${ASSIGNMENT_EXPORT_TEACHER_PENDING_LIMIT:-2}
+      ASSIGNMENT_EXPORT_RETENTION_HOURS: ${ASSIGNMENT_EXPORT_RETENTION_HOURS:-24}
+      ASSIGNMENT_EXPORT_LEASE_SECONDS: ${ASSIGNMENT_EXPORT_LEASE_SECONDS:-90}
+      ASSIGNMENT_EXPORT_MAX_ATTEMPTS: ${ASSIGNMENT_EXPORT_MAX_ATTEMPTS:-2}
+      ASSIGNMENT_EXPORT_MAX_ZIP_BYTES: ${ASSIGNMENT_EXPORT_MAX_ZIP_BYTES:-536870912}
+    user: "10001:10001"
+    cpus: 1.0
+    mem_limit: 2g
+    pids_limit: 256
+    stop_grace_period: 45s
+    volumes:
+      - ${PRODUCTION_DATA_DIR:?Set a separate writable production data directory}:/app/data
+    depends_on:
+      backend: {condition: service_healthy}
+      frontend: {condition: service_started}
+    restart: unless-stopped
+    networks: [edge, database]
 volumes:
   production_postgres:
 networks:

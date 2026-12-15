@@ -78,7 +78,7 @@ def audit_transaction(db):
 
 @event.listens_for(Session, "before_flush")
 def capture_business_objects(db, *_):
-    from app.models import (Assignment, AssignmentGradingJob, AssignmentGradingRun, ImportTeacher,
+    from app.models import (Assignment, AssignmentExportJob, AssignmentGradingJob, AssignmentGradingRun, ImportTeacher,
         QuestionImportBatch, QuestionImportCommit, SchoolClass, Student)
     request = db.info.get("audit_request")
     roots = {SchoolClass: ("/classes", "class"), Student: ("/students", "student"),
@@ -89,7 +89,13 @@ def capture_business_objects(db, *_):
             if request.url.path.endswith(suffix): db.info["audit_created"] = (kind, row)
     for row in list(db.new) + list(db.dirty):
         actor, action, kind, identifier = None, None, None, None
-        if isinstance(row, AssignmentGradingJob) and row.status in {"completed", "failed", "needs_attention", "skipped", "cancelled"}:
+        if isinstance(row, AssignmentExportJob) and row.status in {"completed", "failed", "stale", "cancelled", "expired"}:
+            if row not in db.new and not inspect(row).attrs.status.history.has_changes(): continue
+            t = ImportTeacher.__table__
+            owner = db.execute(select(t.c.id, t.c.username).where(t.c.id == row.teacher_id)).first()
+            actor = SimpleNamespace(id=owner.id, username=owner.username) if owner and owner.id else None
+            action, kind, identifier = "assignment_export_" + row.status, "assignment", row.assignment_id
+        elif isinstance(row, AssignmentGradingJob) and row.status in {"completed", "failed", "needs_attention", "skipped", "cancelled"}:
             if row not in db.new and not inspect(row).attrs.status.history.has_changes(): continue
             r, a, t = AssignmentGradingRun.__table__, Assignment.__table__, ImportTeacher.__table__
             owner = db.execute(select(t.c.id, t.c.username).select_from(r.join(a, a.c.id == r.c.assignment_id)

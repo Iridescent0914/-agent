@@ -36,6 +36,7 @@ from app.services.assignment_grading_worker import process_one as process_assign
 from app.services.import_teacher_auth import ensure_auth_configuration
 from app.services.protected_assets import LegacyAssetRedirect, ProtectedStaticFiles
 from app.services.csrf import CSRFMiddleware, AuditFailureMiddleware
+from app.services.assignment_export_worker import process_one as process_export
 
 
 settings = get_settings()
@@ -170,6 +171,19 @@ async def _assignment_grading_loop(stop: asyncio.Event, executor: ThreadPoolExec
             await asyncio.wait_for(stop.wait(), timeout=settings.stage6_worker_interval_seconds)
 
 
+async def _export_loop(stop: asyncio.Event, executor: ThreadPoolExecutor) -> None:
+    from functools import partial
+    while not stop.is_set():
+        try:
+            worked = await asyncio.get_running_loop().run_in_executor(executor, partial(process_export, stop=stop))
+            if worked:
+                continue
+        except Exception as exc:
+            logger.error('assignment export worker failed (%s)', type(exc).__name__)
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=2)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     validate_startup_security()
@@ -201,6 +215,9 @@ async def lifespan(_: FastAPI):
     upload_tasks = [asyncio.create_task(_answer_upload_loop(stop, teaching_executor))
                     for _ in range(settings.stage6_answer_upload_workers)]
     grading_tasks = [asyncio.create_task(_assignment_grading_loop(stop, teaching_executor)) for _ in range(settings.stage6_grading_workers)]
+    export_executor = ThreadPoolExecutor(thread_name_prefix='assignment-export', max_workers=settings.assignment_export_concurrency)
+    export_tasks = ([asyncio.create_task(_export_loop(stop, export_executor))
+        for _ in range(settings.assignment_export_concurrency)] if settings.assignment_export_embedded_worker else [])
     try:
         yield
     finally:
@@ -210,6 +227,8 @@ async def lifespan(_: FastAPI):
         await asyncio.gather(*assessment_tasks, *vision_tasks)
         await asyncio.gather(*upload_tasks)
         await asyncio.gather(*grading_tasks)
+        await asyncio.gather(*export_tasks)
+        export_executor.shutdown(wait=True)
         teaching_executor.shutdown(wait=True)
 
 

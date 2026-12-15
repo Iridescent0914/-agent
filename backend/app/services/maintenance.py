@@ -21,6 +21,7 @@ from app.services.question_import import purge_expired_import_files
 from app.services.question_import_s6_commit import reconcile_ready_import_batches
 from app.services.answer_image_cleanup import run_due_cleanup
 from app.services.auth_protection import purge_expired_limits
+from app.services.assignment_export_worker import cleanup as cleanup_exports
 
 
 logger = logging.getLogger(__name__)
@@ -123,6 +124,7 @@ def run_system_maintenance() -> dict:
     return {
         "question_import_completion": {"completed": completed_import_batches},
         "auth_rate_limits": {"expired": purge_expired_limits()},
+        "assignment_exports": {"removed": cleanup_exports()},
         "files": run_file_maintenance(),
         "answer_card_images": run_due_cleanup(),
         "literacy_scores": run_literacy_score_maintenance(),

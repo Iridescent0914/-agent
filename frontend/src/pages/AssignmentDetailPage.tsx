@@ -3,8 +3,8 @@ import { Alert, Button, Card, Modal, Space, Table, Tag, Typography, message } fr
 import type { ColumnsType } from 'antd/es/table'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { apiDelete, apiGet, apiPost, downloadAssignment } from '../api/client'
-import { printFilename } from '../utils/printFilename'
+import { apiDelete, apiGet, apiPost } from '../api/client'
+import { AssignmentExportPanel } from '../components/AssignmentExportPanel'
 import type { Page } from '../types'
 import type { AssignmentDetail, PaperSummary } from '../types/assignment'
 
@@ -19,18 +19,7 @@ export function AssignmentDetailPage() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [preparingPublish, setPreparingPublish] = useState(false)
-  const [exporting, setExporting] = useState(false)
-  const [exportError, setExportError] = useState<string | null>(null)
   const exportReady = !!data && data.student_count > 0 && data.draft_count === 0 && data.published_count === data.student_count
-  async function exportAll() {
-    if (!assignmentId || !data || exporting) return
-    setExporting(true); setExportError(null)
-    try {
-      await downloadAssignment(assignmentId, `${printFilename(data.title, '全部学生')}.zip`)
-      message.success('全部学生作业已导出')
-    } catch (reason) { setExportError((reason as Error).message) }
-    finally { setExporting(false) }
-  }
   const load = () => {
     if (!assignmentId) return
     setLoading(true); setError(null)
@@ -186,20 +175,17 @@ export function AssignmentDetailPage() {
   return <Space direction="vertical" size="large" className="page-stack assignment-workspace">
     <div><Button type="link" icon={<ArrowLeftOutlined />}><Link to="/assignments">返回作业列表</Link></Button></div>
     {error && <Alert type="error" showIcon message="操作失败" description={error} />}
-    {exportError && <Alert type="error" showIcon message="作业导出失败" description={exportError} />}
-    {exporting && <Alert type="info" showIcon message="正在生成全部学生的 PDF 并打包，请保持页面打开。学生较多时可能需要几分钟。" />}
     <div className="student-heading">
       <div><Typography.Title level={2}>{data?.title ?? '作业详情'}</Typography.Title><Typography.Text type="secondary">{data?.class_name ? `${data.class_name} · ` : ''}草稿可直接发布或编辑；发布后保留审计快照</Typography.Text></div>
       <Space wrap>
         <Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>
         {!!data?.published_count && <Button onClick={() => navigate(`/assignments/${assignmentId}/answer-uploads`)}>批量上传答题卡</Button>}
-        <Button loading={exporting} disabled={!exportReady || loading} onClick={exportAll}
-          title={exportReady ? '下载全部学生的题目及答题卡，每位学生一份 PDF' : '请先确认并发布所有学生的试卷'}>一键导出作业</Button>
         {paperData?.total === 0 && <Button danger icon={<DeleteOutlined />} onClick={deleteAssignment}>删除空作业</Button>}
         <Button type="primary" loading={preparingPublish} disabled={loading || !data?.draft_count} onClick={publishAll}>一键发布作业</Button>
         <Button disabled={loading || preparingPublish || !selected.length} onClick={publishSelected}>发布所选草稿</Button>
       </Space>
     </div>
+    {assignmentId && <AssignmentExportPanel key={assignmentId} assignmentId={assignmentId} ready={exportReady && !loading} />}
     {data?.assignment_type === 'weekly_summary' && paperData?.total === 0 && <Alert
       type="info"
       showIcon

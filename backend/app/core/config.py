@@ -44,6 +44,14 @@ class Settings(BaseSettings):
     print_frontend_url: str = "http://localhost:5173"
     print_chromium_executable: str = ""
     print_export_timeout_seconds: int = Field(default=600, ge=30, le=1800)
+    assignment_export_dir: Path = Path(__file__).resolve().parents[3] / "data" / "uploads" / "assignment_exports"
+    assignment_export_embedded_worker: bool = True
+    assignment_export_concurrency: int = Field(default=1, ge=1, le=2)
+    assignment_export_teacher_pending_limit: int = Field(default=2, ge=1, le=5)
+    assignment_export_retention_hours: int = Field(default=24, ge=1, le=72)
+    assignment_export_lease_seconds: int = Field(default=90, ge=30, le=300)
+    assignment_export_max_attempts: int = Field(default=2, ge=1, le=3)
+    assignment_export_max_zip_bytes: int = Field(default=536870912, ge=10485760, le=1073741824)
     public_asset_base_url: str = "http://localhost:8000/assets"
     web_asset_dir: Path = Path(__file__).resolve().parents[3] / "data" / "web"
     public_teacher_asset_base_url: str = "http://localhost:8000/assets/teacher"

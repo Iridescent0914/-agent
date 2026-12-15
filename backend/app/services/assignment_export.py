@@ -8,7 +8,6 @@ import mimetypes
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
-from threading import BoundedSemaphore
 from time import monotonic
 from urllib.parse import unquote, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -26,7 +25,8 @@ class ExportUnavailable(RuntimeError):
     pass
 
 
-EXPORT_SLOT = BoundedSemaphore(1)
+class ExportInterrupted(RuntimeError):
+    """Lease lost, cancellation or orderly shutdown; never publish this attempt."""
 
 
 def filename_part(value: str) -> str:
@@ -70,21 +70,6 @@ def prepare_export(db, assignment_id):
     return f"{filename_part(assignment.title)}-全部学生.zip", bundles
 
 
-def export_signature(bundles):
-    return {(bundle['view']['paper_instance_id'], bundle['view']['version_no']) for bundle in bundles}
-
-
-def check_export_current(db, assignment_id, bundles):
-    # Rendering holds no database row locks. Reject a concurrent withdrawal or
-    # replacement rather than delivering an obsolete, incomplete class packet.
-    db.expire_all()
-    assignment, papers = export_papers(db, assignment_id)
-    if {(str(paper.id), paper.version_no) for paper in papers} != export_signature(bundles):
-        raise PaperConflict("导出期间试卷版本已变化，请刷新后重新导出")
-    if any(bundle['view']['assignment_title'] != assignment.title for bundle in bundles):
-        raise PaperConflict("导出期间作业名称已变化，请刷新后重新导出")
-
-
 def _asset_files(bundles):
     """Allow only assets actually referenced by these student-safe snapshots."""
     settings = get_settings()
@@ -109,7 +94,7 @@ def _asset_files(bundles):
     return result
 
 
-def render_zip(bundles):
+def render_zip(bundles, *, directory=None, progress=None, heartbeat=None):
     """Sequential PDFs, bounded time/memory, no model/API calls, atomic ZIP."""
     try:
         from playwright.async_api import Error as BrowserError
@@ -123,13 +108,36 @@ def render_zip(bundles):
         raise ExportUnavailable("打印服务的前端地址配置无效")
     assets = _asset_files(bundles)
     deadline = monotonic() + settings.print_export_timeout_seconds
-    with NamedTemporaryFile(prefix='math-assignment-', suffix='.zip', delete=False) as temporary:
+    with NamedTemporaryFile(prefix='math-assignment-', suffix='.tmp', dir=directory, delete=False) as temporary:
         target = Path(temporary.name)
     try:
         async def render():
-            # Unlike page.pdf(), the outer deadline also covers PDF generation.
+            task = asyncio.current_task()
+            interrupted = False
+            async def watch():
+                nonlocal interrupted
+                while True:
+                    await asyncio.sleep(min(15, settings.assignment_export_lease_seconds / 3))
+                    try:
+                        alive = await asyncio.to_thread(heartbeat)
+                    except Exception:
+                        alive = False
+                    if not alive:
+                        interrupted = True
+                        task.cancel()
+                        return
+            monitor = asyncio.create_task(watch()) if heartbeat else None
             async with asyncio.timeout(settings.print_export_timeout_seconds):
-                await _render_browser(bundles, target, assets, frontend, origin, deadline)
+                try:
+                    await _render_browser(bundles, target, assets, frontend, origin, deadline, progress)
+                except asyncio.CancelledError:
+                    if interrupted:
+                        raise ExportInterrupted() from None
+                    raise
+                finally:
+                    if monitor:
+                        monitor.cancel()
+                        await asyncio.gather(monitor, return_exceptions=True)
         asyncio.run(render())
         return target
     except (BrowserError, TimeoutError) as exc:
@@ -140,7 +148,7 @@ def render_zip(bundles):
         raise
 
 
-async def _render_browser(bundles, target, assets, frontend, origin, deadline):
+async def _render_browser(bundles, target, assets, frontend, origin, deadline, progress=None):
     from playwright.async_api import async_playwright
 
     settings = get_settings()
@@ -150,8 +158,10 @@ async def _render_browser(bundles, target, assets, frontend, origin, deadline):
             options['executable_path'] = settings.print_chromium_executable
         browser = await playwright.chromium.launch(**options)
         try:
+            if progress:
+                await asyncio.to_thread(progress, 'rendering', 0)
             with ZipFile(target, 'w', ZIP_DEFLATED) as archive:
-                for bundle in bundles:
+                for index, bundle in enumerate(bundles):
                     remaining = int((deadline - monotonic()) * 1000)
                     if remaining <= 0:
                         raise ExportUnavailable("整份作业导出超时，请稍后重试")
@@ -183,7 +193,19 @@ async def _render_browser(bundles, target, assets, frontend, origin, deadline):
                         await page.emulate_media(media='print')
                         pdf = await page.pdf(prefer_css_page_size=True, print_background=True)
                         archive.writestr(bundle['filename'], pdf)
+                        if archive.fp.tell() > settings.assignment_export_max_zip_bytes:
+                            raise ExportUnavailable("导出文件超过大小上限，请拆分作业后再导出")
+                    except ExportUnavailable as exc:
+                        raise ExportUnavailable(f"学生 {bundle['view']['student_code']}：{exc}") from exc
+                    except Exception as exc:
+                        raise ExportUnavailable(f"学生 {bundle['view']['student_code']}：PDF 生成失败，请检查打印服务后重试") from exc
                     finally:
                         await context.close()
+                    if progress:
+                        await asyncio.to_thread(progress, 'rendering', index + 1)
+                if progress:
+                    await asyncio.to_thread(progress, 'packaging', len(bundles))
+            if target.stat().st_size > settings.assignment_export_max_zip_bytes:
+                raise ExportUnavailable("导出文件超过大小上限，请拆分作业后再导出")
         finally:
             await browser.close()

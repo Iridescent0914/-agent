@@ -29,6 +29,7 @@ ROOTS = (models.SchoolClass, models.Student, models.Assignment)
 # incorrect ownership path. SQL subqueries use Core tables, avoiding recursion
 # when ORM loader criteria are attached to the outer statement.
 PARENTS = {
+    models.AssignmentExportJob: ("assignment_id", models.Assignment),
     models.PaperInstance: ("assignment_id", models.Assignment),
     models.PaperInstanceItem: ("paper_instance_id", models.PaperInstance),
     models.Submission: ("paper_instance_id", models.PaperInstance),

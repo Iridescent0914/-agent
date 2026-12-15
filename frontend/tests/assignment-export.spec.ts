@@ -12,6 +12,8 @@ const detail = {
   assignment_type: 'practice', student_count: 51, draft_count: 0, published_count: 51, invalidated_count: 2,
   created_at: '2026-11-30T00:00:00Z', teaching_scope: {}, generation_config: null, papers: [],
 }
+const queuedJob = { id: 'export-job-1', status: 'queued', total_count: 51, completed_count: 0,
+  queue_position: 2, attempt_count: 0, expires_at: null as string | null, filename: '单元练习：第一课-全部学生.zip', error_message: null as string | null, can_download: false }
 const view = {
   paper_instance_id: paperId, assignment_title: '单元练习：第一课', student_code: 'S001',
   instance_code: 'PRINT-TEST', version_no: 1, layout_version: 'answer-card-v2', assignment_type: 'practice', is_active: true,
@@ -34,18 +36,31 @@ test('native print suggests assignment plus student filename and waits for math'
 
 test('all-student export uses class totals and downloads one ZIP regardless of table page', async ({ page }) => {
   let exports = 0
+  let job: typeof queuedJob | null = null
   await page.route(`**/api/v1/assignments/${assignmentId}?*`, route => route.fulfill({ json: detail }))
   await page.route(`**/api/v1/assignments/${assignmentId}/papers?*`, route => route.fulfill({ json: { items: [], total: 53, page: 1, page_size: 50 } }))
-  await page.route(`**/api/v1/assignments/${assignmentId}/export`, route => {
-    expect(route.request().method()).toBe('POST')
-    exports++
-    return route.fulfill({ contentType: 'application/zip', body: Buffer.from('PK\x05\x06' + '\x00'.repeat(18), 'binary') })
+  await page.route(`**/api/v1/assignments/${assignmentId}/export-jobs`, route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { items: job ? [job] : [] } })
+    exports++; job = { ...queuedJob }
+    return route.fulfill({ status: 202, json: job })
   })
+  await page.route(`**/api/v1/assignments/${assignmentId}/export-jobs/*/download`, route => route.fulfill({ contentType: 'application/zip', body: Buffer.from('PK\x05\x06' + '\x00'.repeat(18), 'binary') }))
   await page.goto(`/assignments/${assignmentId}`)
   const button = page.getByRole('button', { name: '一键导出作业' })
   await expect(button).toBeEnabled()
-  const download = page.waitForEvent('download')
   await button.click()
+  await expect(page.getByText('等待生成，当前排队第 2 位。')).toBeVisible()
+  await expect(button).toBeDisabled()
+  // Reload recovers persisted state without creating another job.
+  await page.reload()
+  await expect(page.getByText('等待生成，当前排队第 2 位。')).toBeVisible()
+  job = { ...queuedJob, status: 'rendering', completed_count: 27 }
+  await expect(page.getByText('已生成 27 / 51 份学生 PDF')).toBeVisible()
+  job = { ...queuedJob, status: 'completed', completed_count: 51, can_download: true, expires_at: '2030-01-01T00:00:00Z' }
+  const downloadButton = page.getByRole('button', { name: '下载 ZIP' })
+  await expect(downloadButton).toBeVisible()
+  const download = page.waitForEvent('download')
+  await downloadButton.click()
   expect((await download).suggestedFilename()).toBe('单元练习：第一课-全部学生.zip')
   expect(exports).toBe(1)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy()
@@ -55,7 +70,9 @@ test('drafts disable export and server conflicts show a useful message', async (
   let draft = true
   await page.route(`**/api/v1/assignments/${assignmentId}?*`, route => route.fulfill({ json: { ...detail, draft_count: draft ? 1 : 0 } }))
   await page.route(`**/api/v1/assignments/${assignmentId}/papers?*`, route => route.fulfill({ json: { items: [], total: 53, page: 1, page_size: 50 } }))
-  await page.route(`**/api/v1/assignments/${assignmentId}/export`, route => route.fulfill({ status: 409, json: { detail: '导出期间试卷版本已变化，请刷新后重新导出' } }))
+  await page.route(`**/api/v1/assignments/${assignmentId}/export-jobs`, route => route.request().method() === 'GET'
+    ? route.fulfill({ json: { items: [] } })
+    : route.fulfill({ status: 409, json: { detail: '导出期间试卷版本已变化，请刷新后重新导出' } }))
   await page.goto(`/assignments/${assignmentId}`)
   await expect(page.getByRole('button', { name: '一键导出作业' })).toBeDisabled()
   draft = false
@@ -64,6 +81,30 @@ test('drafts disable export and server conflicts show a useful message', async (
   await page.getByRole('button', { name: '一键导出作业' }).click()
   await expect(page.getByText('导出期间试卷版本已变化，请刷新后重新导出')).toBeVisible()
   await expect(page.getByRole('button', { name: '一键导出作业' })).toBeEnabled()
+})
+
+test('cancel and retry a failed export; expired files cannot be downloaded', async ({ page }) => {
+  let job = { ...queuedJob }
+  let submissions = 0
+  await page.route(`**/api/v1/assignments/${assignmentId}?*`, route => route.fulfill({ json: detail }))
+  await page.route(`**/api/v1/assignments/${assignmentId}/papers?*`, route => route.fulfill({ json: { items: [], total: 51, page: 1, page_size: 50 } }))
+  await page.route(`**/api/v1/assignments/${assignmentId}/export-jobs`, route => {
+    if (route.request().method() === 'POST') { submissions++; job = { ...queuedJob, status: 'failed', error_message: '学生 S007：PDF 生成超时' } }
+    return route.fulfill({ json: route.request().method() === 'GET' ? { items: [job] } : job })
+  })
+  await page.route(`**/api/v1/assignments/${assignmentId}/export-jobs/*/cancel`, route => {
+    job = { ...queuedJob, status: 'cancelled' }; return route.fulfill({ json: job })
+  })
+  await page.goto(`/assignments/${assignmentId}`)
+  await page.getByRole('button', { name: '取消导出' }).click()
+  await expect(page.getByText('已取消本次导出，可重新提交')).toBeVisible()
+  await page.getByRole('button', { name: '一键导出作业' }).click()
+  await expect(page.getByText('学生 S007：PDF 生成超时')).toBeVisible()
+  expect(submissions).toBe(1)
+  job = { ...queuedJob, status: 'expired' }
+  await page.reload()
+  await expect(page.getByText('导出文件已过期，请重新点击一键导出作业')).toBeVisible()
+  await expect(page.getByRole('button', { name: '下载 ZIP' })).toHaveCount(0)
 })
 
 test('server print mode freezes input, waits for formulas, and keeps answer pages separate', async ({ page }, testInfo) => {

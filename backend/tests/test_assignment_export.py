@@ -91,9 +91,12 @@ def test_unconfirmed_or_unavailable_students_block_export(context, state):
 
 
 def test_atomic_download_headers_and_cleanup_and_concurrent_withdrawal(context, monkeypatch, tmp_path):
-    db, _, paper, _, _ = context
+    from app.services import assignment_export_worker as worker
+    db, factory, paper, _, _ = context
     path = tmp_path / 'packet.zip'
-    def render(bundles):
+    monkeypatch.setattr(get_settings(), 'assignment_export_dir', tmp_path)
+    def render(bundles, **kwargs):
+        kwargs['progress']('rendering', len(bundles))
         with ZipFile(path, 'w') as archive:
             for bundle in bundles:
                 archive.writestr(bundle['filename'], b'%PDF-1.7 fixture')
@@ -102,21 +105,34 @@ def test_atomic_download_headers_and_cleanup_and_concurrent_withdrawal(context, 
     app.dependency_overrides[get_db] = lambda: db
     try:
         client = TestClient(app)
-        response = client.post(f'/api/v1/assignments/{paper.assignment_id}/export')
+        base = f'/api/v1/assignments/{paper.assignment_id}/export-jobs'
+        assert client.post(f'/api/v1/assignments/{paper.assignment_id}/export').status_code == 410
+        submitted = client.post(base)
+        assert submitted.status_code == 202 and submitted.json()['status'] == 'queued'
+        job_id = submitted.json()['id']
+        assert client.get(base + '/' + job_id + '/download').status_code == 409
+        assert worker.process_one(factory, render=render)
+        response = client.get(base + '/' + job_id + '/download')
         assert response.status_code == 200
         assert response.headers['content-type'] == 'application/zip'
         assert 'filename*=utf-8' in response.headers['content-disposition']
         assert response.headers['cache-control'] == 'no-store'
         with ZipFile(BytesIO(response.content)) as archive:
             assert len(archive.namelist()) == 1 and archive.namelist()[0].endswith('.pdf')
-        assert not path.exists()
-        def changed(bundles):
-            render(bundles)
-            paper.invalidated_at = now(); db.flush()
-            return path
-        monkeypatch.setattr(service, 'render_zip', changed)
-        assert client.post(f'/api/v1/assignments/{paper.assignment_id}/export').status_code == 409
-        assert not path.exists()
+        assert client.get(base + '/' + job_id + '/download').content == response.content
+        assert client.post(base).json()['id'] == job_id  # Completed result reused.
+        assignment = db.get(Assignment, paper.assignment_id)
+        original_title = assignment.title
+        assignment.title = original_title + ' temporary'; db.commit()
+        newer = client.post(base).json()['id']
+        assert newer != job_id
+        client.post(base + '/' + newer + '/cancel')
+        assignment.title = original_title; db.commit()
+        assert client.post(base).json()['id'] == job_id
+        assert client.get(base).json()['items'][0]['id'] == job_id
+        paper.invalidated_at = now(); db.flush(); db.commit()
+        assert client.get(base + '/' + job_id).json()['status'] == 'stale'
+        assert client.get(base + '/' + job_id + '/download').status_code == 409
     finally:
         app.dependency_overrides.clear()
 
@@ -136,7 +152,9 @@ def test_real_chromium_zip_contains_full_student_pdf_and_separate_a4_answer_page
     _, bundles = service.prepare_export(db, paper.assignment_id)
     bundles[0]['view']['items'][0]['question_snapshot']['question_text'] = r'PRINT_QUESTION $\frac{1}{2}$ [ASSET:assets/diagram.png]'
     bundles[0]['view']['items'][0]['assets'] = [{'path': 'assets/diagram.png', 'web_url': get_settings().public_asset_base_url.rstrip('/') + '/diagram.png', 'conversion_status': 'converted'}]
-    path = service.render_zip(bundles)
+    progress = []
+    path = service.render_zip(bundles, directory=tmp_path, progress=lambda phase, done: progress.append((phase, done)), heartbeat=lambda: True)
+    assert progress == [('rendering', 0), ('rendering', 1), ('rendering', 2), ('packaging', 2)]
     try:
         with ZipFile(path) as archive:
             assert archive.namelist() == [bundle['filename'] for bundle in bundles]

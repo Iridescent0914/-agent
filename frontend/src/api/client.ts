@@ -102,8 +102,8 @@ export function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   return apiRequest<T>(path, { signal })
 }
 
-export async function downloadAssignment(assignmentId: string, filename: string, signal?: AbortSignal): Promise<void> {
-  const blob = await apiBlob(`/assignments/${assignmentId}/export`, { method: 'POST', signal })
+export async function downloadAssignmentExport(assignmentId: string, jobId: string, filename: string, signal?: AbortSignal): Promise<void> {
+  const blob = await apiBlob(`/assignments/${assignmentId}/export-jobs/${jobId}/download`, { signal })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url

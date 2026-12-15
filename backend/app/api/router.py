@@ -5,6 +5,7 @@ from app.services.teaching_access import authorize
 from app.api.routes import assessment
 from app.api.routes import answer_uploads
 from app.api.routes import assignment_grading
+from app.api.routes import assignment_exports
 
 from app.api.routes import analytics, assignments, classes, exam_points, health, import_auth, papers, profile, question_imports, questions, recognition, students, submissions
 
@@ -28,6 +29,7 @@ api_router.include_router(students.router, dependencies=teaching_dependencies)
 api_router.include_router(classes.router, dependencies=teaching_dependencies)
 api_router.include_router(profile.router, dependencies=teaching_dependencies)
 api_router.include_router(assignments.router, dependencies=teaching_dependencies)
+api_router.include_router(assignment_exports.router, dependencies=teaching_dependencies)
 api_router.include_router(papers.router, dependencies=teaching_dependencies)
 api_router.include_router(submissions.router, dependencies=teaching_dependencies)
 api_router.include_router(analytics.router, dependencies=teaching_dependencies)
