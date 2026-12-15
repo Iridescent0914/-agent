@@ -9,6 +9,9 @@ from app.services.assignment_export_worker import process_one, cleanup
 
 def main():
     logging.basicConfig(level=logging.INFO)
+    if get_settings().app_env == 'production':
+        from app.core.database import verify_runtime_database
+        verify_runtime_database()
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())

@@ -15,6 +15,23 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+psycopg://math_agent:math_agent_dev@localhost:5432/math_agent"
     )
+    database_url_file: Path | None = None
+
+    @model_validator(mode="after")
+    def load_database_secret(self):
+        if self.database_url_file is not None:
+            try:
+                if self.database_url_file.stat().st_size > 16384:
+                    raise ValueError()
+                value = self.database_url_file.read_text(encoding="utf-8").strip()
+                from sqlalchemy.engine import make_url
+                url = make_url(value)
+                if url.drivername != "postgresql+psycopg" or not all((url.host, url.database, url.username, url.password)):
+                    raise ValueError()
+            except Exception:
+                raise ValueError("数据库连接密钥文件无法读取或格式无效") from None
+            self.database_url = value
+        return self
     cors_origins: str = "http://localhost:5173"
     teaching_auth_enabled: bool = True
     auth_csrf_enabled: bool = True

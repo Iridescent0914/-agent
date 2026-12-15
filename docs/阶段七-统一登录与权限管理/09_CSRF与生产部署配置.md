@@ -22,7 +22,7 @@
 
 仓库新增 `docker-compose.production.yml`、`.env.production.example`、`frontend/Dockerfile.production` 和 `frontend/deploy/nginx.conf`。**不要和开发 Compose 叠加启动。**
 
-1. 将 `.env.production.example` 复制为被 Git 忽略的 `.env.production`，填写生产数据库密码、真实 HTTPS 来源、独立数据目录和证书目录。示例不是可直接上线的凭据。数据库密码建议使用随机的 URL 安全字符；若含特殊字符，DATABASE_URL 中须按 URL 编码。
+1. 先按[数据库最小权限与协作同步](11_数据库最小权限与协作同步.md)生成专用数据库密钥文件，再将 `.env.production.example` 复制为被 Git 忽略的 `.env.production`，填写真实 HTTPS 来源、独立数据目录和证书目录。业务与迁移使用不同账号，密码不放入真实 `.env.production`。已有生产库须保留原数据库初始化密码。
 2. 证书目录提供 `fullchain.pem`、`privkey.pem`。私钥不入库。由实际部署方安排证书签发与自动续期，在续期后重新加载 nginx。
 3. 生产数据目录必须独立于开发数据，先备份并有计划地导入所需数据。后端以 UID/GID 10001 运行，该目录及必要的 web/uploads 子目录须允许该用户写入。目录还需有正式知识目录 `knowledge_graph_catalog.json` 和对应题图等运行资料；空目录和空数据库不会自动变成已有题库。数据库备份、正式题库导入及两位开发者数据库合并另行执行，不由这个模板自动处理。
 4. 使用 `docker compose --env-file .env.production -f docker-compose.production.yml config --quiet` 校验，确认配置后用同一组参数 `up -d --build` 启动。该文件使用独立项目名和数据库卷，不发布 PostgreSQL、后端或内部打印端口。

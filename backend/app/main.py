@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from typing import Callable
@@ -57,6 +58,11 @@ def validate_startup_security() -> None:
     if settings.app_env not in {"development", "test"} and not settings.question_import_secure_cookies:
         raise RuntimeError("Production requires secure session cookies")
     if settings.app_env not in {"development", "test"}:
+        if any(os.environ.get(name) for name in ('POSTGRES_PASSWORD', 'POSTGRES_PASSWORD_FILE',
+                'MIGRATION_DATABASE_URL', 'DATABASE_ADMIN_URL', 'DB_ADMIN_PASSWORD', 'DB_ADMIN_PASSWORD_FILE')):
+            raise RuntimeError('生产业务进程不应接收数据库管理员或迁移凭据，请使用独立初始化服务')
+        if settings.database_url_file and os.environ.get('DATABASE_URL'):
+            raise RuntimeError('使用数据库连接密钥文件时，请移除运行环境中的明文 DATABASE_URL')
         if not settings.cors_origin_list:
             raise RuntimeError("Production requires explicit HTTPS origins")
         for origin in settings.cors_origin_list:
@@ -187,6 +193,9 @@ async def _export_loop(stop: asyncio.Event, executor: ThreadPoolExecutor) -> Non
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     validate_startup_security()
+    if settings.app_env == 'production':
+        from app.core.database import verify_runtime_database
+        await asyncio.to_thread(verify_runtime_database)
     stop = asyncio.Event()
     task = asyncio.create_task(_maintenance_loop(stop))
     import_lanes = (
