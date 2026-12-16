@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models import ExamPoint, KnowledgePoint, Question
-from app.services.exam_point_catalog import catalog_points, knowledge_point_key
+from app.services.exam_point_catalog import catalog_points, chapter_key, knowledge_point_key
 from app.services.knowledge_catalog import load_catalog
 from app.services.teaching_access import authorize, require_admin
 
@@ -99,7 +99,7 @@ def get_tree(db: Session = Depends(get_db)) -> dict:
     grades: dict[str, dict] = {}
     for chapter in catalog["chapters"]:
         grade = grades.setdefault(chapter["grade"], {"name": chapter["grade"], "chapters": []})
-        chapter_out = {"name": chapter["name"], "sections": []}
+        chapter_out = {"code": chapter_key(chapter), "name": chapter["name"], "sections": []}
         sections = {name: {"name": name, "knowledge_points": []} for name in chapter["sections"]}
         for item in chapter["knowledge_points"]:
             key = knowledge_point_key(chapter, item)

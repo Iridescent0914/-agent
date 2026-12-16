@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 from app.core.database import SessionLocal, get_db
 from app.main import app
 from app.models import KnowledgePoint, Question
-from app.services.exam_point_catalog import catalog_points
+from app.services.exam_point_catalog import catalog_points, chapter_key
+from app.services.knowledge_catalog import load_catalog
 
 
 def _client(session: Session) -> TestClient:
@@ -22,6 +23,10 @@ def test_tree_defaults_and_global_name_rule():
             with _client(db) as client:
                 tree = client.get('/api/v1/exam-points/tree')
                 assert tree.status_code == 200
+                assert [grade['name'] for grade in tree.json()['grades']] == load_catalog()['grades']
+                assert [chapter['code'] for grade in tree.json()['grades'] for chapter in grade['chapters']] == [
+                    chapter_key(chapter) for chapter in load_catalog()['chapters']
+                ]
                 points = [kp for grade in tree.json()['grades'] for chapter in grade['chapters']
                           for section in chapter['sections'] for kp in section['knowledge_points']]
                 assert len(points) == 345
@@ -76,6 +81,7 @@ def test_assigned_questions_follow_rename_but_block_delete_until_reassigned():
                 options = client.get(f'/api/v1/exam-points/knowledge/{key}').json()
                 default = next(item for item in options if item['is_default'])
                 assert default['question_count'] == 1
+                assert client.get('/api/v1/questions', params={'exam_point_id': default['id']}).json()['total'] == 1
                 original_detail = client.get(f'/api/v1/questions/{question.id}').json()
                 default_name = f'默认考点改名-{uuid4().hex}'
                 renamed_default = client.put(f"/api/v1/exam-points/{default['id']}", json={
@@ -118,6 +124,8 @@ def test_assigned_questions_follow_rename_but_block_delete_until_reassigned():
                     'expected_review_revision': changed.json()['review_revision'],
                 })
                 assert restored.status_code == 200
+                assert client.get('/api/v1/questions', params={'exam_point_id': default['id']}).json()['total'] == 1
+                assert client.get('/api/v1/questions', params={'exam_point_id': new['id']}).json()['total'] == 0
                 assert client.delete(f"/api/v1/exam-points/{new['id']}").status_code == 204
                 archived_point = client.post('/api/v1/exam-points', json={
                     'knowledge_point_key': key, 'name': f'归档测试-{uuid4().hex}',

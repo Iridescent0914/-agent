@@ -418,7 +418,7 @@ def list_questions(
         if exam_point_filter is None:
             raise HTTPException(status_code=404, detail='考点不存在')
         if exam_point_filter.is_default:
-            filters.append(Question.exam_point_id.is_(None))
+            filters.append(or_(Question.exam_point_id.is_(None), Question.exam_point_id == exam_point_id))
             filters.append(KnowledgePoint.code == exam_point_filter.knowledge_point_key)
         else:
             filters.append(Question.exam_point_id == exam_point_id)
