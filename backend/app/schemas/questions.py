@@ -134,7 +134,7 @@ class QuestionUpdateRequest(BaseModel):
     expected_review_revision: int = Field(ge=1, strict=True)
     original_qid: str | None = Field(default=None, max_length=180)
     question_type: Literal[
-        'choice', 'fill_blank', 'calculation', 'solution', 'true_false'
+        'choice', 'fill_blank', 'calculation', 'solution', 'true_false', 'unknown'
     ]
     difficulty: int = Field(ge=1, le=5)
     # Accepted for older clients, but the update service derives both from KP.

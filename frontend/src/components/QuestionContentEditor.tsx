@@ -16,6 +16,7 @@ interface EditValues extends Omit<QuestionUpdateRequest, 'expected_review_revisi
 interface ExamPointOption { id: string; name: string; is_default: boolean }
 
 const questionTypes = [
+  { value: 'unknown', label: '待确认题型' },
   { value: 'choice', label: '选择题' },
   { value: 'fill_blank', label: '填空题' },
   { value: 'calculation', label: '计算题' },
@@ -118,6 +119,7 @@ export function QuestionContentEditor({
   useEffect(() => {
     if (!selectedKpCode) { setExamPoints([]); return }
     const controller = new AbortController()
+    setExamPoints([])
     apiGet<ExamPointOption[]>(`/exam-points/knowledge/${encodeURIComponent(selectedKpCode)}`, controller.signal)
       .then((points) => {
         setExamPoints(points)
@@ -133,7 +135,7 @@ export function QuestionContentEditor({
     form.setFieldsValue({
       original_qid: question.original_qid,
       chapter_code: question.chapter.code,
-      question_type: question.question_type === 'unknown' ? 'fill_blank' : question.question_type,
+      question_type: question.question_type,
       difficulty: question.difficulty,
       question_text: editableText(question.question_text, question.assets),
       options: editableOptions(question.options),
@@ -150,7 +152,10 @@ export function QuestionContentEditor({
     setSeparateOptions(question.question_type === 'choice' && hasSeparateOptions(question.options))
     const savedAnswerItems = initialAnswerItems(question)
     setAnswerItems(savedAnswerItems)
-    setConfigureScoring(savedAnswerItems.some(item => item.answer.trim()))
+    const storedAnswer = question.correct_answer
+    setConfigureScoring(Boolean(storedAnswer && typeof storedAnswer === 'object'
+      && 'kind' in storedAnswer && storedAnswer.kind === 'group'
+      && 'items' in storedAnswer && Array.isArray(storedAnswer.items) && storedAnswer.items.length))
     setOpen(true)
   }
 
@@ -164,13 +169,13 @@ export function QuestionContentEditor({
     const { chapter_code, ...questionValues } = values
     void chapter_code
     const hasReference = Boolean(values.reference_answer_raw?.trim())
-    const hasScoring = hasReference && configureScoring
+    const hasScoring = configureScoring && values.question_type !== 'unknown'
     const normalized = normalizedAnswerItems(answerItems)
     if (hasScoring && new Set(normalized.map(item => item.item_id)).size !== normalized.length) {
       message.error('同一小题的空号不能重复')
       return
     }
-    const scoringComplete = hasScoring && normalized.every(item => item.answer)
+    const scoringComplete = hasScoring && hasReference && normalized.every(item => item.answer)
     setSaving(true)
     const newlyUploaded: AssetInfo[] = []
     try {
@@ -188,7 +193,7 @@ export function QuestionContentEditor({
         assetPaths.push(uploaded.path)
       }
       const cleanedOptions = values.question_type === 'choice' && separateOptions
-        ? (values.options || []).map(item => item?.trim()).filter(Boolean)
+        ? (values.options || []).map(item => item?.trim() || '')
         : null
       const updated = await apiPut<QuestionDetail>(`/questions/${question.id}`, {
         ...questionValues,
@@ -211,7 +216,7 @@ export function QuestionContentEditor({
         }))
       onUpdated(updated)
       setOpen(false)
-      message.success(scoringComplete ? '题目与判分项已保存，确认后可进入组卷池'
+      message.success(scoringComplete ? '题目与判分项已保存，当前仍待入库验证'
         : hasScoring ? '未完成的判分项已保存为草稿，当前仍待入库验证' : '题目已保存，当前仍待入库验证')
     } catch (reason) {
       await Promise.allSettled(newlyUploaded.map((asset) => {
@@ -233,8 +238,12 @@ export function QuestionContentEditor({
       okText="保存题目与答案设置"
       cancelText="取消"
       confirmLoading={saving}
+      cancelButtonProps={{ disabled: saving }}
+      closable={!saving}
+      maskClosable={!saving}
+      keyboard={!saving}
       onOk={() => void save()}
-      onCancel={() => setOpen(false)}
+      onCancel={() => { if (!saving) setOpen(false) }}
       destroyOnClose
     >
       <Alert
@@ -243,11 +252,12 @@ export function QuestionContentEditor({
         message="保存修改后，题目进入待入库验证"
         description="参考答案和判分项均可暂不填写。需要进入组卷池时，再设置判分项并单独确认；已有试卷继续使用原发布快照。"
       />
-      <Form form={form} layout="vertical">
+      <Form form={form} layout="vertical" disabled={saving}>
         <Row gutter={16}>
           <Col xs={24} md={12}><Form.Item name="original_qid" label="题目编号" rules={[{ required: true, whitespace: true }]}><Input maxLength={180} /></Form.Item></Col>
           <Col xs={12} md={6}><Form.Item name="question_type" label="题型" rules={[{ required: true }]}><Select options={questionTypes}
             onChange={(value: string) => {
+              setConfigureScoring(false)
               setAnswerItems([newAnswerItem(value, 1, 1,
                 value === 'calculation' && question.answer_normalization_rule.final_answer_only === true)])
               setSeparateOptions(value === 'choice')
@@ -326,18 +336,18 @@ export function QuestionContentEditor({
         <Form.Item name="reference_answer_raw" label="参考答案（可留空）">
           <MathTextEditor rows={3} maxLength={5000} />
         </Form.Item>
-        {referenceAnswer?.trim() && <Checkbox checked={configureScoring} onChange={event => {
+        {questionType !== 'unknown' && <Checkbox checked={configureScoring} onChange={event => {
           setConfigureScoring(event.target.checked)
-          if (event.target.checked && answerItems.length === 1 && !answerItems[0].answer.trim()) {
-            setAnswerItems([answerItemFromReference(questionType, referenceAnswer,
+          if (event.target.checked && referenceAnswer?.trim() && answerItems.length === 1 && !answerItems[0].answer.trim()) {
+            setAnswerItems([answerItemFromReference(questionType, referenceAnswer || '',
               question.answer_normalization_rule.final_answer_only === true)])
           }
         }}>设置判分项（可选；确认入池前完成）</Checkbox>}
-        {referenceAnswer?.trim() && configureScoring && <>
+        {questionType !== 'unknown' && configureScoring && <>
           <Divider orientation="left">判分项设置</Divider>
-          <Typography.Paragraph type="secondary">首次启用时会从参考答案预填单个标准答案；复合题可按小题、空位修改或添加答案项。保存后仍需单独确认入池。</Typography.Paragraph>
-          {answerItems.length === 1 && <Button style={{ marginBottom: 16 }} onClick={() => {
-            const copied = answerItemFromReference(questionType, referenceAnswer,
+          <Typography.Paragraph type="secondary">填写参考答案后可预填单个标准答案；没有参考答案时可先设置小题号、空号和判分方式，保存为草稿。保存后仍需单独确认入池。</Typography.Paragraph>
+          {referenceAnswer?.trim() && answerItems.length === 1 && <Button style={{ marginBottom: 16 }} onClick={() => {
+            const copied = answerItemFromReference(questionType, referenceAnswer || '',
               question.answer_normalization_rule.final_answer_only === true)
             if (!copied.answer) {
               message.info('参考答案不是单个选项或判断结果，请在下方选择标准答案')

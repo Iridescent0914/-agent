@@ -53,7 +53,7 @@ export interface QuestionCatalogChapter extends Tag {
 export interface QuestionUpdateRequest {
   expected_review_revision: number
   original_qid?: string
-  question_type: 'choice' | 'fill_blank' | 'calculation' | 'solution' | 'true_false'
+  question_type: 'choice' | 'fill_blank' | 'calculation' | 'solution' | 'true_false' | 'unknown'
   difficulty: number
   grade?: string
   section?: string

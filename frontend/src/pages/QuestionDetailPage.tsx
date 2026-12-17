@@ -96,6 +96,8 @@ export function QuestionDetailPage() {
               description={
                 question.question_type === 'choice' || question.question_type === 'fill_blank' || question.question_type === 'true_false'
                   ? '请在“编辑题目内容”中填写参考答案和判分项，再确认进入自动组卷池。'
+                  : question.question_type === 'unknown'
+                    ? '请在“编辑题目内容”中先确认题型，再补充参考答案和判分项。'
                   : '计算题、解答题的参考解答由教师人工评分，暂不进入日常自动组卷池。'
               }
             />

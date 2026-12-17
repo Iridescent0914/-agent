@@ -103,11 +103,37 @@ def test_single_question_upload_with_optional_text_and_answer():
                 assert draft_upload.status_code == 201, draft_upload.text
                 assert draft_upload.json()['grading_readiness'] == 'raw_answer_only'
                 assert 'answer_units_need_review' in draft_upload.json()['import_issues']
+                no_reference_draft = client.post('/api/v1/questions', json=base | {
+                    'question_text': '计算 2+2=____。',
+                    'answer_items_draft': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                            'blank_no': 1, 'answer': '', 'answer_match_type': 'numeric'}],
+                })
+                assert no_reference_draft.status_code == 201, no_reference_draft.text
+                assert no_reference_draft.json()['correct_answer']['items'][0]['answer'] == ''
+                assert 'missing_reference_answer' in no_reference_draft.json()['import_issues']
+                assert client.post(f"/api/v1/questions/{no_reference_draft.json()['id']}/confirm-pool", json={
+                    'expected_review_revision': no_reference_draft.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                }).status_code == 422
                 assert client.post('/api/v1/questions', json=base | {
                     'question_text': '计算 2+3=____。',
                     'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
                                       'blank_no': 1, 'answer': '5', 'answer_match_type': 'numeric'}],
                 }).status_code == 422
+                unknown = client.post('/api/v1/questions', json=base | {
+                    'question_type': 'unknown', 'question_text': '待确认题型的原始题干',
+                })
+                assert unknown.status_code == 201, unknown.text
+                unknown_edited = client.put(f"/api/v1/questions/{unknown.json()['id']}", json={
+                    'expected_review_revision': unknown.json()['review_revision'],
+                    'question_type': 'unknown', 'difficulty': 3,
+                    'question_text': '补充文字后仍待确认题型',
+                    'main_knowledge_point_code': key, 'exam_point_id': str(exam_point.id),
+                    'operator_name': '测试教师',
+                })
+                assert unknown_edited.status_code == 200, unknown_edited.text
+                assert unknown_edited.json()['question_type'] == 'unknown'
+                assert unknown_edited.json()['grading_readiness'] == 'raw_answer_only'
                 two_option = client.post('/api/v1/questions', json=base | {
                     'question_type': 'choice', 'question_text': '选择正确答案',
                     'options': ['正确', '错误'], 'reference_answer_raw': 'A',
@@ -190,6 +216,21 @@ def test_single_question_upload_with_optional_text_and_answer():
                 })
                 assert placeholder_again.status_code == 200, placeholder_again.text
                 assert 'missing_question_text' in placeholder_again.json()['import_issues']
+                completed_again = client.put(f"/api/v1/questions/{photo_only.json()['id']}", json=update | {
+                    'expected_review_revision': placeholder_again.json()['review_revision'],
+                    'question_text': f'看图填空 [ASSET:{uploaded_path}]',
+                    'assets': [{'path': uploaded_path}], 'reference_answer_raw': '2',
+                    'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                      'blank_no': 1, 'answer': '2', 'answer_match_type': 'exact'}],
+                })
+                assert completed_again.status_code == 200, completed_again.text
+                (get_settings().teacher_asset_dir / uploaded_path.split('/')[-1]).unlink()
+                unavailable = client.post(f"/api/v1/questions/{photo_only.json()['id']}/confirm-pool", json={
+                    'expected_review_revision': completed_again.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                })
+                assert unavailable.status_code == 422
+                assert '图片不可用' in unavailable.json()['message']
         finally:
             app.dependency_overrides.pop(get_db, None)
             db.rollback()

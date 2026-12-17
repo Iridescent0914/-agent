@@ -88,13 +88,14 @@ export function SingleQuestionUpload() {
       message.error('请填写题干，或上传至少一张题图')
       return
     }
-    const hasScoring = Boolean(values.reference_answer_raw?.trim()) && configureScoring
+    const hasReference = Boolean(values.reference_answer_raw?.trim())
+    const hasScoring = configureScoring && values.question_type !== 'unknown'
     const normalized = normalizedAnswerItems(answerItems)
     if (hasScoring && new Set(normalized.map(item => item.item_id)).size !== normalized.length) {
       message.error('同一小题的空号不能重复')
       return
     }
-    const scoringComplete = hasScoring && normalized.every(item => item.answer)
+    const scoringComplete = hasScoring && hasReference && normalized.every(item => item.answer)
     setSaving(true)
     const uploaded: AssetInfo[] = []
     try {
@@ -233,17 +234,17 @@ export function SingleQuestionUpload() {
           </Form.Item>}
         </Form.List>}
         <Form.Item name="reference_answer_raw" label="参考答案（可留空）"><MathTextEditor rows={3} maxLength={5000} /></Form.Item>
-        {referenceAnswer?.trim() && questionType !== 'unknown' && <Checkbox checked={configureScoring} onChange={event => {
+        {questionType !== 'unknown' && <Checkbox checked={configureScoring} onChange={event => {
           setConfigureScoring(event.target.checked)
-          if (event.target.checked && answerItems.length === 1 && !answerItems[0].answer.trim()) {
-            setAnswerItems([answerItemFromReference(questionType, referenceAnswer)])
+          if (event.target.checked && referenceAnswer?.trim() && answerItems.length === 1 && !answerItems[0].answer.trim()) {
+            setAnswerItems([answerItemFromReference(questionType, referenceAnswer || '')])
           }
         }}>设置判分项（可选；确认入池前完成）</Checkbox>}
-        {referenceAnswer?.trim() && questionType !== 'unknown' && configureScoring && <>
+        {questionType !== 'unknown' && configureScoring && <>
           <Divider orientation="left">判分项设置</Divider>
-          <Typography.Paragraph type="secondary">已从参考答案预填标准答案。多空题可按小题号、空号分别调整；上传后仍需单独确认入池。</Typography.Paragraph>
-          {answerItems.length === 1 && <Button style={{ marginBottom: 16 }} onClick={() => {
-            const copied = answerItemFromReference(questionType, referenceAnswer)
+          <Typography.Paragraph type="secondary">填写参考答案后可预填标准答案；没有参考答案时可先设置小题号、空号和判分方式，保存为草稿。</Typography.Paragraph>
+          {referenceAnswer?.trim() && answerItems.length === 1 && <Button style={{ marginBottom: 16 }} onClick={() => {
+            const copied = answerItemFromReference(questionType, referenceAnswer || '')
             if (!copied.answer) {
               message.info('参考答案不是单个选项或判断结果，请在下方选择标准答案')
               return

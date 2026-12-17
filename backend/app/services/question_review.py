@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Question
+from app.services.assets import question_asset_exists
 from app.schemas.questions import (
     QuestionAnswerItemDraftInput, QuestionAnswerItemInput, QuestionReviewRequest, QuestionWithdrawRequest,
 )
@@ -164,6 +165,16 @@ def _locked_question(db: Session, question_id: UUID) -> Question:
     return question
 
 
+def _require_available_assets(question: Question) -> None:
+    assets = question.assets or []
+    if question.has_image and not assets:
+        raise QuestionReviewValidation('题目图片缺失，请先在“编辑题目内容”中补齐')
+    if any(not isinstance(asset, dict) or not isinstance(asset.get('path'), str)
+           or not question_asset_exists(asset['path'])
+           for asset in assets):
+        raise QuestionReviewValidation('题目图片不可用，请先在“编辑题目内容”中重新上传或移除')
+
+
 def _answer_payload(items: list[QuestionAnswerItemInput | QuestionAnswerItemDraftInput]) -> dict[str, Any]:
     next_blank_by_subquestion: dict[int, int] = {}
     payload_items = []
@@ -282,6 +293,7 @@ def confirm_stored_question(
         raise QuestionReviewConflict('题目已被其他人修改，请刷新后再操作')
     if 'missing_question_text' in (question.import_issues or []):
         raise QuestionReviewValidation('请先在“编辑题目内容”中补充题干文字，再确认进入组卷池')
+    _require_available_assets(question)
     raw_items = question.correct_answer.get('items') if isinstance(question.correct_answer, dict) else None
     if not question.reference_answer_raw or not isinstance(raw_items, list) or not raw_items:
         raise QuestionReviewValidation('请先在“编辑题目内容”中填写参考答案及判分项')
@@ -357,6 +369,7 @@ def _mutate(
     if promote:
         if 'missing_question_text' in (question.import_issues or []):
             raise QuestionReviewValidation('请先在“编辑题目内容”中补充题干文字，再确认进入组卷池')
+        _require_available_assets(question)
         if not question.reference_answer_raw:
             raise QuestionReviewValidation('请先在“编辑题目内容”中填写参考答案，再确认进入组卷池')
         try:

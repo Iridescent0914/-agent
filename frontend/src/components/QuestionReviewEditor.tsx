@@ -25,7 +25,7 @@ export function QuestionReviewEditor({ question, onUpdated }: {
         `/questions/${question.id}/${isReady ? 'withdraw' : 'confirm-pool'}`, body,
       )
       onUpdated(updated)
-      message.success(isReady ? '题目已撤回自动组卷池' : '题目已确认进入自动组卷池')
+      message.success(isReady ? '题目已从自动组卷池撤回' : '题目已确认进入自动组卷池')
     } catch (reason) {
       message.error((reason as Error).message)
     } finally {
