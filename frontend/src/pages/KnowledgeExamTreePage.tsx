@@ -54,7 +54,7 @@ export function KnowledgeExamTreePage() {
     setEditor({ kind: 'rename', point })
   }
   const save = async () => {
-    if (!isAdmin || !editor || !name.trim()) return
+    if (!editor || !name.trim() || (editor.kind === 'rename' && !isAdmin)) return
     setSaving(true)
     try {
       if (editor.kind === 'add') {
@@ -110,7 +110,7 @@ export function KnowledgeExamTreePage() {
               key: knowledgeKey,
               title: <Space wrap size="small"><Typography.Text>{knowledge.name}</Typography.Text>
                 <Tag>{knowledge.exam_points.length} 个考点</Tag>
-                {isAdmin && <Button size="small" icon={<PlusOutlined />} onClick={event => { event.stopPropagation(); openAdd(knowledge) }}>新增考点</Button>}
+                <Button size="small" icon={<PlusOutlined />} onClick={event => { event.stopPropagation(); openAdd(knowledge) }}>新增考点</Button>
               </Space>,
               children: knowledge.exam_points.map(point => ({
                 key: `ep-${point.id}`,
@@ -139,7 +139,7 @@ export function KnowledgeExamTreePage() {
     {contextHolder}
     <div><Typography.Title level={2}>知识点-考点树</Typography.Title>
       <Typography.Paragraph type="secondary">按年级、章、节、知识点查看考点。改名会同步更新关联题目的考点名称；删除前需先调整关联题目。</Typography.Paragraph></div>
-    {!isAdmin && <Alert type="info" showIcon message="考点目录可查看，新增、改名和删除由管理员维护" />}
+    {!isAdmin && <Alert type="info" showIcon message="可以新增考点；改名和删除由管理员操作" />}
     {error && <Alert type="error" showIcon message="目录加载失败" description={error} action={<Button onClick={() => void reload()}>重试</Button>} />}
     <Card title="教材目录" extra={<Input allowClear prefix={<SearchOutlined />} placeholder="搜索年级、章节、知识点或考点" value={search} onChange={event => setSearch(event.target.value)} style={{ width: 320 }} />}>
       {tree && (nodes.length ? <Tree showLine blockNode treeData={nodes}

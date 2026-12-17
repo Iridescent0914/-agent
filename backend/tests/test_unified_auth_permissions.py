@@ -7,6 +7,7 @@ from io import BytesIO
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
+from PIL import Image
 import pytest
 from pypdf import PdfWriter
 from sqlalchemy import select
@@ -129,17 +130,21 @@ def test_shared_catalog_reads_require_login(scope, path):
 
 CATALOG_WRITES = [
     ("POST", "/questions"),
+    ("DELETE", "/questions/{question_id}"),
+    ("PUT", "/exam-points/{default_id}"),
+    ("DELETE", "/exam-points/{default_id}"),
+]
+
+TEACHER_WRITES = [
     ("POST", "/questions/assets"),
     ("DELETE", "/questions/assets/00000000000000000000000000000001.png"),
     ("PUT", "/questions/{question_id}"),
-    ("DELETE", "/questions/{question_id}"),
     ("PUT", "/questions/{question_id}/review-draft"),
     ("POST", "/questions/{question_id}/promote"),
+    ("POST", "/questions/{question_id}/confirm-pool"),
     ("POST", "/questions/{question_id}/withdraw"),
     ("PUT", "/questions/{question_id}/exam-point"),
     ("POST", "/exam-points"),
-    ("PUT", "/exam-points/{default_id}"),
-    ("DELETE", "/exam-points/{default_id}"),
 ]
 
 
@@ -154,6 +159,13 @@ def test_catalog_writes_reject_anonymous_and_ordinary_teachers(scope, method, pa
     assert "管理员" in response.json()["message"]
 
 
+@pytest.mark.parametrize("method,path", TEACHER_WRITES)
+def test_teacher_writes_still_require_login(scope, method, path):
+    url = "/api/v1" + path.format(**scope)
+    response = scope["clients"][0].request(method, url, json={})
+    assert response.status_code == 401, response.text
+
+
 def test_ordinary_teacher_reads_shared_questions_and_exam_points(scope):
     client = login(scope)
     question = client.get(f"/api/v1/questions/{scope['question_id']}")
@@ -163,6 +175,75 @@ def test_ordinary_teacher_reads_shared_questions_and_exam_points(scope):
     points = client.get("/api/v1/exam-points/knowledge/" + scope["knowledge_code"])
     assert points.status_code == 200, points.text
     assert str(scope["default_id"]) in {point["id"] for point in points.json()}
+
+
+def test_ordinary_teacher_can_edit_and_withdraw_shared_question(scope):
+    client = login(scope)
+    actor = scope["accounts"][0]["username"]
+    question_url = f"/api/v1/questions/{scope['question_id']}"
+    before = client.get(question_url).json()
+    assigned = client.put(question_url + "/exam-point", json={
+        "exam_point_id": str(scope["default_id"]),
+        "expected_review_revision": before["review_revision"],
+    })
+    assert assigned.status_code == 200, assigned.text
+    before = assigned.json()
+    answer_items = [{
+        "item_id": "sub_1.blank_1", "subquestion_no": 1, "blank_no": 1,
+        "answer": "2", "answer_match_type": "numeric",
+    }]
+    edited = client.put(question_url, json={
+        "expected_review_revision": before["review_revision"],
+        "question_type": "fill_blank", "difficulty": 3,
+        "question_text": f"普通教师编辑测试 {uuid4().hex}：1+1=____。",
+        "reference_answer_raw": "2", "answer_items": answer_items,
+        "main_knowledge_point_code": scope["knowledge_code"],
+        "operator_name": "伪造管理员",
+    })
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["grading_readiness"] == "raw_answer_only"
+    assert edited.json()["reviewed_by"] == actor
+    confirmed = client.post(question_url + "/confirm-pool", json={
+        "expected_review_revision": edited.json()["review_revision"],
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["grading_readiness"] == "machine_ready"
+    withdrawn = client.post(question_url + "/withdraw", json={
+        "expected_review_revision": confirmed.json()["review_revision"],
+        "reviewer_name": "伪造管理员",
+    })
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert withdrawn.json()["grading_readiness"] == "raw_answer_only"
+    assert withdrawn.json()["reviewed_by"] == actor
+    assert withdrawn.json()["review_history"][-1]["reviewer"] == actor
+
+
+def test_ordinary_teacher_can_add_exam_point_but_cannot_rename_or_delete(scope):
+    client = login(scope)
+    created = client.post("/api/v1/exam-points", json={
+        "knowledge_point_key": scope["knowledge_code"],
+        "name": "教师新增考点-" + uuid4().hex,
+    })
+    assert created.status_code == 201, created.text
+    point_id = created.json()["id"]
+    assert client.put(f"/api/v1/exam-points/{point_id}", json={
+        "name": "教师尝试改名-" + uuid4().hex,
+    }).status_code == 403
+    assert client.delete(f"/api/v1/exam-points/{point_id}").status_code == 403
+
+
+def test_ordinary_teacher_can_upload_and_remove_unused_question_image(scope, tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "teacher_asset_dir", tmp_path)
+    client = login(scope)
+    image = BytesIO()
+    Image.new("RGB", (8, 8), "white").save(image, format="PNG")
+    uploaded = client.post("/api/v1/questions/assets", files={
+        "file": ("question.png", image.getvalue(), "image/png"),
+    })
+    assert uploaded.status_code == 201, uploaded.text
+    filename = uploaded.json()["path"].split("/")[-1]
+    deleted = client.delete(f"/api/v1/questions/assets/{filename}")
+    assert deleted.status_code == 204, deleted.text
 
 
 def test_ordinary_teacher_keeps_private_import_permissions(scope, tmp_path, monkeypatch):

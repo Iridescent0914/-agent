@@ -166,16 +166,14 @@ export function QuestionListPage() {
       width: 210,
       fixed: 'right',
       render: (_, record) => {
-        const canEdit = isAdmin
         const isPending = record.grading_readiness === 'raw_answer_only'
-        const label = canEdit ? '查看/编辑' : '查看'
         return <Space>
           <Link to={`/questions/${record.id}`}>
             <Button
-              type={canEdit && isPending ? 'primary' : canEdit ? 'default' : 'link'}
-              danger={canEdit && !isPending}
+              type={isPending ? 'primary' : 'default'}
+              danger={!isPending}
             >
-              {label}
+              查看/编辑
             </Button>
           </Link>
           {isAdmin && <Button danger type='text' icon={<DeleteOutlined />} onClick={() => deleteQuestion(record)}>删除</Button>}
@@ -211,7 +209,7 @@ export function QuestionListPage() {
         </div>
         {isAdmin && <SingleQuestionUpload />}
       </div>
-      {!isAdmin && <Alert type="info" showIcon message="正式题库为共享只读资料" description="全局题目修改由管理员维护；你可以在自己的导入批次中审核并入库题目。" />}
+      {!isAdmin && <Alert type="info" showIcon message="可编辑共享题库并调整题目入池状态" description="上传单题和删除题目由管理员操作。" />}
       <Row gutter={16}>
         <Col xs={24} md={8}><Card><Statistic title="原始题库" value={stats?.total ?? 0} suffix="组" /></Card></Col>
         <Col xs={12} md={8}><Card><Statistic title="自动组卷池" value={stats?.ready_count ?? 0} suffix="组" valueStyle={{ color: '#237804' }} /></Card></Col>

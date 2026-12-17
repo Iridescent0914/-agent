@@ -122,7 +122,7 @@ def get_for_knowledge_point(knowledge_point_key: str, db: Session = Depends(get_
     return [_serialize(point, counts.get(point.id, 0)) for point in points]
 
 
-@router.post("", status_code=201, dependencies=[Depends(require_admin)])
+@router.post("", status_code=201)
 def create_exam_point(request: ExamPointInput, db: Session = Depends(get_db)) -> dict:
     if request.knowledge_point_key not in {key for key, _, _ in catalog_points()}:
         raise HTTPException(status_code=404, detail="知识点不在目录中")

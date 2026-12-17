@@ -55,7 +55,7 @@ from app.services.question_review import (
 router = APIRouter(prefix="/questions", tags=["questions"], dependencies=[Depends(authorize)])
 
 
-def _admin_actor(principal: TeachingPrincipal | None) -> str:
+def _question_actor(principal: TeachingPrincipal | None) -> str:
     # A principal is absent only when authentication is explicitly disabled.
     return principal.username if principal is not None else '本地开发'
 
@@ -211,7 +211,7 @@ def _review_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=422, detail=str(exc))
 
 
-@router.post('/assets', response_model=AssetOut, status_code=201, dependencies=[Depends(require_admin)])
+@router.post('/assets', response_model=AssetOut, status_code=201)
 async def upload_question_asset(
     file: UploadFile = File(...), db: Session = Depends(get_db)
 ) -> AssetOut:
@@ -234,7 +234,7 @@ async def upload_question_asset(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.delete('/assets/{filename}', status_code=204, dependencies=[Depends(require_admin)])
+@router.delete('/assets/{filename}', status_code=204)
 def delete_question_asset(
     filename: str, db: Session = Depends(get_db)
 ) -> Response:
@@ -252,7 +252,7 @@ def create_question(
     request: QuestionCreateRequest, db: Session = Depends(get_db),
     principal: TeachingPrincipal | None = Depends(require_admin),
 ) -> QuestionDetail:
-    actor = _admin_actor(principal)
+    actor = _question_actor(principal)
     db.execute(text('SELECT pg_advisory_xact_lock(530054)'))
     lock_question_catalog(db)
     try:
@@ -362,14 +362,14 @@ def create_question(
     return _detail(db, question.id)
 
 
-@router.put('/{question_id}', response_model=QuestionDetail, dependencies=[Depends(require_admin)])
+@router.put('/{question_id}', response_model=QuestionDetail)
 def update_question(
     question_id: uuid.UUID,
     request: QuestionUpdateRequest,
     db: Session = Depends(get_db),
-    principal: TeachingPrincipal | None = Depends(require_admin),
+    principal: TeachingPrincipal | None = Depends(authorize),
 ) -> QuestionDetail:
-    actor = _admin_actor(principal)
+    actor = _question_actor(principal)
     lock_question_catalog(db)
     question = db.scalar(
         _base_query().where(Question.id == question_id).with_for_update()
@@ -535,7 +535,7 @@ def update_question(
     return _detail(db, question.id)
 
 
-@router.put('/{question_id}/exam-point', response_model=QuestionDetail, dependencies=[Depends(require_admin)])
+@router.put('/{question_id}/exam-point', response_model=QuestionDetail)
 def assign_exam_point(
     question_id: uuid.UUID,
     request: QuestionExamPointRequest,
@@ -583,7 +583,7 @@ def archive_question(
     if question is None:
         raise HTTPException(status_code=404, detail='question not found')
     question.archived_at = datetime.now(timezone.utc)
-    question.archived_by = _admin_actor(principal)
+    question.archived_by = _question_actor(principal)
     question.exam_point_id = None
     db.flush()
     return {'deleted_id': str(question.id)}
@@ -781,57 +781,57 @@ def get_question(question_id: uuid.UUID, db: Session = Depends(get_db)) -> Quest
     return _detail(db, question_id)
 
 
-@router.put("/{question_id}/review-draft", response_model=QuestionDetail, dependencies=[Depends(require_admin)])
+@router.put("/{question_id}/review-draft", response_model=QuestionDetail)
 def update_review_draft(
     question_id: uuid.UUID,
     request: QuestionReviewRequest,
     db: Session = Depends(get_db),
-    principal: TeachingPrincipal | None = Depends(require_admin),
+    principal: TeachingPrincipal | None = Depends(authorize),
 ) -> QuestionDetail:
     try:
-        save_review_draft(db, question_id, request, reviewer_name=_admin_actor(principal))
+        save_review_draft(db, question_id, request, reviewer_name=_question_actor(principal))
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc
 
 
-@router.post("/{question_id}/promote", response_model=QuestionDetail, dependencies=[Depends(require_admin)])
+@router.post("/{question_id}/promote", response_model=QuestionDetail)
 def confirm_question_for_pool(
     question_id: uuid.UUID,
     request: QuestionReviewRequest,
     db: Session = Depends(get_db),
-    principal: TeachingPrincipal | None = Depends(require_admin),
+    principal: TeachingPrincipal | None = Depends(authorize),
 ) -> QuestionDetail:
     try:
-        promote_question(db, question_id, request, reviewer_name=_admin_actor(principal))
+        promote_question(db, question_id, request, reviewer_name=_question_actor(principal))
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc
 
 
-@router.post("/{question_id}/confirm-pool", response_model=QuestionDetail, dependencies=[Depends(require_admin)])
+@router.post("/{question_id}/confirm-pool", response_model=QuestionDetail)
 def confirm_saved_answer_for_pool(
     question_id: uuid.UUID,
     request: QuestionWithdrawRequest,
     db: Session = Depends(get_db),
-    principal: TeachingPrincipal | None = Depends(require_admin),
+    principal: TeachingPrincipal | None = Depends(authorize),
 ) -> QuestionDetail:
     try:
-        confirm_stored_question(db, question_id, request, reviewer_name=_admin_actor(principal))
+        confirm_stored_question(db, question_id, request, reviewer_name=_question_actor(principal))
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc
 
 
-@router.post("/{question_id}/withdraw", response_model=QuestionDetail, dependencies=[Depends(require_admin)])
+@router.post("/{question_id}/withdraw", response_model=QuestionDetail)
 def withdraw_question_from_pool(
     question_id: uuid.UUID,
     request: QuestionWithdrawRequest,
     db: Session = Depends(get_db),
-    principal: TeachingPrincipal | None = Depends(require_admin),
+    principal: TeachingPrincipal | None = Depends(authorize),
 ) -> QuestionDetail:
     try:
-        withdraw_question(db, question_id, request, reviewer_name=_admin_actor(principal))
+        withdraw_question(db, question_id, request, reviewer_name=_question_actor(principal))
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc
