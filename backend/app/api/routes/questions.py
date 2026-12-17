@@ -540,6 +540,7 @@ def assign_exam_point(
     question_id: uuid.UUID,
     request: QuestionExamPointRequest,
     db: Session = Depends(get_db),
+    principal: TeachingPrincipal | None = Depends(authorize),
 ) -> QuestionDetail:
     db.execute(text('SELECT pg_advisory_xact_lock(530053)'))
     question = db.scalar(_base_query().where(Question.id == question_id).with_for_update())
@@ -553,12 +554,16 @@ def assign_exam_point(
     old_point_id = question.exam_point_id
     new_point_id = None if point.is_default else point.id
     if old_point_id != new_point_id:
+        actor = _question_actor(principal)
+        now = datetime.now(timezone.utc)
         question.exam_point_id = new_point_id
         question.review_revision += 1
+        question.reviewed_by = actor
+        question.reviewed_at = now
         question.review_history = [
             *(question.review_history or []),
             {'event_id': str(uuid.uuid4()), 'type': 'exam_point_changed',
-             'at': datetime.now(timezone.utc).isoformat(), 'exam_point_id': str(point.id),
+             'at': now.isoformat(), 'reviewer': actor, 'exam_point_id': str(point.id),
              'before_revision': request.expected_review_revision,
              'after_revision': question.review_revision},
         ]

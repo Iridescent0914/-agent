@@ -182,11 +182,18 @@ def test_ordinary_teacher_can_edit_and_withdraw_shared_question(scope):
     actor = scope["accounts"][0]["username"]
     question_url = f"/api/v1/questions/{scope['question_id']}"
     before = client.get(question_url).json()
+    point = client.post("/api/v1/exam-points", json={
+        "knowledge_point_key": scope["knowledge_code"],
+        "name": "teacher-assignment-" + uuid4().hex,
+    })
+    assert point.status_code == 201, point.text
     assigned = client.put(question_url + "/exam-point", json={
-        "exam_point_id": str(scope["default_id"]),
+        "exam_point_id": point.json()["id"],
         "expected_review_revision": before["review_revision"],
     })
     assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["reviewed_by"] == actor
+    assert assigned.json()["review_history"][-1]["reviewer"] == actor
     before = assigned.json()
     answer_items = [{
         "item_id": "sub_1.blank_1", "subquestion_no": 1, "blank_no": 1,
