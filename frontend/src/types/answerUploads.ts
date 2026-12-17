@@ -20,6 +20,7 @@ export interface AnswerUploadImage {
 }
 
 export interface AnswerUploadSummary {
+  paper_instance_id?: string | null
   id: string
   status: string
   expected_count: number
@@ -34,6 +35,7 @@ export interface AnswerUploadSummary {
 }
 
 export interface AnswerUploadBatch extends AnswerUploadSummary {
+  grading_run_id?: string | null
   assignment_id: string
   images: AnswerUploadImage[]
 }

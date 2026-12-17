@@ -8,7 +8,7 @@ import json
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -18,7 +18,8 @@ from app.models import (
 )
 from app.schemas.submissions import (
     AttemptOut, AttemptReviewRequest, AttemptRevisionOut, GradingQueueItem,
-    GradingQueueOut, ManualAnswerIn, ManualSubmissionRequest, SubmissionCounts,
+    GradingQueueOut, GradingAssignmentItem, GradingAssignmentQueueOut,
+    ManualAnswerIn, ManualSubmissionRequest, SubmissionCounts,
     SubmissionDetailOut, SubmissionPaperItemOut, SubmissionRegradeRequest,
 )
 from app.services.assets import resolve_assets
@@ -664,7 +665,8 @@ def revision_history(db: Session, attempt_id: UUID) -> list[AttemptRevisionOut]:
 
 def grading_queue(db: Session, *, offset: int = 0, limit: int = 100,
                   status: str | None = None,
-                  class_id: UUID | None = None) -> GradingQueueOut:
+                  class_id: UUID | None = None,
+                  assignment_id: UUID | None = None) -> GradingQueueOut:
     item_counts = (
         select(
             PaperInstanceItem.paper_instance_id.label("paper_id"),
@@ -704,6 +706,8 @@ def grading_queue(db: Session, *, offset: int = 0, limit: int = 100,
     )
     if class_id is not None:
         query = query.where(Assignment.class_id == class_id)
+    if assignment_id is not None:
+        query = query.where(Assignment.id == assignment_id)
     if status == "unsubmitted":
         query = query.where(Submission.id.is_(None))
     elif status == "needs_review":
@@ -737,3 +741,58 @@ def grading_queue(db: Session, *, offset: int = 0, limit: int = 100,
             submitted_at=submission.submitted_at if submission else None,
         ))
     return GradingQueueOut(items=output, total=total)
+
+
+def grading_assignment_queue(db: Session, *, offset: int = 0, limit: int = 50,
+                             status: str | None = None,
+                             class_id: UUID | None = None) -> GradingAssignmentQueueOut:
+    """Paginate published assignments, never individual students before grouping.
+
+    Counts use the same visible versions as grading_queue, including submitted
+    historical papers. Historical versions are explicitly counted separately.
+    """
+    pending_counts = (
+        select(Attempt.submission_id.label("submission_id"),
+               func.count(Attempt.id).label("pending_count"))
+        .where(Attempt.grade_status == "needs_review")
+        .group_by(Attempt.submission_id).subquery()
+    )
+    pending = func.coalesce(pending_counts.c.pending_count, 0)
+    unsubmitted = func.sum(case((Submission.id.is_(None), 1), else_=0))
+    needs_review = func.sum(case((Submission.id.is_not(None) & (pending > 0), 1), else_=0))
+    completed = func.sum(case((Submission.id.is_not(None) & (pending == 0), 1), else_=0))
+    query = (
+        select(
+            Assignment.id.label("assignment_id"), Assignment.title.label("assignment_title"),
+            Assignment.class_id, SchoolClass.name.label("class_name"),
+            func.count(func.distinct(Student.id)).label("student_count"),
+            func.count(PaperInstance.id).label("paper_count"),
+            unsubmitted.label("unsubmitted_count"), needs_review.label("needs_review_count"),
+            completed.label("completed_count"),
+            func.sum(case((PaperInstance.invalidated_at.is_not(None), 1), else_=0)).label("history_count"),
+            func.max(PaperInstance.published_at).label("latest_published_at"),
+        )
+        .select_from(PaperInstance)
+        .join(Assignment, Assignment.id == PaperInstance.assignment_id)
+        .outerjoin(SchoolClass, SchoolClass.id == Assignment.class_id)
+        .join(Student, Student.id == PaperInstance.student_id)
+        .outerjoin(Submission, Submission.paper_instance_id == PaperInstance.id)
+        .outerjoin(pending_counts, pending_counts.c.submission_id == Submission.id)
+        .where(PaperInstance.status == "published",
+               or_(PaperInstance.invalidated_at.is_(None), Submission.id.is_not(None)))
+        .group_by(Assignment.id, SchoolClass.id)
+    )
+    if class_id is not None:
+        query = query.where(Assignment.class_id == class_id)
+    if status == "unsubmitted":
+        query = query.having(unsubmitted > 0)
+    elif status == "needs_review":
+        query = query.having(needs_review > 0)
+    elif status == "completed":
+        query = query.having(completed == func.count(PaperInstance.id))
+    total = int(db.scalar(select(func.count()).select_from(query.subquery())) or 0)
+    rows = db.execute(query.order_by(func.max(PaperInstance.published_at).desc(), Assignment.id)
+                      .offset(offset).limit(limit)).mappings().all()
+    return GradingAssignmentQueueOut(
+        items=[GradingAssignmentItem(**row) for row in rows], total=total,
+    )

@@ -179,7 +179,7 @@ export function AssignmentDetailPage() {
       <div><Typography.Title level={2}>{data?.title ?? '作业详情'}</Typography.Title><Typography.Text type="secondary">{data?.class_name ? `${data.class_name} · ` : ''}草稿可直接发布或编辑；发布后保留审计快照</Typography.Text></div>
       <Space wrap>
         <Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>
-        {!!data?.published_count && <Button onClick={() => navigate(`/assignments/${assignmentId}/answer-uploads`)}>批量上传答题卡</Button>}
+        {!!data?.published_count && <Button onClick={() => navigate(`/assignments/${assignmentId}/answer-uploads`)}>上传并批改</Button>}
         {paperData?.total === 0 && <Button danger icon={<DeleteOutlined />} onClick={deleteAssignment}>删除空作业</Button>}
         <Button type="primary" loading={preparingPublish} disabled={loading || !data?.draft_count} onClick={publishAll}>一键发布作业</Button>
         <Button disabled={loading || preparingPublish || !selected.length} onClick={publishSelected}>发布所选草稿</Button>

@@ -14,6 +14,7 @@ from app.core.config import get_settings
 from app.models import (
     AnswerCardArtifact, AnswerIdentityCall, AnswerPageCollection, AnswerPageImage,
     AnswerUploadBatch, AnswerUploadImage, Assignment, PaperInstance, Student, Submission,
+    AssignmentGradingRun,
 )
 from app.schemas.answer_pages import CreatePageCollection, SelectPageImage
 from app.services import answer_pages
@@ -31,6 +32,7 @@ ERROR_MESSAGES = {
     "IDENTITY_UNREADABLE": "短码、打印产物编号或答题页码未读全，请上传清晰照片后重试",
     "ARTIFACT_NOT_FOUND": "纸面打印产物编号未找到，请核对照片是否来自本系统",
     "WRONG_ASSIGNMENT": "照片属于其他作业，未归入本次作业",
+    "WRONG_STUDENT": "照片不属于本次选择的学生，未归入其他学生试卷；请选择该学生的答题卡",
     "INPUT_STALE": "对应试卷版本或学生已失效，未自动归入",
     "PAGE_IDENTITY_MISMATCH": "纸面短码、版本、打印产物或页码不一致",
     "DUPLICATE_PAGE": "同一答题页有多张不同照片，请选择使用哪一张",
@@ -107,7 +109,12 @@ def batch_view(db, assignment_id, batch_id):
             .where(PaperInstance.assignment_id == assignment_id,
                    PaperInstance.id.in_([i.paper_instance_id for i in rows if i.paper_instance_id])))}
     prefix = f"/api/v1/internal/stage6/assignments/{assignment_id}/answer-uploads/{batch.id}"
+    grading_run = db.scalar(select(AssignmentGradingRun).where(
+        AssignmentGradingRun.operation_id == batch.operation_id,
+        AssignmentGradingRun.assignment_id == assignment_id))
     return {**_summary(batch, rows), "assignment_id": str(assignment_id),
+            "grading_run_id": str(grading_run.id) if grading_run else None,
+            "paper_instance_id": grading_run.action_history[0].get("paper_instance_id") if grading_run and grading_run.action_history else None,
             "images": [{"id": str(i.id), "file_index": i.file_index, "filename": i.filename,
                         "status": i.status, "revision_no": i.revision_no, "attempt_count": i.attempt_count,
                         "error_code": i.error_code,
@@ -174,11 +181,15 @@ def overview(db, assignment_id):
                          "student_name": student.display_name, "instance_code": paper.instance_code,
                          "version_no": paper.version_no, "artifacts": variants,
                          "collected": any(not v["missing_page_nos"] for v in variants)})
+    run_scopes = {r.operation_id: r.action_history[0].get("paper_instance_id") if r.action_history else None
+        for r in db.scalars(select(AssignmentGradingRun).where(AssignmentGradingRun.assignment_id == assignment_id,
+            AssignmentGradingRun.operation_id.in_([batch.operation_id for batch in batches])))}
     return {"assignment_id": str(assignment.id), "title": assignment.title,
             "configuration": {"provider": config.get("provider"), "synthetic": config.get("synthetic", True),
                               "error_code": config_error}, "max_images": MAX_IMAGES,
             "max_file_bytes": get_settings().recognition_max_upload_bytes, "max_batch_bytes": MAX_BATCH_BYTES,
-            "budget": budget_state(db), "batches": [_summary(b, grouped[b.id]) for b in batches],
+            "budget": budget_state(db), "batches": [{**_summary(b, grouped[b.id]),
+                "paper_instance_id": run_scopes.get(b.operation_id)} for b in batches],
             "students": students, "collected_student_count": sum(s["collected"] for s in students)}
 
 
@@ -307,6 +318,10 @@ def target_for_identity(db, batch, observed, *, lock=False):
     paper = db.scalar(query)
     if paper.assignment_id != batch.assignment_id:
         raise AssessmentProblem("WRONG_ASSIGNMENT", ERROR_MESSAGES["WRONG_ASSIGNMENT"])
+    grading_run = db.scalar(select(AssignmentGradingRun).where(AssignmentGradingRun.operation_id == batch.operation_id))
+    target = grading_run.action_history[0].get("paper_instance_id") if grading_run else None
+    if target and str(paper.id) != target:
+        raise AssessmentProblem("WRONG_STUDENT", ERROR_MESSAGES["WRONG_STUDENT"])
     student = db.get(Student, paper.student_id)
     if paper.status != "published" or paper.invalidated_at or student is None or student.archived_at:
         raise AssessmentProblem("INPUT_STALE", ERROR_MESSAGES["INPUT_STALE"])

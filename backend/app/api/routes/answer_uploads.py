@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.api.routes.assessment import internal_only
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.schemas.answer_uploads import AnswerUploadAction, CreateAnswerUpload
+from app.schemas.answer_uploads import AnswerUploadAction, CreateAnswerUpload, UploadAndGradeRequest
 from app.services import answer_uploads as service
 
 router = APIRouter(prefix="/internal/stage6/assignments/{assignment_id}/answer-uploads",
@@ -51,6 +51,13 @@ def start(assignment_id: UUID, batch_id: UUID, db: Session = Depends(get_db)):
 @router.post("/{batch_id}/cancel")
 def cancel(assignment_id: UUID, batch_id: UUID, db: Session = Depends(get_db)):
     return service.cancel_batch(db, assignment_id, batch_id)
+
+
+@router.post("/{batch_id}/start-and-grade")
+def start_and_grade(assignment_id: UUID, batch_id: UUID, request: UploadAndGradeRequest,
+                    db: Session = Depends(get_db)):
+    from app.services.assignment_grading import start_after_upload
+    return start_after_upload(db, assignment_id, batch_id, request)
 
 
 @router.post("/{batch_id}/images/{image_id}/{action}")

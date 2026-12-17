@@ -7,14 +7,17 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.models import Assignment, SchoolClass
 from app.schemas.paper_accuracy import PaperAccuracyComparisonOut
 from app.services.paper_accuracy import paper_accuracy_comparison
 from app.schemas.submissions import (
     AttemptReviewRequest, AttemptRevisionOut, GradingQueueOut,
+    AssignmentGradingQueueOut, GradingAssignmentQueueOut,
     ManualSubmissionRequest, SubmissionDetailOut, SubmissionRegradeRequest,
 )
 from app.services.submission_workflow import (
     GradingConflict, GradingValidation, create_manual_submission, grading_queue,
+    grading_assignment_queue,
     regrade_submission, review_attempt, revision_history, submission_by_id,
     submission_view,
 )
@@ -40,6 +43,33 @@ def get_grading_queue(
 ):
     return grading_queue(
         db, offset=offset, limit=limit, status=status, class_id=class_id,
+    )
+
+
+@router.get("/grading/assignments", response_model=GradingAssignmentQueueOut)
+def get_grading_assignments(
+    offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200),
+    status: Literal["unsubmitted", "needs_review", "completed"] | None = None,
+    class_id: UUID | None = Query(None), db: Session = Depends(get_db),
+):
+    return grading_assignment_queue(db, offset=offset, limit=limit, status=status, class_id=class_id)
+
+
+@router.get("/grading/assignments/{assignment_id}", response_model=AssignmentGradingQueueOut)
+def get_assignment_grading_queue(
+    assignment_id: UUID,
+    offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200),
+    status: Literal["unsubmitted", "needs_review", "completed"] | None = None,
+    db: Session = Depends(get_db),
+):
+    assignment = db.get(Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(404, "assignment not found")
+    school_class = db.get(SchoolClass, assignment.class_id) if assignment.class_id else None
+    queue = grading_queue(db, offset=offset, limit=limit, status=status, assignment_id=assignment_id)
+    return AssignmentGradingQueueOut(
+        **queue.model_dump(), assignment_id=assignment.id, assignment_title=assignment.title,
+        class_id=assignment.class_id, class_name=school_class.name if school_class else None,
     )
 
 

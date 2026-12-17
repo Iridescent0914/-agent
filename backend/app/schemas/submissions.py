@@ -210,3 +210,29 @@ class GradingQueueItem(BaseModel):
 class GradingQueueOut(BaseModel):
     items: list[GradingQueueItem]
     total: int
+
+
+class AssignmentGradingQueueOut(GradingQueueOut):
+    assignment_id: UUID
+    assignment_title: str
+    class_id: UUID | None
+    class_name: str | None
+
+
+class GradingAssignmentItem(BaseModel):
+    assignment_id: UUID
+    assignment_title: str
+    class_id: UUID | None
+    class_name: str | None
+    student_count: int
+    paper_count: int
+    unsubmitted_count: int
+    needs_review_count: int
+    completed_count: int
+    history_count: int
+    latest_published_at: datetime | None
+
+
+class GradingAssignmentQueueOut(BaseModel):
+    items: list[GradingAssignmentItem]
+    total: int

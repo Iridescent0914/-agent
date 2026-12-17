@@ -110,6 +110,32 @@ export interface GradingQueue {
   total: number
 }
 
+export interface AssignmentGradingQueue extends GradingQueue {
+  assignment_id: string
+  assignment_title: string
+  class_id: string | null
+  class_name: string | null
+}
+
+export interface GradingAssignmentItem {
+  assignment_id: string
+  assignment_title: string
+  class_id: string | null
+  class_name: string | null
+  student_count: number
+  paper_count: number
+  unsubmitted_count: number
+  needs_review_count: number
+  completed_count: number
+  history_count: number
+  latest_published_at: string | null
+}
+
+export interface GradingAssignmentQueue {
+  items: GradingAssignmentItem[]
+  total: number
+}
+
 export interface AttemptRevision {
   revision_no: number
   before_state: Record<string, unknown> | null

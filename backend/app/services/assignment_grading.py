@@ -26,6 +26,26 @@ REVIEWER = "system:assignment-grading"
 REASON = "教师点击全部批改，系统按有效照片自动提取、判分并保存结果"
 
 
+def _extraction_failure_message(code):
+    return {
+        "VISION_BUDGET_EXHAUSTED": "上次提取因视觉识别次数或费用额度不足被暂停；请联系维护人员调整额度后点击“全部批改”重试，无需重新上传照片",
+        "MODEL_USAGE_UNKNOWN": "上次识别用量未知，已暂停提取；核对模型用量后可点击“全部批改”重试",
+        "MODEL_TIMEOUT": "视觉模型识别超时，可重新提取本页，无需重新上传照片",
+        "MODEL_RATE_LIMITED": "视觉模型请求过于频繁，请稍后重新提取本页",
+        "MODEL_AUTH_FAILED": "视觉模型认证失败，请联系维护人员检查识别服务密钥后重试",
+        "MODEL_PERMISSION_DENIED": "视觉模型访问被拒绝，请联系维护人员检查模型权限后重试",
+        "MODEL_NOT_FOUND": "视觉模型不可用，请联系维护人员检查模型配置后重试",
+        "MODEL_REQUEST_REJECTED": "视觉模型拒绝了识别请求，请联系维护人员检查请求配置后重试",
+        "MODEL_PROVIDER_FAILED": "视觉识别服务请求失败，可稍后重新提取本页",
+        "MODEL_SCHEMA_INVALID": "视觉模型返回的答案格式不完整或不符合要求，可重新提取本页",
+        "MODEL_RESPONSE_TOO_LARGE": "视觉模型返回内容超出限制，请联系维护人员检查识别配置后重试",
+        "VISION_INPUT_TOO_LARGE": "本页识别内容超出模型输入限制，请联系维护人员检查识别配置后重试",
+        "IMAGE_INTEGRITY_ERROR": "答题页照片缺失或校验失败，请重新上传本页照片",
+        "PAGE_IDENTITY_MISMATCH": "识别出的纸面编号与本页不一致，可重新提取；若仍不一致，请检查照片归属",
+        "MAX_ATTEMPTS_REACHED": "本页提取已达尝试次数上限，可点击“重新提取”建立新的提取任务",
+    }.get(code, "本页提取未完成，可重新提取" + (f"（错误代码：{code}）" if code else ""))
+
+
 def _event(row, action, **detail):
     row.action_history = [*(row.action_history or []), {"action": action, "at": now().isoformat(), **detail}]
 
@@ -166,7 +186,8 @@ def extraction_pages(db, job):
                 except AssessmentProblem as exc:
                     status, code, message = "failed", exc.code, str(exc)
             else:
-                status, code, message = "failed", task.error_code, "本页提取未完成，可重新提取"
+                status, code = "failed", task.error_code
+                message = "本页提取已停止，可重新提取" if task.status == "cancelled" else _extraction_failure_message(code)
         result.append({"page_no": number, "status": status, "error_code": code, "error_message": message,
             "task_id": str(task.id) if task else None, "task_revision_no": task.revision_no if task else None,
             "can_retry": bool(task and status == "failed" and not job.submission_id
@@ -231,6 +252,45 @@ def _attempt_revisions(db, submission_id):
         .where(Attempt.submission_id == submission_id).order_by(Attempt.id))}
 
 
+def start_after_upload(db, assignment_id, batch_id, request):
+    """Persist the handoff before returning; closing the browser cannot stop it."""
+    from app.services import answer_uploads
+    enabled()
+    _assignment(db, assignment_id, lock=True)
+    batch = answer_uploads.batch_row(db, assignment_id, batch_id, lock=True)
+    previous = db.scalar(select(AssignmentGradingRun).where(AssignmentGradingRun.operation_id == batch.operation_id))
+    scope = str(request.paper_instance_id) if request.paper_instance_id else None
+    if previous:
+        event = previous.action_history[0]
+        if previous.assignment_id != assignment_id or event.get("upload_batch_id") != str(batch.id) or event.get("paper_instance_id") != scope:
+            raise AssessmentProblem("OPERATION_SCOPE_MISMATCH", "本批上传已用于其他批改范围")
+        return {**answer_uploads.batch_view(db, assignment_id, batch.id), "grading_run_id": str(previous.id)}
+    if db.scalar(select(AssignmentGradingRun.id).where(AssignmentGradingRun.assignment_id == assignment_id,
+            AssignmentGradingRun.status.in_(["queued", "running"]))):
+        raise AssessmentProblem("GRADING_IN_PROGRESS", "本次作业正在批改，请等待完成后继续上传；已上传照片会保留")
+    config = _configs()
+    if config["vision"].get("provider") != "bailian" or config["vision"].get("synthetic", True):
+        raise AssessmentProblem("REAL_VISION_REQUIRED", "请先启用真实视觉模型；模拟模式不能自动批改", 422)
+    papers = _papers(db, assignment_id)
+    if request.paper_instance_id:
+        papers = [paper for paper in papers if paper.id == request.paper_instance_id]
+        if not papers:
+            raise AssessmentProblem("NOT_FOUND", "学生试卷不属于本次作业或已失效", 404)
+    if not papers:
+        raise AssessmentProblem("NO_PUBLISHED_PAPERS", "本次作业没有有效已发布试卷", 422)
+    answer_uploads.start_batch(db, assignment_id, batch.id)
+    run = AssignmentGradingRun(assignment_id=assignment_id, operation_id=batch.operation_id,
+        provider_config=config, status="queued")
+    _event(run, "upload_and_grade", upload_batch_id=str(batch.id), paper_instance_id=scope,
+        external_processing_authorized=True, automatic_grading_authorized=True)
+    db.add(run); db.flush()
+    for paper in papers:
+        db.add(AssignmentGradingJob(run_id=run.id, paper_instance_id=paper.id, status="queued",
+            snapshot={"upload_batch_id": str(batch.id)}))
+    db.flush()
+    return {**answer_uploads.batch_view(db, assignment_id, batch.id), "grading_run_id": str(run.id)}
+
+
 def _bound_context(db, job):
     initial = db.get(PaperInstance, job.paper_instance_id)
     student = db.scalar(select(Student).where(Student.id == initial.student_id).with_for_update()
@@ -265,6 +325,19 @@ def advance(db, job, run):
         job.submission_id = existing.id
         _terminal(job, "skipped", "ALREADY_SUBMITTED", "已有作答或成绩，已跳过")
         return
+    if job.status == "queued" and job.snapshot.get("upload_batch_id") and not job.artifact_id:
+        batch = db.get(AnswerUploadBatch, UUID(job.snapshot["upload_batch_id"]))
+        if batch is None or batch.status == "cancelled":
+            _terminal(job, "cancelled", "UPLOAD_CANCELLED", "本批上传已取消")
+            return
+        if batch.status in {"uploading", "queued", "running"} or _matching(db, run.assignment_id):
+            return
+        plan = _plan(db, db.get(PaperInstance, job.paper_instance_id))
+        for key, value in plan.items():
+            setattr(job, key, value)
+        if job.status != "queued":
+            job.completed_at = now()
+            return
     paper, artifact, collection, view = _bound_context(db, job)
     if job.status == "queued":
         result = vision_pages.create_tasks(db, paper.id, artifact.id, CreatePageVisionTasks(
@@ -284,11 +357,7 @@ def advance(db, job, run):
             recover_routed_result(db, task)
         if any(task.status in {"failed", "stale", "cancelled"} for task in tasks):
             error = next(task.error_code for task in tasks if task.status in {"failed", "stale", "cancelled"})
-            message = {
-                "VISION_BUDGET_EXHAUSTED": "视觉识别次数或费用额度已用完，请调整额度后重试异常批改",
-                "MODEL_USAGE_UNKNOWN": "上次识别用量未知，已暂停；可点击重试异常批改继续",
-                "PAGE_IDENTITY_MISMATCH": "部分答题页未提取成功，请点击对应页的重新提取",
-            }.get(error, "部分答题页提取失败，请查看异常或重试")
+            message = _extraction_failure_message(error)
             raise AssessmentProblem(error or "PAGE_EXTRACTION_FAILED", message)
         if any(task.status in {"queued", "running"} for task in tasks):
             return

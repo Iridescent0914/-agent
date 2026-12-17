@@ -38,6 +38,7 @@ async function workspace(page: Page, value = submission()) {
   await page.route('**/api/v1/**', async route => {
     const request = route.request(), url = new URL(request.url()).pathname
     if (request.method() !== 'GET') writes.push(`${request.method()} ${url}`)
+    if (url === '/api/v1/auth/me') return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
     if (url.endsWith('/internal/stage6/status')) return route.fulfill({ json: { enabled: false } })
     if (url.endsWith('/classes')) return route.fulfill({ json: [] })
     if (url.endsWith('/grading/queue')) return route.fulfill({ json: { total: 1, items: [{
@@ -48,6 +49,16 @@ async function workspace(page: Page, value = submission()) {
       needs_review_count: value.summary.needs_review_count, submitted_at: value.submitted_at,
     }] } })
     if (url.endsWith(`/paper-instances/${paperId}/submission`)) return route.fulfill({ json: value })
+    if (url.startsWith('/api/v1/attempts/') && request.method() === 'PATCH') {
+      const body = request.postDataJSON()
+      const item = value.items.find(item => `/api/v1/attempts/${item.attempt?.id}/review` === url)!
+      expect(body.action).toBe('confirm')
+      expect(body.expected_revision_no).toBe(item.attempt!.revision_no)
+      expect(body).not.toHaveProperty('corrected_answer')
+      item.attempt = { ...item.attempt!, grade_status: 'teacher_confirmed', is_correct: body.is_correct,
+        revision_no: item.attempt!.revision_no + 1, manual_override: true }
+      return route.fulfill({ json: value })
+    }
     if (url.endsWith(`/paper-instances/${paperId}/accuracy-comparison`) && request.method() === 'GET') return route.fulfill({ status: 503, json: { message: 'comparison unavailable in grading fixture' } })
     if (url.endsWith('/regrade')) return route.fulfill({ json: { ...value, answer_key_update_count: 0, regraded_count: 1 } })
     if (url.endsWith('/fixture-image')) return route.fulfill({ contentType: 'image/png', body: image })
@@ -66,15 +77,16 @@ test('grading queue opens an existing submission with traceable results', async 
   await page.goto('/grading')
   await expect(page.getByRole('heading', { name: '作业批改', exact: true })).toBeVisible()
   await page.goto(`/paper-instances/${paperId}/grading`)
-  await expect(page.getByText('归一化结果', { exact: true }).first()).toBeVisible()
+  await expect(page.getByText('学生原始答案', { exact: true })).toHaveCount(2)
+  await expect(page.getByText('当前评分标准答案', { exact: true })).toHaveCount(2)
+  await expect(page.getByText('归一化结果', { exact: true })).toHaveCount(0)
   await expect(page.getByText('规则自动确认', { exact: true }).first()).toBeVisible()
   await expect(page.getByText('画像证据', { exact: true }).first()).toBeVisible()
-  await expect(page.getByRole('button', { name: /人工改判为错误/ }).first()).toBeVisible()
+  await expect(page.getByRole('button', { name: '判为正确', exact: true })).toHaveCount(2)
+  await expect(page.getByRole('button', { name: '判为错误', exact: true })).toHaveCount(2)
   await expect(page.getByRole('button', { name: /确认正确$/ })).toHaveCount(0)
-  await page.getByRole('button', { name: '修正学生答案', exact: true }).first().click()
-  await expect(page.getByRole('dialog')).toContainText('公式可直接使用公式键盘')
-  await expect(page.getByRole('dialog').locator('math-field').first()).toBeVisible()
-  await page.getByRole('dialog').getByRole('button', { name: /取\s*消/ }).click()
+  await expect(page.getByRole('button', { name: '修正学生答案', exact: true })).toHaveCount(0)
+  await expect(page.locator('math-field')).toHaveCount(0)
   await noOverflow(page)
   expect(mock.writes).toEqual([])
   expect(mock.unexpected).toEqual([])
@@ -101,29 +113,14 @@ test('republished answer key exposes an explicit regrade action', async ({ page 
   expect(mock.unexpected).toEqual([])
 })
 
-test('an unsubmitted published paper exposes manual answer inputs without writing data', async ({ page }) => {
+test('unsubmitted papers link to student-scoped upload without answer editors', async ({ page }) => {
   const value = submission()
   value.submission_id = null; value.can_submit = true; value.source = null
   value.items.forEach(item => { item.attempt = null })
   const mock = await workspace(page, value)
   await page.goto(`/paper-instances/${paperId}/grading`)
-  await expect(page.getByRole('button', { name: '提交并自动判分', exact: true })).toBeVisible()
-  await expect(page.getByText('学生整题留空', { exact: true }).first()).toBeVisible()
-  const textAnswer = page.locator('.manual-answer-field-stack').filter({ has: page.locator('input') }).first()
-  await expect(textAnswer).toBeVisible()
-  await textAnswer.getByText('公式键盘', { exact: true }).click()
-  await expect(textAnswer.locator('math-field')).toBeVisible()
-  const formulaAnswer = page.locator('.manual-answer-field-stack').filter({ has: page.locator('math-field') }).first()
-  await expect(formulaAnswer.getByRole('button', { name: '打开完整公式键盘', exact: true })).toBeVisible()
-  await formulaAnswer.getByRole('button', { name: '插入分数', exact: true }).click()
-  const formula = formulaAnswer.locator('math-field')
-  expect(await formula.evaluate(element => (element as HTMLElement & { getValue: (format: string) => string }).getValue('latex'))).toContain('\\frac')
-  await formula.evaluate(element => {
-    const field = element as HTMLElement & { value: string }
-    field.value = '1/2'; field.dispatchEvent(new Event('input', { bubbles: true }))
-  })
-  await expect(formulaAnswer.locator('.latex-source')).toContainText('1')
-  await expect(formulaAnswer.locator('.latex-source')).toContainText('2')
+  await expect(page.locator(`a[href='/assignments/assignment-fixture/answer-uploads?paper_instance_id=${paperId}']`)).toBeVisible()
+  await expect(page.locator('math-field, textarea, .manual-answer-editor')).toHaveCount(0)
   await noOverflow(page)
   expect(mock.writes).toEqual([])
   expect(mock.unexpected).toEqual([])
@@ -141,12 +138,12 @@ test('confirmed multipage submission shows submitted photos and normal grading r
   value.items[0].attempt!.grading_details.recognition_reviewed = true
   const mock = await workspace(page, value)
   await page.goto(`/paper-instances/${paperId}/grading`)
-  await expect(page.getByText('答题页原图与核对来源', { exact: true })).toBeVisible()
+  await expect(page.getByText('答题页原图与来源', { exact: true })).toBeVisible()
   await expect(page.getByRole('img', { name: '答题页 1 提交原图', exact: true })).toBeVisible()
   await expect(page.getByText('答题原图已清理', { exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '批量确认清晰抄读项', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /确认抄读并规则判分$/ })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: /确认正确$/ })).toBeVisible()
+  await expect(page.getByRole('button', { name: '判为正确', exact: true }).first()).toBeVisible()
   await noOverflow(page)
   expect(mock.unexpected).toEqual([])
 })
@@ -159,8 +156,22 @@ test('historical single-image submissions retain photo and transcription review 
   const mock = await workspace(page, value)
   await page.goto(`/paper-instances/${paperId}/grading`)
   await expect(page.getByText('答题区原图', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: /确认抄读并规则判分$/ })).toBeVisible()
-  await expect(page.getByRole('button', { name: '批量确认清晰抄读项', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: /确认抄读并规则判分$/ })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '批量确认清晰抄读项', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '判为正确', exact: true }).first()).toBeVisible()
   expect(mock.writes).toEqual([])
+  expect(mock.unexpected).toEqual([])
+})
+
+test('manual verdict preserves the original answer', async ({ page }) => {
+  const value = submission()
+  const original = value.items[0].attempt!.student_answer
+  const mock = await workspace(page, value)
+  await page.goto(`/paper-instances/${paperId}/grading`)
+  await page.getByRole('button', { name: '判为错误', exact: true }).first().click()
+  await expect(page.getByText('教师已判分', { exact: true })).toBeVisible()
+  expect(value.items[0].attempt!.student_answer).toBe(original)
+  expect(value.items[0].attempt!.is_correct).toBe(false)
+  expect(mock.writes).toEqual(['PATCH /api/v1/attempts/attempt-1/review'])
   expect(mock.unexpected).toEqual([])
 })

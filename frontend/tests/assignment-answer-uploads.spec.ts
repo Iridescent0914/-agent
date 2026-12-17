@@ -8,7 +8,7 @@ const prefix = `/api/v1/internal/stage6/assignments/${assignmentId}/answer-uploa
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHZkAAAAASUVORK5CYII=', 'base64')
 const photo = (name: string) => ({ name, mimeType: 'image/png', buffer: png })
 
-async function workspace(page: Page, { failUpload = false, loseStart = false, conflict = false, pollFails = false } = {}) {
+async function workspace(page: Page, { failUpload = false, loseStart = false, conflict = false, pollFails = false, single = false } = {}) {
   let status = conflict ? 'needs_attention' : 'uploading'
   let exists = conflict
   let uploaded = conflict ? 2 : 0
@@ -27,6 +27,7 @@ async function workspace(page: Page, { failUpload = false, loseStart = false, co
   })
   const batch = () => ({
     id: batchId, assignment_id: assignmentId, status, expected_count: 2, uploaded_count: uploaded,
+    paper_instance_id: single ? paperId : null,
     matched_count: status === 'completed' ? conflict ? 1 : 2 : 0,
     duplicate_count: 0, ignored_count: usePosts ? 1 : 0, attention_count: status === 'needs_attention' ? 2 : 0,
     pending_count: ['queued', 'running'].includes(status) ? 2 : 0,
@@ -82,7 +83,8 @@ async function workspace(page: Page, { failUpload = false, loseStart = false, co
       uploaded = Math.min(2, uploaded + 1)
       return route.fulfill({ json: { id: `photo-${uploadPosts}`, reused: uploadPosts > 2 } })
     }
-    if (path === `${prefix}/${batchId}/start`) {
+    if (path === `${prefix}/${batchId}/start-and-grade`) {
+      expect(req.postDataJSON()).toEqual({ external_processing_authorized: true, paper_instance_id: single ? paperId : null })
       startPosts++; status = 'queued'
       if (startFailure) {
         startFailure = false
@@ -102,8 +104,9 @@ async function workspace(page: Page, { failUpload = false, loseStart = false, co
     unexpected.push(`${req.method()} ${path}`)
     return route.fulfill({ status: 404, json: { message: 'unexpected request' } })
   })
-  await page.goto(`/assignments/${assignmentId}/answer-uploads`)
-  await expect(page.getByRole('heading', { name: '12月2日数学作业 · 批量上传答题卡' })).toBeVisible()
+  await page.goto(`/assignments/${assignmentId}/answer-uploads${single ? `?paper_instance_id=${paperId}` : ''}`)
+  await expect(page.getByRole('heading', { name: '12月2日数学作业 · 上传并批改' })).toBeVisible()
+  await expect(page.getByRole('link', { name: '返回本批学生列表', exact: true })).toHaveAttribute('href', `/grading/assignments/${assignmentId}`)
   return { counts: () => ({ uploadPosts, createPosts, startPosts, detailGets, usePosts }), unexpected }
 }
 
@@ -116,7 +119,8 @@ async function choose(page: Page) {
 test('one selection uploads all photos, matches in background and links to exact artifact', async ({ page }) => {
   const state = await workspace(page)
   await choose(page)
-  await page.getByRole('button', { name: '上传并自动匹配' }).click()
+  await expect(page.getByRole('button', { name: '全部批改', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: '上传并批改' }).click()
   await expect(page.getByText('本批共 2 张，已归入 2 张，相同照片 0 张，待处理 0 张')).toBeVisible()
   await expect(page.getByRole('link', { name: '查看答题卡' })).toHaveAttribute('href', `/paper-instances/${paperId}/recognize?artifact_id=${artifactId}`)
   expect(state.counts().uploadPosts).toBe(2)
@@ -125,13 +129,24 @@ test('one selection uploads all photos, matches in background and links to exact
   expect(await page.evaluate(id => localStorage.getItem(`math-agent:private:fixture-teacher:answer-card-upload:${id}`), assignmentId)).toBeNull()
 })
 
+test('single student entry keeps its scope in the upload-and-grade request', async ({ page }) => {
+  const state = await workspace(page, { single: true })
+  await page.getByLabel('选择学生答题卡照片').setInputFiles([photo('page-1.png'), photo('page-2.png')])
+  await page.getByRole('checkbox', { name: /已核对照片并遮挡/ }).check()
+  await page.getByRole('button', { name: '上传并批改', exact: true }).click()
+  await expect(page.getByText('本批共 2 张，已归入 2 张，相同照片 0 张，待处理 0 张')).toBeVisible()
+  await expect(page.getByLabel('选择批改批次')).toHaveCount(0)
+  expect(state.counts().startPosts).toBe(1)
+  expect(state.unexpected).toEqual([])
+})
+
 test('interrupted upload keeps operation and file indexes for a safe retry', async ({ page }) => {
   const state = await workspace(page, { failUpload: true })
   await choose(page)
-  await page.getByRole('button', { name: '上传并自动匹配' }).click()
+  await page.getByRole('button', { name: '上传并批改' }).click()
   await expect(page.getByText('第二张照片暂时上传失败')).toBeVisible()
   expect(state.counts().startPosts).toBe(0)
-  await page.getByRole('button', { name: '继续上传并匹配' }).click()
+  await page.getByRole('button', { name: '继续上传并批改' }).click()
   await expect(page.getByText('本批共 2 张，已归入 2 张，相同照片 0 张，待处理 0 张')).toBeVisible()
   expect(state.counts().createPosts).toBe(2)
   expect(state.counts().startPosts).toBe(1)
@@ -141,9 +156,9 @@ test('interrupted upload keeps operation and file indexes for a safe retry', asy
 test('lost start response replays same operation without uploading photos again', async ({ page }) => {
   const state = await workspace(page, { loseStart: true })
   await choose(page)
-  await page.getByRole('button', { name: '上传并自动匹配' }).click()
+  await page.getByRole('button', { name: '上传并批改' }).click()
   await expect(page.getByText('启动请求结果暂未知')).toBeVisible()
-  await page.getByRole('button', { name: '继续上传并匹配' }).click()
+  await page.getByRole('button', { name: '继续上传并批改' }).click()
   await expect(page.getByText('本批共 2 张，已归入 2 张，相同照片 0 张，待处理 0 张')).toBeVisible()
   expect(state.counts().uploadPosts).toBe(2)
   expect(state.unexpected).toEqual([])
@@ -170,7 +185,7 @@ test('refresh restores persisted batch without creating a model task', async ({ 
 test('progress read failures do not resubmit or restart identification', async ({ page }) => {
   const state = await workspace(page, { pollFails: true })
   await choose(page)
-  await page.getByRole('button', { name: '上传并自动匹配' }).click()
+  await page.getByRole('button', { name: '上传并批改' }).click()
   await expect(page.getByText(/进度网络失败|进度暂时无法读取/)).toBeVisible({ timeout: 12000 })
   expect(state.counts().startPosts).toBe(1)
   expect(state.counts().createPosts).toBe(1)

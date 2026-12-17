@@ -58,7 +58,9 @@ const pageLabels: Record<ExtractionPage['status'], string> = {
   waiting: '等待提取', missing: '缺少照片', extracting: '提取中', extracted: '提取完成', failed: '提取失败',
 }
 
-export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assignmentId: string; refreshKey: string }) {
+export function AssignmentBatchGradingPanel({ assignmentId, refreshKey, uploadDriven = false, initialRunId, studentScoped = false }: {
+  assignmentId: string; refreshKey: string; uploadDriven?: boolean; initialRunId?: string; studentScoped?: boolean
+}) {
   const base = `/internal/stage6/assignments/${assignmentId}/grading`
   const operationKey = privateStorageKey(`assignment-grading-operation:${assignmentId}`)
   const [overview, setOverview] = useState<GradingOverview | null>(null)
@@ -73,6 +75,8 @@ export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assi
     operation_id: string; expected_task_id: string; expected_task_revision_no: number
   }>())
 
+  useEffect(() => { if (uploadDriven || initialRunId) setRunId(initialRunId) }, [initialRunId, uploadDriven])
+
   useEffect(() => {
     const controller = new AbortController()
     abort.current = controller
@@ -84,14 +88,14 @@ export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assi
     apiGet<GradingOverview>(base, controller.signal).then(value => {
       if (controller.signal.aborted) return
       setOverview(value)
-      setRunId(current => current ?? value.active_run_id ?? value.runs[0]?.id)
+      setRunId(current => current ?? (uploadDriven ? undefined : value.active_run_id ?? value.runs[0]?.id))
       setError(null)
     }).catch(value => { if (!controller.signal.aborted) setError((value as Error).message) })
     return () => controller.abort()
-  }, [base, refreshKey, refresh])
+  }, [base, refreshKey, refresh, uploadDriven])
 
   useEffect(() => {
-    if (!runId) return
+    if (!runId) { setRun(null); return }
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     let failures = 0
@@ -188,7 +192,7 @@ export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assi
         && <Typography.Text type="warning">{row.error_message}</Typography.Text>}
       {!row.submission_id && row.status === 'needs_attention' && !!row.pages?.length
         && row.pages.every(page => page.status === 'extracted')
-        && <Typography.Text>答案提取完成，点击“全部批改”即可继续。</Typography.Text>}
+        && <Typography.Text>答案提取完成，点击“重试批改异常”即可继续。</Typography.Text>}
       <Space wrap>
         {row.submission_id && <Link to={row.grading_url}>查看成绩</Link>}
         {!row.submission_id && row.pages?.some(page => page.error_code === 'ANSWERS_UNREADABLE')
@@ -198,10 +202,10 @@ export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assi
       </Space>
     </Space> },
   ]
-  return <Card title="全部批改">
+  return <Card title={uploadDriven ? '批改进度' : '全部批改'}>
     <Space direction="vertical" size="middle" className="full-width">
       <Typography.Paragraph style={{ marginBottom: 0 }}>
-        点击“全部批改”后，已提取的答案直接判分，其余页面自动提取后批改并保存成绩。
+        {uploadDriven ? '点击“上传并批改”后，后台会在匹配结束后自动提取、批改并保存成绩。' : '点击“全部批改”后，已提取的答案直接判分，其余页面自动提取后批改并保存成绩。'}
         提取失败时可点击对应页的“重新提取”；若提示涂改、字迹不清或未拍全，请按提示重新上传答题页后再批改。
         照片将用于已配置的识别服务，已有成绩会跳过。
       </Typography.Paragraph>
@@ -210,13 +214,15 @@ export function AssignmentBatchGradingPanel({ assignmentId, refreshKey }: { assi
       {overview?.matching_in_progress && <Typography.Text type="secondary">照片正在上传或匹配，请完成后再批改。</Typography.Text>}
       {overview && !overview.configuration.real_provider_available && <Typography.Text type="secondary">启用真实视觉模型后可批改正式作业。</Typography.Text>}
       <Space wrap>
-        <Button type="primary" aria-label="全部批改" loading={busy} disabled={busy || !canGrade || running}
-          onClick={() => retryableRun ? act('retry') : start()}>全部批改</Button>
+        {!uploadDriven && <Button type="primary" aria-label="全部批改" loading={busy} disabled={busy || !canGrade || running}
+          onClick={() => retryableRun ? act('retry') : start()}>全部批改</Button>}
+        {uploadDriven && retryableRun && <Button loading={busy} disabled={busy || !canGrade || running}
+          onClick={() => act('retry')}>重试批改异常</Button>}
         <Typography.Text>可批改 {overview?.ready_count ?? 0} / {overview?.student_count ?? 0} 人</Typography.Text>
         <Button disabled={busy} onClick={() => setRefresh(value => value + 1)}>刷新批改进度</Button>
         {running && <Button disabled={busy} onClick={() => act('cancel')}>停止后续批改</Button>}
       </Space>
-      {!!overview?.runs.length && <Select aria-label="选择批改批次" value={runId} style={{ width: 300, maxWidth: '100%' }}
+      {!studentScoped && !!overview?.runs.length && <Select aria-label="选择批改批次" value={runId} style={{ width: 300, maxWidth: '100%' }}
         options={overview.runs.map(value => ({ value: value.id, label: `${new Date(value.created_at).toLocaleString()} · ${labels[value.status]}` }))}
         onChange={setRunId} />}
       {run && <>
