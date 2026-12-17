@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from io import BytesIO
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import SessionLocal, get_db
+from app.api.routes.questions import _question_text_with_assets
 from app.main import app
 from app.models import ExamPoint, KnowledgePoint, Question
 from app.services.exam_point_catalog import catalog_points, chapter_key
@@ -15,6 +20,153 @@ from app.services.knowledge_catalog import load_catalog
 def _client(session: Session) -> TestClient:
     app.dependency_overrides[get_db] = lambda: session
     return TestClient(app)
+
+
+def test_question_text_keeps_existing_image_placement_and_does_not_reveal_unplaced_images():
+    placed = 'assets/teacher/' + 'a' * 32 + '.png'
+    unplaced = 'assets/teacher/' + 'b' * 32 + '.png'
+    added = 'assets/teacher/' + 'c' * 32 + '.png'
+    previous = [{'path': placed}, {'path': unplaced}]
+    text = f'看图：[ASSET:{placed}]\n回答问题'
+    assert _question_text_with_assets(text, previous, previous) == text
+    assert _question_text_with_assets(text, previous + [{'path': added}], previous) == (
+        text + f'\n[ASSET:{added}]'
+    )
+    assert _question_text_with_assets(text, [{'path': unplaced}], previous) == '看图：\n回答问题'
+
+
+def test_single_question_upload_with_optional_text_and_answer():
+    key, chapter, point = next((key, chapter, point) for key, chapter, point in catalog_points()
+                               if point['code'])
+    uploaded_path = None
+    with SessionLocal() as db:
+        try:
+            kp = KnowledgePoint(code=key, name=point['name'], chapter_code=chapter['code'],
+                                chapter_name=chapter['name'], section=point['section'],
+                                sort_order=0, core_competencies=point['core_competencies'])
+            db.add(kp)
+            db.flush()
+            exam_point = ExamPoint(knowledge_point_key=key,
+                                   name=f'单题上传考点-{uuid4().hex}', is_default=False, sort_order=99)
+            db.add(exam_point)
+            db.flush()
+            with _client(db) as client:
+                base = {
+                    'question_type': 'fill_blank', 'difficulty': 3,
+                    'main_knowledge_point_code': key, 'exam_point_id': str(exam_point.id),
+                    'operator_name': '测试教师',
+                }
+                assert client.post('/api/v1/questions', json=base).status_code == 422
+                assert client.post('/api/v1/questions', json=base | {
+                    'question_text': '[ASSET:assets/teacher/unattached.png]',
+                }).status_code == 422
+                assert client.post('/api/v1/questions', json=base | {
+                    'question_text': '题目见附图（待补充文字题干）',
+                }).status_code == 422
+                qid = f'test-single-{uuid4().hex}'
+                created = client.post('/api/v1/questions', json=base | {
+                    'original_qid': qid, 'question_text': '计算 1+1=____。',
+                })
+                assert created.status_code == 201, created.text
+                assert created.json()['original_qid'] == qid
+                assert created.json()['exam_point_id'] == str(exam_point.id)
+                assert created.json()['grading_readiness'] == 'raw_answer_only'
+                assert created.json()['correct_answer'] is None
+                assert 'missing_reference_answer' in created.json()['import_issues']
+                legacy_without_answer = client.post(f"/api/v1/questions/{created.json()['id']}/promote", json={
+                    'expected_review_revision': created.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                    'items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                               'blank_no': 1, 'answer': '2', 'answer_match_type': 'exact'}],
+                })
+                assert legacy_without_answer.status_code == 422
+                two_option = client.post('/api/v1/questions', json=base | {
+                    'question_type': 'choice', 'question_text': '选择正确答案',
+                    'options': ['正确', '错误'], 'reference_answer_raw': 'A',
+                })
+                assert two_option.status_code == 201, two_option.text
+                assert two_option.json()['options'] == ['正确', '错误']
+                inline_option = client.post('/api/v1/questions', json=base | {
+                    'question_type': 'choice', 'question_text': 'A. 正确 B. 错误',
+                })
+                assert inline_option.status_code == 201, inline_option.text
+                assert inline_option.json()['options'] is None
+                assert client.post('/api/v1/questions', json=base | {
+                    'original_qid': qid, 'question_text': '另一题',
+                }).status_code == 409
+                missing_kp = next(candidate for candidate, _, _ in catalog_points() if candidate != key)
+                assert db.scalar(select(KnowledgePoint.id).where(KnowledgePoint.code == missing_kp)) is None
+                expanded = client.post('/api/v1/questions', json={
+                    **base, 'main_knowledge_point_code': missing_kp,
+                    'exam_point_id': None, 'question_text': '新章节单题',
+                })
+                assert expanded.status_code == 201, expanded.text
+                assert expanded.json()['main_knowledge_point']['code'] == missing_kp
+                assert db.scalar(select(KnowledgePoint.id).where(KnowledgePoint.code == missing_kp)) is not None
+
+                image = BytesIO()
+                Image.new('RGB', (8, 8), 'white').save(image, format='PNG')
+                upload = client.post('/api/v1/questions/assets', files={
+                    'file': ('single.png', image.getvalue(), 'image/png'),
+                })
+                assert upload.status_code == 201, upload.text
+                uploaded_path = upload.json()['path']
+                photo_only = client.post('/api/v1/questions', json=base | {
+                    'question_type': 'unknown', 'assets': [{'path': uploaded_path}],
+                })
+                assert photo_only.status_code == 201, photo_only.text
+                assert photo_only.json()['has_image'] is True
+                assert f'[ASSET:{uploaded_path}]' in photo_only.json()['question_text']
+                assert 'missing_question_text' in photo_only.json()['import_issues']
+                assert photo_only.json()['grading_readiness'] == 'raw_answer_only'
+                update = {
+                    'expected_review_revision': photo_only.json()['review_revision'],
+                    'question_type': 'fill_blank', 'difficulty': 3,
+                    'main_knowledge_point_code': key, 'exam_point_id': str(exam_point.id),
+                    'operator_name': '测试教师',
+                }
+                assert client.put(f"/api/v1/questions/{photo_only.json()['id']}", json=update | {
+                    'question_text': '题目见附图（待补充文字题干）', 'assets': [],
+                }).status_code == 422
+                scored = client.put(f"/api/v1/questions/{photo_only.json()['id']}", json=update | {
+                    'question_text': f'题目见附图（待补充文字题干）\n[ASSET:{uploaded_path}]',
+                    'assets': [{'path': uploaded_path}], 'reference_answer_raw': '2',
+                    'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                      'blank_no': 1, 'answer': '2', 'answer_match_type': 'exact'}],
+                })
+                assert scored.status_code == 200, scored.text
+                blocked = client.post(f"/api/v1/questions/{photo_only.json()['id']}/confirm-pool", json={
+                    'expected_review_revision': scored.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                })
+                assert blocked.status_code == 422
+                assert '补充题干文字' in blocked.json()['message']
+                legacy_blocked = client.post(f"/api/v1/questions/{photo_only.json()['id']}/promote", json={
+                    'expected_review_revision': scored.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                    'items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                               'blank_no': 1, 'answer': '2', 'answer_match_type': 'exact'}],
+                })
+                assert legacy_blocked.status_code == 422
+                completed = client.put(f"/api/v1/questions/{photo_only.json()['id']}", json=update | {
+                    'expected_review_revision': scored.json()['review_revision'],
+                    'question_text': f'看图填空 [ASSET:{uploaded_path}]',
+                    'assets': [{'path': uploaded_path}],
+                })
+                assert completed.status_code == 200, completed.text
+                assert 'missing_question_text' not in completed.json()['import_issues']
+                placeholder_again = client.put(f"/api/v1/questions/{photo_only.json()['id']}", json=update | {
+                    'expected_review_revision': completed.json()['review_revision'],
+                    'question_text': f'题目见附图（待补充文字题干）\n[ASSET:{uploaded_path}]',
+                    'assets': [{'path': uploaded_path}],
+                })
+                assert placeholder_again.status_code == 200, placeholder_again.text
+                assert 'missing_question_text' in placeholder_again.json()['import_issues']
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+            db.rollback()
+            if uploaded_path:
+                (get_settings().teacher_asset_dir / uploaded_path.split('/')[-1]).unlink(missing_ok=True)
 
 
 def test_tree_defaults_and_global_name_rule():
@@ -290,6 +442,42 @@ def test_content_edit_saves_exam_point_and_answer_draft_before_pool_confirmation
                 assert structured_options.json()['options'] == [
                     {'key': key, 'text': text} for key, text in zip('ABCD', ['1', '2', '3', '4'])
                 ]
+                invalid_choice = client.put(f'/api/v1/questions/{question.id}', json=body | {
+                    'expected_review_revision': structured_options.json()['review_revision'],
+                    'question_type': 'choice', 'question_text': '选出正确答案。',
+                    'reference_answer_raw': 'B', 'options': ['1', '2', '3', '4'],
+                    'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                      'blank_no': 1, 'answer': 'E', 'answer_match_type': 'choice'}],
+                })
+                assert invalid_choice.status_code == 200, invalid_choice.text
+                assert client.post(f'/api/v1/questions/{question.id}/confirm-pool', json={
+                    'expected_review_revision': invalid_choice.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                }).status_code == 422
+                inconsistent = client.put(f'/api/v1/questions/{question.id}', json=body | {
+                    'expected_review_revision': invalid_choice.json()['review_revision'],
+                    'question_type': 'choice', 'question_text': '选出正确答案。',
+                    'reference_answer_raw': 'B', 'options': ['1', '2', '3', '4'],
+                    'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                      'blank_no': 1, 'answer': 'A', 'answer_match_type': 'choice'}],
+                })
+                assert inconsistent.status_code == 200, inconsistent.text
+                assert client.post(f'/api/v1/questions/{question.id}/confirm-pool', json={
+                    'expected_review_revision': inconsistent.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                }).status_code == 422
+                consistent = client.put(f'/api/v1/questions/{question.id}', json=body | {
+                    'expected_review_revision': inconsistent.json()['review_revision'],
+                    'question_type': 'choice', 'question_text': '选出正确答案。',
+                    'reference_answer_raw': 'B', 'options': ['1', '2', '3', '4'],
+                    'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                      'blank_no': 1, 'answer': 'B', 'answer_match_type': 'choice'}],
+                })
+                assert consistent.status_code == 200, consistent.text
+                assert client.post(f'/api/v1/questions/{question.id}/confirm-pool', json={
+                    'expected_review_revision': consistent.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                }).status_code == 200
         finally:
             app.dependency_overrides.pop(get_db, None)
             db.rollback()

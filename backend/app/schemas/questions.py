@@ -71,6 +71,57 @@ class QuestionCatalogChapter(TagOut):
     core_literacies: list[str] = Field(default_factory=list)
 
 
+class QuestionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    original_qid: str | None = Field(default=None, max_length=180)
+    question_type: Literal['choice', 'fill_blank', 'calculation', 'solution', 'true_false', 'unknown']
+    difficulty: int = Field(ge=1, le=5)
+    question_text: str = Field(default='', max_length=10000)
+    options: list[str] | None = Field(default=None, min_length=2, max_length=8)
+    reference_answer_raw: str = Field(default='', max_length=5000)
+    main_knowledge_point_code: str = Field(min_length=1, max_length=160)
+    exam_point_id: uuid.UUID | None = None
+    solution: str | None = Field(default=None, max_length=10000)
+    wrong_analysis: str | None = Field(default=None, max_length=10000)
+    estimated_score_rate: str | None = Field(default=None, max_length=64)
+    is_required: bool = False
+    operator_name: str = Field(min_length=1, max_length=80)
+    assets: list[QuestionAssetInput] = Field(default_factory=list, max_length=64)
+
+    @field_validator('original_qid', 'solution', 'wrong_analysis', 'estimated_score_rate')
+    @classmethod
+    def strip_optional_text(cls, value: str | None) -> str | None:
+        return value.strip() or None if value is not None else None
+
+    @field_validator('question_text', 'reference_answer_raw')
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator('main_knowledge_point_code', 'operator_name')
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('字段不能为空')
+        return value.strip()
+
+    @model_validator(mode='after')
+    def validate_content(self):
+        if not self.question_text and not self.assets:
+            raise ValueError('请填写题干或上传至少一张题图')
+        if self.question_type == 'choice' and self.options is not None:
+            self.options = [option.strip() for option in self.options]
+            if any(not option for option in self.options) or len(set(self.options)) != len(self.options):
+                raise ValueError('选择题选项不能为空或重复')
+        elif self.question_type != 'choice':
+            self.options = None
+        paths = [asset.path for asset in self.assets]
+        if len(paths) != len(set(paths)):
+            raise ValueError('题图不能重复')
+        return self
+
+
 class QuestionUpdateRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 

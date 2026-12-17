@@ -12,7 +12,7 @@ interface StoredItem {
   answer_match_type?: unknown
 }
 
-export function newAnswerItem(questionType: string, subquestionNo = 1, blankNo = 1): QuestionAnswerItemInput {
+export function newAnswerItem(questionType: string, subquestionNo = 1, blankNo = 1, finalAnswerOnly = false): QuestionAnswerItemInput {
   return {
     item_id: `sub_${subquestionNo}.blank_${blankNo}`,
     subquestion_no: subquestionNo,
@@ -21,6 +21,7 @@ export function newAnswerItem(questionType: string, subquestionNo = 1, blankNo =
     accepted_answers: [],
     answer_match_type: questionType === 'choice' ? 'choice'
       : questionType === 'true_false' ? 'exact'
+      : questionType === 'calculation' && finalAnswerOnly ? 'numeric'
         : questionType === 'calculation' || questionType === 'solution' ? 'manual' : 'exact',
   }
 }
@@ -30,7 +31,8 @@ export function initialAnswerItems(question: QuestionDetail): QuestionAnswerItem
   const rawItems = stored && typeof stored === 'object' && 'kind' in stored &&
     (stored as { kind?: string }).kind === 'group'
     ? ((stored as { items?: StoredItem[] }).items || []) : []
-  if (!rawItems.length) return [newAnswerItem(question.question_type)]
+  if (!rawItems.length) return [newAnswerItem(question.question_type, 1, 1,
+    question.answer_normalization_rule.final_answer_only === true)]
   return rawItems.map((item, index) => ({
     item_id: String(item.item_id || index + 1),
     subquestion_no: Number(item.subquestion_no) || index + 1,
@@ -38,7 +40,8 @@ export function initialAnswerItems(question: QuestionDetail): QuestionAnswerItem
     answer: item.answer == null ? '' : String(item.answer),
     accepted_answers: Array.isArray(item.accepted_answers)
       ? item.accepted_answers.map(String).filter(value => value !== String(item.answer ?? '')) : [],
-    answer_match_type: String(item.answer_match_type || newAnswerItem(question.question_type).answer_match_type) as QuestionAnswerMatchType,
+    answer_match_type: String(item.answer_match_type || newAnswerItem(question.question_type, 1, 1,
+      question.answer_normalization_rule.final_answer_only === true).answer_match_type) as QuestionAnswerMatchType,
   }))
 }
 
@@ -69,7 +72,7 @@ export function QuestionAnswerItemsEditor({
     const subquestionNo = Math.max(1, ...items.map(item => item.subquestion_no ?? 1))
     const blankNo = Math.max(0, ...items.filter(item => (item.subquestion_no ?? 1) === subquestionNo)
       .map(item => item.blank_no ?? 1)) + 1
-    onChange([...items, newAnswerItem(questionType, subquestionNo, blankNo)])
+    onChange([...items, newAnswerItem(questionType, subquestionNo, blankNo, finalAnswerOnly)])
   }
 
   return <>

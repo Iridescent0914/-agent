@@ -20,6 +20,7 @@ from app.schemas.questions import (
     QuestionCatalogChapter,
     QuestionCatalogKnowledgePoint,
     QuestionCatalogStats,
+    QuestionCreateRequest,
     QuestionDetail,
     QuestionListItem,
     QuestionReviewRequest,
@@ -53,6 +54,7 @@ from app.services.question_review import (
 router = APIRouter(prefix="/questions", tags=["questions"], dependencies=[Depends(authorize)])
 
 ALLOWED_QUESTION_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+PHOTO_ONLY_QUESTION_TEXT = '题目见附图（待补充文字题干）'
 
 
 class QuestionExamPointRequest(BaseModel):
@@ -61,23 +63,32 @@ class QuestionExamPointRequest(BaseModel):
 
 
 def _question_text_with_assets(
-    question_text: str, assets: list[dict[str, str]]
+    question_text: str, assets: list[dict[str, str]],
+    previous_assets: list[dict[str, str]] | None = None,
 ) -> str:
     retained = {asset["path"] for asset in assets}
+    previous = {asset["path"] for asset in (previous_assets or [])}
 
-    def keep_imported_asset(match: re.Match[str]) -> str:
+    def keep_retained_asset(match: re.Match[str]) -> str:
         path = match.group(1)
-        if path in retained and path.startswith(("assets/rational/", "assets/expr/")):
+        if path in retained:
             return match.group(0)
         return ""
 
-    clean = re.sub(r"\[ASSET:([^\]]+)\]", keep_imported_asset, question_text)
+    clean = re.sub(r"\[ASSET:([^\]]+)\]", keep_retained_asset, question_text)
     for path in (
         asset["path"] for asset in assets
         if asset["path"].startswith("assets/teacher/")
+        and asset["path"] not in previous
+        and f'[ASSET:{asset["path"]}]' not in clean
     ):
         clean = f"{clean.rstrip()}\n[ASSET:{path}]"
     return clean.strip()
+
+
+def _has_question_text(question_text: str) -> bool:
+    plain_text = re.sub(r"\[ASSET:[^\]]+\]", "", question_text).strip()
+    return bool(plain_text and plain_text != PHOTO_ONLY_QUESTION_TEXT)
 
 
 def _edited_options(original: object, values: list[str] | None) -> object:
@@ -230,6 +241,93 @@ def delete_question_asset(
     return Response(status_code=204)
 
 
+@router.post('', response_model=QuestionDetail, status_code=201, dependencies=[Depends(require_admin)])
+def create_question(request: QuestionCreateRequest, db: Session = Depends(get_db)) -> QuestionDetail:
+    db.execute(text('SELECT pg_advisory_xact_lock(530054)'))
+    try:
+        canonical_kp = formal_kp(request.main_knowledge_point_code)
+        core_literacy = formal_question_literacy(request.main_knowledge_point_code)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail='主属知识点不在正式知识图谱中') from exc
+    knowledge_point = db.scalar(select(KnowledgePoint).where(
+        KnowledgePoint.code == request.main_knowledge_point_code
+    ))
+    if knowledge_point is None:
+        knowledge_point = KnowledgePoint(
+            code=request.main_knowledge_point_code, name=canonical_kp['name'],
+            chapter_code=canonical_kp['chapter_code'], chapter_name=canonical_kp['chapter_name'],
+            section=canonical_kp['section'], sort_order=0,
+            core_competencies=canonical_kp['core_competencies'],
+        )
+        db.add(knowledge_point)
+        db.flush()
+    if (knowledge_point.name != canonical_kp['name']
+            or knowledge_point.chapter_code != canonical_kp['chapter_code']
+            or knowledge_point.chapter_name != canonical_kp['chapter_name']):
+        raise HTTPException(status_code=409, detail='知识点目录与正式知识图谱不一致，请先修复目录')
+    selected_exam_point = db.get(ExamPoint, request.exam_point_id) if request.exam_point_id else db.scalar(
+        select(ExamPoint).where(ExamPoint.knowledge_point_key == knowledge_point.code,
+                                ExamPoint.is_default.is_(True))
+    )
+    if selected_exam_point is None or selected_exam_point.knowledge_point_key != knowledge_point.code:
+        raise HTTPException(status_code=422, detail='主属考点不存在或不属于所选知识点')
+    missing_assets = [asset.path for asset in request.assets if not question_asset_exists(asset.path)]
+    if missing_assets:
+        raise HTTPException(status_code=422, detail='题图不存在或已失效，请重新上传')
+
+    original_qid = request.original_qid or f'q.{canonical_kp["chapter_code"]}.teacher.{uuid.uuid4().hex[:12]}'
+    if db.scalar(select(Question.id).where(Question.original_qid == original_qid)):
+        raise HTTPException(status_code=409, detail='题目编号已存在')
+    source_number = int(db.scalar(select(func.max(Question.source_question_number)).where(
+        Question.source_file == 'teacher_upload'
+    )) or 0) + 1
+    assets = [asset.model_dump() for asset in request.assets]
+    question_text = _question_text_with_assets(
+        request.question_text or PHOTO_ONLY_QUESTION_TEXT, assets
+    )
+    has_text = _has_question_text(question_text)
+    if not has_text:
+        if not assets:
+            raise HTTPException(status_code=422, detail='请填写题干或上传至少一张题图')
+        if not question_text.startswith(PHOTO_ONLY_QUESTION_TEXT):
+            question_text = _question_text_with_assets(PHOTO_ONLY_QUESTION_TEXT, assets)
+    now = datetime.now(timezone.utc)
+    question = Question(
+        original_qid=original_qid, schema_version='teacher-question-v1',
+        chapter_code=canonical_kp['chapter_code'], chapter_name=canonical_kp['chapter_name'],
+        grade=canonical_kp['grade'], section=canonical_kp['section'],
+        question_type=request.question_type, difficulty=request.difficulty,
+        main_knowledge_point_id=knowledge_point.id,
+        exam_point_id=None if selected_exam_point.is_default else selected_exam_point.id,
+        question_text=question_text, options=request.options, correct_answer=None,
+        reference_answer_raw=request.reference_answer_raw, answer_match_type=None,
+        answer_normalization_rule={}, solution=request.solution,
+        wrong_analysis=request.wrong_analysis, estimated_score_rate=request.estimated_score_rate,
+        core_literacy=core_literacy, is_required=request.is_required,
+        has_image=bool(assets),
+        has_equation=any(mark in question_text + (request.solution or '') for mark in ('$', '\\(', '\\[')),
+        assets=assets, source_file='teacher_upload', source_question_number=source_number,
+        source_review_status='reviewed', grading_readiness='raw_answer_only',
+        import_status='teacher_created',
+        import_issues=([
+            *(['missing_question_text'] if not has_text else []),
+            'answer_items_not_structured' if request.reference_answer_raw else 'missing_reference_answer',
+        ]),
+        content_fingerprint=content_fingerprint(question_text, request.options, assets),
+        exact_fingerprint_v2=fingerprint(catalog_content_key(
+            question_text, request.options, assets, has_image=bool(assets)
+        )),
+        review_revision=1,
+        review_history=[{'event_id': str(uuid.uuid4()), 'type': 'created',
+                         'at': now.isoformat(), 'reviewer': request.operator_name,
+                         'before_revision': 0, 'after_revision': 1}],
+        reviewed_by=request.operator_name, reviewed_at=now,
+    )
+    db.add(question)
+    db.flush()
+    return _detail(db, question.id)
+
+
 @router.put('/{question_id}', response_model=QuestionDetail, dependencies=[Depends(require_admin)])
 def update_question(
     question_id: uuid.UUID,
@@ -299,7 +397,6 @@ def update_question(
     ]
     if missing_assets:
         raise HTTPException(status_code=422, detail='题目图片不存在或已失效，请重新上传')
-
     asset_records = [asset.model_dump() for asset in request.assets]
     before_revision = question.review_revision
     now = datetime.now(timezone.utc)
@@ -320,8 +417,13 @@ def update_question(
         question.exam_point_id = None
     question.main_knowledge_point_id = knowledge_point.id
     question.question_text = _question_text_with_assets(
-        request.question_text, asset_records
+        request.question_text, asset_records, question.assets
     )
+    has_text = _has_question_text(question.question_text)
+    if not has_text and not asset_records:
+        raise HTTPException(status_code=422, detail='请补充题干文字或保留至少一张题图')
+    if not has_text and not question.question_text.startswith(PHOTO_ONLY_QUESTION_TEXT):
+        question.question_text = _question_text_with_assets(PHOTO_ONLY_QUESTION_TEXT, asset_records)
     question.options = _edited_options(question.options, request.options)
     question.reference_answer_raw = request.reference_answer_raw
     question.solution = request.solution
@@ -349,8 +451,11 @@ def update_question(
     question.source_review_status = 'reviewed'
     question.import_issues = [
         issue for issue in (question.import_issues or [])
-        if issue not in {'answer_items_not_structured', 'missing_reference_answer', 'answer_units_need_review'}
+        if issue not in {'answer_items_not_structured', 'missing_reference_answer',
+                         'answer_units_need_review', 'missing_question_text'}
     ]
+    if not has_text:
+        question.import_issues.append('missing_question_text')
     if request.answer_items_draft:
         question.import_issues.append('answer_units_need_review')
         if not request.reference_answer_raw:

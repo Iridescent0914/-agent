@@ -23,8 +23,21 @@ const questionTypes = [
   { value: 'true_false', label: '判断题' },
 ]
 
-function editableText(text: string) {
-  return text.replace(/\n?\[ASSET:assets\/teacher\/[0-9a-f]{32}\.png\]/g, '').trim()
+function editableText(text: string, assets: AssetInfo[]) {
+  const teacherPaths = assets.map(asset => asset.path).filter(path => path.startsWith('assets/teacher/'))
+  return text.replace(/\[ASSET:(assets\/teacher\/[0-9a-f]{32}\.png)\]/g, (marker, path: string) => {
+    const index = teacherPaths.indexOf(path)
+    return index < 0 ? marker : `【题目图片${index + 1}】`
+  }).trim()
+}
+
+function storedText(text: string, originalAssets: AssetInfo[], retainedPaths: string[]) {
+  const teacherPaths = originalAssets.map(asset => asset.path).filter(path => path.startsWith('assets/teacher/'))
+  const retained = new Set(retainedPaths)
+  return text.replace(/【题目图片(\d+)】/g, (token, number: string) => {
+    const path = teacherPaths[Number(number) - 1]
+    return path && retained.has(path) ? `[ASSET:${path}]` : ''
+  })
 }
 
 function editableOptions(options: unknown): string[] {
@@ -59,8 +72,8 @@ function choiceLabelsInStem(text: string): string[] {
   return unique.includes('A') && unique.includes('B') ? unique : 'ABCDEFGH'.split('')
 }
 
-function answerItemFromReference(questionType: string, reference: string): QuestionAnswerItemInput {
-  const item = newAnswerItem(questionType)
+function answerItemFromReference(questionType: string, reference: string, finalAnswerOnly = false): QuestionAnswerItemInput {
+  const item = newAnswerItem(questionType, 1, 1, finalAnswerOnly)
   const raw = reference.trim()
   const formula = raw.match(/^\\\(([\s\S]+)\\\)$/) || raw.match(/^\$([^$]+)\$$/)
   if (questionType === 'choice') {
@@ -150,7 +163,7 @@ export function QuestionContentEditor({
       chapter_code: question.chapter.code,
       question_type: question.question_type === 'unknown' ? 'fill_blank' : question.question_type,
       difficulty: question.difficulty,
-      question_text: editableText(question.question_text),
+      question_text: editableText(question.question_text, question.assets),
       options: editableOptions(question.options),
       reference_answer_raw: question.reference_answer_raw,
       main_knowledge_point_code: question.main_knowledge_point.code,
@@ -207,6 +220,7 @@ export function QuestionContentEditor({
         : null
       const updated = await apiPut<QuestionDetail>(`/questions/${question.id}`, {
         ...questionValues,
+        question_text: storedText(values.question_text, question.assets, assetPaths),
         options: cleanedOptions,
         answer_items: scoringComplete ? normalized : undefined,
         answer_items_draft: hasScoring && !scoringComplete ? normalized : undefined,
@@ -262,7 +276,8 @@ export function QuestionContentEditor({
           <Col xs={24} md={12}><Form.Item name="original_qid" label="题目编号" rules={[{ required: true, whitespace: true }]}><Input maxLength={180} /></Form.Item></Col>
           <Col xs={12} md={6}><Form.Item name="question_type" label="题型" rules={[{ required: true }]}><Select options={questionTypes}
             onChange={(value: string) => {
-              setAnswerItems([newAnswerItem(value)])
+              setAnswerItems([newAnswerItem(value, 1, 1,
+                value === 'calculation' && question.answer_normalization_rule.final_answer_only === true)])
               setSeparateOptions(value === 'choice')
               if (value === 'choice' && !(form.getFieldValue('options') as string[] | undefined)?.length) {
                 form.setFieldValue('options', ['', '', '', ''])
@@ -284,7 +299,7 @@ export function QuestionContentEditor({
           <Select showSearch optionFilterProp="label" disabled={!selectedKpCode} placeholder="先选择知识点"
             options={examPoints.map(point => ({ value: point.id, label: `${point.name}${point.is_default ? '（默认）' : ''}` }))} />
         </Form.Item>
-        <Form.Item name="question_text" label="题干" rules={[{ required: true, whitespace: true }]}><MathTextEditor rows={5} maxLength={10000} /></Form.Item>
+        <Form.Item name="question_text" label="题干" extra="【题目图片1】等字样表示图片在题干中的位置，可移动位置；新上传的图片保存后会放在题干末尾。" rules={[{ required: true, whitespace: true }]}><MathTextEditor rows={5} maxLength={10000} /></Form.Item>
         <Form.Item label="题目图片">
           <Upload
             accept="image/jpeg,image/png,image/webp"
@@ -342,14 +357,16 @@ export function QuestionContentEditor({
         {referenceAnswer?.trim() && <Checkbox checked={configureScoring} onChange={event => {
           setConfigureScoring(event.target.checked)
           if (event.target.checked && answerItems.length === 1 && !answerItems[0].answer.trim()) {
-            setAnswerItems([answerItemFromReference(questionType, referenceAnswer)])
+            setAnswerItems([answerItemFromReference(questionType, referenceAnswer,
+              question.answer_normalization_rule.final_answer_only === true)])
           }
         }}>设置判分项（可选；确认入池前完成）</Checkbox>}
         {referenceAnswer?.trim() && configureScoring && <>
           <Divider orientation="left">判分项设置</Divider>
           <Typography.Paragraph type="secondary">首次启用时会从参考答案预填单个标准答案；复合题可按小题、空位修改或添加答案项。保存后仍需单独确认入池。</Typography.Paragraph>
           {answerItems.length === 1 && <Button style={{ marginBottom: 16 }} onClick={() => {
-            const copied = answerItemFromReference(questionType, referenceAnswer)
+            const copied = answerItemFromReference(questionType, referenceAnswer,
+              question.answer_normalization_rule.final_answer_only === true)
             if (!copied.answer) {
               message.info('参考答案不是单个选项或判断结果，请在下方选择标准答案')
               return

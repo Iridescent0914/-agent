@@ -38,7 +38,7 @@ def client(db):
 
 @pytest.fixture
 def catalog_question(db):
-    """An existing catalog row; tests never depend on the retired creation API."""
+    """An existing catalog row for edit, review, and archive tests."""
     knowledge_point = db.scalar(select(KnowledgePoint).order_by(KnowledgePoint.code))
     question = Question(
         original_qid=f'q.catalog.test.{uuid4().hex[:12]}',
@@ -58,7 +58,7 @@ def catalog_question(db):
     return question
 
 
-def test_single_question_creation_is_unavailable(client, db):
+def test_single_question_creation_starts_pending(client, db):
     knowledge_point = db.scalar(select(KnowledgePoint).order_by(KnowledgePoint.code))
     before = db.scalar(select(func.count(Question.id)))
     response = client.post('/api/v1/questions', json={
@@ -66,10 +66,13 @@ def test_single_question_creation_is_unavailable(client, db):
         'question_text': '1+1=____。', 'reference_answer_raw': '2',
         'main_knowledge_point_code': knowledge_point.code, 'operator_name': '测试教师',
     })
-    assert response.status_code == 405
-    assert db.scalar(select(func.count(Question.id))) == before
+    assert response.status_code == 201, response.text
+    assert response.json()['grading_readiness'] == 'raw_answer_only'
+    assert response.json()['reference_answer_raw'] == '2'
+    assert response.json()['correct_answer'] is None
+    assert db.scalar(select(func.count(Question.id))) == before + 1
     schema = client.get('/openapi.json').json()
-    assert 'post' not in schema['paths']['/api/v1/questions']
+    assert 'post' in schema['paths']['/api/v1/questions']
 
 
 def test_teacher_can_review_edit_and_archive_existing_question(client, db, catalog_question):

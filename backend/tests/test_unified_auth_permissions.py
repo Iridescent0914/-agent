@@ -128,6 +128,7 @@ def test_shared_catalog_reads_require_login(scope, path):
 
 
 CATALOG_WRITES = [
+    ("POST", "/questions"),
     ("POST", "/questions/assets"),
     ("DELETE", "/questions/assets/00000000000000000000000000000001.png"),
     ("PUT", "/questions/{question_id}"),

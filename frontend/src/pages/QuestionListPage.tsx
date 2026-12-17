@@ -6,6 +6,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { apiDelete, apiGet } from '../api/client'
 import type { Page, QuestionCatalogStats, QuestionSummary } from '../types'
 import { useTeachingAccess } from '../components/TeachingAccess'
+import { SingleQuestionUpload } from '../components/SingleQuestionUpload'
 
 const typeLabel: Record<string, string> = {
   choice: '选择题',
@@ -208,6 +209,7 @@ export function QuestionListPage() {
           <Typography.Title level={2}>题库</Typography.Title>
           <Typography.Text type='secondary'>可按六至九年级完整教材目录逐级选择年级、章、主属节、知识点和主属考点；只有结构化答案可靠的题目才进入自动组卷池。</Typography.Text>
         </div>
+        {isAdmin && <SingleQuestionUpload />}
       </div>
       {!isAdmin && <Alert type="info" showIcon message="正式题库为共享只读资料" description="全局题目修改由管理员维护；你可以在自己的导入批次中审核并入库题目。" />}
       <Row gutter={16}>

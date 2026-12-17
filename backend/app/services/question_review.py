@@ -280,6 +280,8 @@ def confirm_stored_question(
         raise QuestionReviewConflict('该题已经在自动组卷池中')
     if question.review_revision != request.expected_review_revision:
         raise QuestionReviewConflict('题目已被其他人修改，请刷新后再操作')
+    if 'missing_question_text' in (question.import_issues or []):
+        raise QuestionReviewValidation('请先在“编辑题目内容”中补充题干文字，再确认进入组卷池')
     raw_items = question.correct_answer.get('items') if isinstance(question.correct_answer, dict) else None
     if not question.reference_answer_raw or not isinstance(raw_items, list) or not raw_items:
         raise QuestionReviewValidation('请先在“编辑题目内容”中填写参考答案及判分项')
@@ -293,6 +295,25 @@ def confirm_stored_question(
                  for item in raw_items]
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise QuestionReviewValidation('已保存的答案项不完整，请在“编辑题目内容”中重新核对') from exc
+    if question.question_type == 'choice':
+        available = None
+        if isinstance(question.options, list) and question.options:
+            available = {str(item.get('key', '')).upper() if isinstance(item, dict)
+                         else chr(ord('A') + index)
+                         for index, item in enumerate(question.options)}
+        elif isinstance(question.options, dict) and question.options:
+            available = {str(key).upper().rstrip('.．、:：') for key in question.options}
+        if available and any(candidate.upper() not in available for item in items
+                             for candidate in [item.answer, *item.accepted_answers]):
+            raise QuestionReviewValidation('标准答案不在当前选择题选项中，请在“编辑题目内容”中核对')
+        reference = question.reference_answer_raw.strip().upper()
+        if (len(items) == 1 and _CHOICE_RE.fullmatch(reference)
+                and reference not in {value.upper() for value in [items[0].answer, *items[0].accepted_answers]}):
+            raise QuestionReviewValidation('参考答案与判分项的正确选项不一致，请在“编辑题目内容”中核对')
+    elif question.question_type == 'true_false' and len(items) == 1:
+        reference = question.reference_answer_raw.strip()
+        if reference in {'正确', '错误'} and reference not in {items[0].answer, *items[0].accepted_answers}:
+            raise QuestionReviewValidation('参考答案与判分项的判断结果不一致，请在“编辑题目内容”中核对')
     answer, rules = prepare_pool_review(
         question.question_type, items, previous_rules=question.answer_normalization_rule,
     )
@@ -334,6 +355,10 @@ def _mutate(
     items = [item.model_dump() for item in request.items]
     final_answer_only = request.final_answer_only and question.question_type == "calculation"
     if promote:
+        if 'missing_question_text' in (question.import_issues or []):
+            raise QuestionReviewValidation('请先在“编辑题目内容”中补充题干文字，再确认进入组卷池')
+        if not question.reference_answer_raw:
+            raise QuestionReviewValidation('请先在“编辑题目内容”中填写参考答案，再确认进入组卷池')
         try:
             question.core_literacy = normalize_literacy_label(question.core_literacy)
         except ValueError as exc:
