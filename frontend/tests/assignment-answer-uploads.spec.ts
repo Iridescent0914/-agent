@@ -50,6 +50,8 @@ async function workspace(page: Page, { failUpload = false, loseStart = false, co
     const req = route.request()
     const path = new URL(req.url()).pathname
     if (path === '/api/v1/auth/me') return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
+    if (path.endsWith('/grading/progress')) return route.fulfill({ json: { has_runs: false, status: 'needs_attention',
+      total_count: 1, completed_count: 0, pending_count: 0, attention_count: 1, skipped_count: 0, cancelled_count: 0, jobs: [] } })
     if (path.endsWith('/grading') && req.method() === 'GET') return route.fulfill({ json: {
       ready_count: status === 'completed' ? 1 : 0, student_count: 1,
       matching_in_progress: ['uploading', 'queued', 'running'].includes(status), can_start: status === 'completed',

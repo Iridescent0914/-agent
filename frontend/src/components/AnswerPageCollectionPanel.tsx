@@ -126,7 +126,11 @@ export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
     }, controller.current.signal))
     if (paper?.assignment_id) notifyGradingProgress(paper.assignment_id)
   })
-  const writable = Boolean(paper?.is_active && collection?.is_active && collection?.is_writable !== false && !paper?.submission_id)
+  const repairable = collection?.repairable_page_nos ?? []
+  const hasSubmission = !!(paper?.submission_id || collection?.submission_id)
+  const pageWritable = (pageNo: number) => !hasSubmission || repairable.includes(pageNo)
+  const writable = Boolean(paper?.is_active && collection?.is_active && collection?.is_writable !== false
+    && (!hasSubmission || repairable.length > 0))
   const auditReady = !advanced || reviewer.trim().length > 0 && reason.trim().length >= 2
   return <Space direction="vertical" size="large" className="page-stack" aria-label="答题页照片管理">
     <Button><Link to={`/paper-instances/${paperId}`}>返回试卷</Link></Button>
@@ -136,7 +140,9 @@ export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
     <Alert type="info" showIcon message="补传清晰答题页后，已启动过的批改将自动继续"
       description="选择需要替换的页码并上传，新照片会替换本页旧照片；未用于成绩的旧图片会自动清理。" />
     <Button type="link" onClick={() => setAdvanced(value => !value)}>{advanced ? '收起识别与核对工具' : '展开识别与核对工具'}</Button>
-    {(paper?.submission_id || collection?.is_writable === false && collection.is_active) && <Alert type="info" showIcon
+    {hasSubmission && repairable.length > 0 && <Alert type="info" showIcon message={`仅答题页 ${repairable.join('、')} 可补传或重新提取`}
+      description="只补齐未识别成功的答案，已确定成绩及人工判分保留。" />}
+    {(hasSubmission && !repairable.length || collection?.is_writable === false && collection.is_active) && <Alert type="info" showIcon
       message="该作业已有成绩，答题卡已锁定" description={<Link to={`/paper-instances/${paperId}/grading`}>前往批改页处理成绩</Link>} />}
     {error && <Alert type="error" showIcon message="照片操作失败" description={error} action={artifactId && <Button disabled={busy} onClick={refresh}>刷新照片集合</Button>} />}
     {notice && <Alert type="info" showIcon message={notice} />}
@@ -166,16 +172,18 @@ export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
             const files = Array.from(e.target.files ?? [])
             if (files.length === 0) return
             if (files.length > collection.total_pages) { setError('一次选择的照片数不能超过答题页数'); e.target.value = ''; return }
-            const missing = collection.missing_page_nos
-            const target = files.length === 1 && collection.pages.some(p => p.page_no === preferredPage) ? preferredPage : undefined
-            setPending(files.map((file, i) => ({ id: crypto.randomUUID(), file, pageNo: target ?? missing[i] ?? i + 1 })))
+            const candidates = collection.pages.filter(p => pageWritable(p.page_no))
+            if (files.length > candidates.length) { setError('所选照片数超过可补传页数，请只选择异常页面'); e.target.value = ''; return }
+            const missing = collection.missing_page_nos.filter(pageWritable)
+            const target = files.length === 1 && candidates.some(p => p.page_no === preferredPage) ? preferredPage : undefined
+            setPending(files.map((file, i) => ({ id: crypto.randomUUID(), file, pageNo: target ?? missing[i] ?? candidates[i].page_no })))
             setPhotosConfirmed(false); e.target.value = ''
           }} />
           {pending.map(photo => <Card key={photo.id} size="small"><Space wrap>
             <PhotoPreview file={photo.file} />
             <Typography.Text>{photo.file.name}</Typography.Text>
             <Select aria-label={`照片 ${photo.file.name} 的答题页编号`} value={photo.pageNo} disabled={busy} style={{ minWidth: 140 }}
-              options={collection.pages.map(p => ({ value: p.page_no, label: `答题页 ${p.page_no}` }))}
+              options={collection.pages.filter(p => pageWritable(p.page_no)).map(p => ({ value: p.page_no, label: `答题页 ${p.page_no}` }))}
               onChange={value => { setPending(rows => rows.map(p => p.id === photo.id ? { ...p, pageNo: value } : p)); setPhotosConfirmed(false) }} />
             <Button disabled={busy} onClick={() => setPending(rows => rows.filter(p => p.id !== photo.id))}>移除待上传照片</Button>
           </Space></Card>)}
@@ -195,11 +203,11 @@ export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
               <Space direction="vertical" className="full-width">
                 {image?.image_url && <Image width={180} src={apiUrl(image.image_url)} alt={`答题页 ${p.page_no} 当前有效照片`} />}
                 {image?.retention_until && <Typography.Text type="secondary">照片保留至 {new Date(image.retention_until).toLocaleString()}</Typography.Text>}
-                {p.effective_image_id && <Button danger disabled={!writable || busy || !auditReady} onClick={() => select(p.page_no, null)}>移除本页归属</Button>}
+                {p.effective_image_id && <Button danger disabled={!writable || !pageWritable(p.page_no) || busy || !auditReady} onClick={() => select(p.page_no, null)}>移除本页归属</Button>}
                 {advanced && history.map((old, i) => <Space key={old.id} wrap>
                   {old.image_url && <Image width={70} src={apiUrl(old.image_url)} alt={`答题页 ${p.page_no} 历史照片 ${i + 1}`} />}
                   <Typography.Text>照片 {i + 1}{old.id === p.effective_image_id ? '（当前有效）' : ''}{!old.available ? '（已过期）' : ''}</Typography.Text>
-                  {old.available && old.id !== p.effective_image_id && <Button disabled={!writable || busy || !auditReady} onClick={() => select(p.page_no, old.id)}>设为本页有效照片</Button>}
+                  {old.available && old.id !== p.effective_image_id && <Button disabled={!writable || !pageWritable(p.page_no) || busy || !auditReady} onClick={() => select(p.page_no, old.id)}>设为本页有效照片</Button>}
                 </Space>)}
               </Space>
             </Card>

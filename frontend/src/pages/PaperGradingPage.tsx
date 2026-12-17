@@ -15,15 +15,15 @@ function automaticGrading(attempt: AttemptResult) {
   return !attempt.grading_details.recognition_issues && (attempt.grading_details.recognition_accepted_automatically === true || !!attempt.grading_details.automatic_grading_pending)
 }
 
-function gradeTag(attempt: AttemptResult) {
-  if (attempt.grade_status === 'needs_review') return <Tag color="orange">{automaticGrading(attempt) ? '模型处理中，可人工判分' : '需人工判分'}</Tag>
+function gradeTag(attempt: AttemptResult, processing: boolean) {
+  if (attempt.grade_status === 'needs_review') return <Tag color="orange">{processing ? '模型处理中，可人工判分' : '需人工判分'}</Tag>
   return attempt.is_correct ? <Tag color="green">正确</Tag> : <Tag color="red">错误</Tag>
 }
 
-function gradeSource(attempt: AttemptResult) {
+function gradeSource(attempt: AttemptResult, processing: boolean) {
   if (attempt.grade_status === 'teacher_confirmed') return '教师已判分'
   if (attempt.grading_details.recognition_issues) return '提取未完成，请人工判定对错'
-  if (attempt.grade_status === 'needs_review') return automaticGrading(attempt) ? '模型处理中，可直接人工判分' : '需人工判分'
+  if (attempt.grade_status === 'needs_review') return processing ? '模型处理中，可直接人工判分' : '需人工判分'
   const review = attempt.grading_details.equivalence_review as { adoption_mode?: string } | undefined
   return review?.adoption_mode === 'automatic' ? '模型自动批改' : '规则自动确认'
 }
@@ -42,7 +42,9 @@ export function PaperGradingPage() {
   const [savingId, setSavingId] = useState<string | null>(null)
   const [regrading, setRegrading] = useState(false)
   const reviewBusy = useRef(false)
-  const modelPending = !!data?.items.some(item => item.attempt?.grade_status === 'needs_review' && automaticGrading(item.attempt))
+  const manualOperations = useRef(new Map<string, { operation_id: string; is_correct: boolean }>())
+  const modelPending = ['queued', 'extracting', 'equivalence'].includes(data?.grading_workflow?.status ?? '')
+  const processingItems = new Set(data?.grading_workflow?.processing_item_ids ?? [])
   const automaticSubmission = !!data?.items.some(item => item.attempt && automaticGrading(item.attempt))
   const load = () => {
     if (!paperInstanceId) return
@@ -67,7 +69,7 @@ export function PaperGradingPage() {
         if (controller.signal.aborted) return
         if (!reviewBusy.current) setData(value)
         failures = 0
-        if (!value.items.some(item => item.attempt?.grade_status === 'needs_review' && automaticGrading(item.attempt))) return
+        if (!['queued', 'extracting', 'equivalence'].includes(value.grading_workflow?.status ?? '')) return
       } catch { if (controller.signal.aborted || ++failures >= 3) return }
       timer = setTimeout(poll, 3000)
     }
@@ -84,6 +86,19 @@ export function PaperGradingPage() {
       })
       setData(value); notifyGradingProgress(value.assignment_id)
       message.success(value.unchanged ? '当前判定未变化' : '人工判定已保存，画像已重算')
+    } catch (reason) { setError((reason as Error).message) }
+    finally { reviewBusy.current = false; setSavingId(null) }
+  }
+  const manualVerdict = async (itemId: string, isCorrect: boolean) => {
+    if (reviewBusy.current || !paperInstanceId) return
+    reviewBusy.current = true; setSavingId(itemId); setError(null)
+    const previous = manualOperations.current.get(itemId)
+    const request = previous?.is_correct === isCorrect ? previous : { operation_id: crypto.randomUUID(), is_correct: isCorrect }
+    manualOperations.current.set(itemId, request)
+    try {
+      const value = await apiPost<SubmissionDetail>(`/paper-instances/${paperInstanceId}/items/${itemId}/verdict`, request)
+      setData(value); manualOperations.current.delete(itemId); notifyGradingProgress(value.assignment_id)
+      message.success('人工判定已保存，画像已更新')
     } catch (reason) { setError((reason as Error).message) }
     finally { reviewBusy.current = false; setSavingId(null) }
   }
@@ -120,14 +135,23 @@ export function PaperGradingPage() {
         {data.is_active && !data.submission_id && <Link to={`/assignments/${data.assignment_id}/answer-uploads?paper_instance_id=${paperInstanceId}`}><Button type="primary">上传并批改</Button></Link>}
         {data.submission_id && data.answer_key_update_count > 0 && <Button loading={regrading} onClick={regrade}>重新评分（{data.answer_key_update_count} 题）</Button>}
       </Space></div>
-      {!data.submission_id && <Alert type="info" showIcon message="尚无批改结果" description="请上传该学生的答题卡，系统自动识别并批改；已有结果后可直接判定每道题正确或错误。" />}
+      {!data.submission_id && <Alert type="info" showIcon message={modelPending ? '正在识别并批改' : '尚无自动批改结果'}
+        description={modelPending ? '后台处理完成后会自动更新。' : '可上传答题卡自动批改，也可对照答题卡原图或纸卷，在下方直接判定每道题正确或错误；未判定题目保持未知。'} />}
+      {data.grading_workflow?.error_message && !modelPending && data.summary.needs_review_count > 0 && <Alert type="warning" showIcon
+        message={data.grading_workflow.error_message} description="自动处理已停止，可直接人工判分；已有成绩保留。" />}
       {!data.is_active && <Alert type="warning" showIcon message="历史失效版本" description="保留历史成绩；该版本不参与当前画像，不能重新上传创建作答。" />}
       {data.answer_key_update_count > 0 && <Alert type="warning" showIcon message="题库标准答案已重新发布" description="当前结果仍按原评分标准保留；重新评分后追加修订并更新画像。" />}
       {data.source === 'image' && data.recognition_image_url && <Card title="答题区原图"><Image src={apiUrl(data.recognition_image_url)} /></Card>}
+      {!data.answer_transcription && !!data.grading_workflow?.photos?.length && <Card title="人工判分参考答题页">
+        <Image.PreviewGroup><Space wrap>{data.grading_workflow.photos.map(photo => <div key={photo.page_no}>
+          <Typography.Paragraph>答题页 {photo.page_no}</Typography.Paragraph>
+          <Image width={200} src={apiUrl(photo.image_url)} alt={`答题页 ${photo.page_no} 原图`} />
+        </div>)}</Space></Image.PreviewGroup>
+      </Card>}
       {data.answer_transcription && <Card title="答题页原图与来源"><Space direction="vertical" className="full-width">
         <Typography.Text>{automaticSubmission ? '由系统自动识别并批改。' : '多页答题卡识别记录。'}识别答案只读，发现误判可直接人工判定对错。</Typography.Text>
-        <Image.PreviewGroup><Space wrap>{data.answer_transcription.pages.map(p => <div key={p.page_no}>
-          <Typography.Paragraph>答题页 {p.page_no}</Typography.Paragraph>
+        <Image.PreviewGroup><Space wrap>{data.answer_transcription.pages.map((p, index) => <div key={`${p.page_no}:${p.image_id ?? index}`}>
+          <Typography.Paragraph>答题页 {p.page_no}{p.historical ? ' · 原提交照片' : ''}</Typography.Paragraph>
           {p.image_url ? <Image width={200} src={apiUrl(p.image_url)} alt={`答题页 ${p.page_no} 提交原图`} /> : <Tag>原图已按保留策略清理</Tag>}
         </div>)}</Space></Image.PreviewGroup>
       </Space></Card>}
@@ -138,7 +162,7 @@ export function PaperGradingPage() {
         <Link to={`/students/${data.student_id}`}>查看最新画像</Link>
       </Space></Card>}
       <PaperAccuracyComparison data={data} />
-      {data.items.map(item => <Card key={item.id} title={`第 ${item.order_no} 题 · ${item.question_snapshot.original_qid ?? ''}`} extra={item.attempt && gradeTag(item.attempt)}>
+      {data.items.map(item => <Card key={item.id} title={`第 ${item.order_no} 题 · ${item.question_snapshot.original_qid ?? ''}`} extra={item.attempt && gradeTag(item.attempt, processingItems.has(item.id))}>
         <Space wrap><Tag>{item.knowledge_point_snapshot.name}</Tag><Tag>规则：{answerMatchTypeLabel(item.grading_answer_rule_snapshot.answer_match_type)}</Tag></Space>
         <RichQuestionText text={item.question_snapshot.question_text ?? ''} assets={item.assets} />
         {item.attempt && <Space direction="vertical" className="attempt-result" size="middle">
@@ -149,7 +173,7 @@ export function PaperGradingPage() {
           <Descriptions bordered size="small" column={{ xs: 1, md: 2 }}>
             <Descriptions.Item label="学生原始答案"><AnswerView answer={item.attempt.student_answer} referenceAnswer={item.grading_answer_snapshot} assets={item.assets} /></Descriptions.Item>
             <Descriptions.Item label="当前评分标准答案"><AnswerView answer={item.grading_answer_snapshot} assets={item.assets} /></Descriptions.Item>
-            <Descriptions.Item label="当前状态">{gradeSource(item.attempt)}</Descriptions.Item>
+            <Descriptions.Item label="当前状态">{gradeSource(item.attempt, processingItems.has(item.id))}</Descriptions.Item>
             <Descriptions.Item label="当前修订">v{item.attempt.revision_no}</Descriptions.Item>
             <Descriptions.Item label="画像证据">{item.attempt.used_in_profile ? '已计入' : item.attempt.exclusion_reason === 'unsupported_profile_question_type' ? '该题型不参与当前画像评分' : data.is_active ? '尚未确定，不计入' : '历史失效版本，不计入'}</Descriptions.Item>
           </Descriptions>
@@ -160,6 +184,12 @@ export function PaperGradingPage() {
               onClick={() => review(item.attempt!, false)}>判为错误</Button>
             <Button icon={<HistoryOutlined />} onClick={() => showHistory(item.attempt!)}>修订历史</Button>
           </Space>
+        </Space>}
+        {!item.attempt && (data.can_manual_grade ?? data.is_active) && !modelPending && <Space wrap>
+          <Button aria-label="判为正确" icon={<CheckOutlined />} disabled={savingId !== null}
+            loading={savingId === item.id} onClick={() => manualVerdict(item.id, true)}>判为正确</Button>
+          <Button aria-label="判为错误" danger icon={<CloseOutlined />} disabled={savingId !== null}
+            loading={savingId === item.id} onClick={() => manualVerdict(item.id, false)}>判为错误</Button>
         </Space>}
       </Card>)}
     </>}

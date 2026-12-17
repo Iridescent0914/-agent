@@ -23,6 +23,11 @@ def start(assignment_id: UUID, request: StartAssignmentGrading, db: Session = De
     return service.start(db, assignment_id, request)
 
 
+@router.get("/progress")
+def progress(assignment_id: UUID, paper_instance_id: UUID | None = None, db: Session = Depends(get_db)):
+    return service.progress(db, assignment_id, paper_instance_id=paper_instance_id)
+
+
 @router.get("/runs/{run_id}")
 def detail(assignment_id: UUID, run_id: UUID, db: Session = Depends(get_db)):
     return service.run_view(db, assignment_id, run_id)

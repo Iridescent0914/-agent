@@ -93,7 +93,8 @@ def process_one(factory=SessionLocal, *, render=None, stop=None):
                 job.completed_at, job.lease_token, job.lease_until = now(), None, None
                 db.commit()
                 return True
-            filename, bundles = renderer.prepare_export(db, job.assignment_id)
+            kind = queue.job_kind(job)
+            filename, bundles = renderer.prepare_export(db, job.assignment_id, export_kind=kind)
             # Answer-card identities are committed before Chromium starts.
             db.commit()
         directory = get_settings().assignment_export_dir
@@ -105,7 +106,8 @@ def process_one(factory=SessionLocal, *, render=None, stop=None):
                 raise renderer.ExportInterrupted()
         if not heartbeat():
             raise renderer.ExportInterrupted()
-        path = (render or renderer.render_zip)(bundles, directory=directory, progress=progress, heartbeat=heartbeat)
+        render_file = render or (renderer.render_pdf if kind == 'required' else renderer.render_zip)
+        path = render_file(bundles, directory=directory, progress=progress, heartbeat=heartbeat)
         with factory() as db:
             job = owned(db, job_id, token)
             if job is None:
@@ -113,7 +115,8 @@ def process_one(factory=SessionLocal, *, render=None, stop=None):
             if not queue.worker_owner_valid(db, job) or not queue.is_current(db, job):
                 job.status, job.error_code, job.error_message = 'stale', 'input_changed', '导出期间试卷或学生状态已变化，请重新导出'
             else:
-                key = f'{job_id}-{token}.zip'
+                extension, _ = renderer.export_format(kind)
+                key = f'{job_id}-{token}{extension}'
                 destination = queue.result_path(key)
                 Path(path).replace(destination)
                 path = None
@@ -177,7 +180,7 @@ def cleanup(factory=SessionLocal):
     if root.is_dir():
         for path in root.iterdir():
             if path.name in referenced or not (path.name.startswith('math-assignment-') and path.suffix == '.tmp'
-                    or re.fullmatch(r'[0-9a-f-]{36}-[0-9a-f-]{36}\.zip', path.name)):
+                    or re.fullmatch(r'[0-9a-f-]{36}-[0-9a-f-]{36}\.(?:zip|pdf)', path.name)):
                 continue
             try:
                 if path.is_file() and not path.is_symlink() and path.stat().st_mtime < cutoff:

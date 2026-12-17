@@ -245,16 +245,23 @@ def test_papers_photos_tasks_exports_and_grades_cannot_cross_teachers(scope):
     ids = paper_fixture(scope, scope[1][0]["id"], class_a["id"], student_a["id"])
     assert a.get("/api/v1/assignments").json()["total"] == 1
     assert b.get("/api/v1/assignments").json()["total"] == 0
+    progress = a.get(f"/api/v1/internal/stage6/assignments/{ids['assignment']}/grading/progress")
+    assert progress.status_code == 200, progress.text
+    assert progress.json()["total_count"] == 1
+    assert progress.json()["jobs"][0]["paper_instance_id"] == str(ids["paper"])
     for path in (f"/assignments/{ids['assignment']}", f"/analytics/assignments/{ids['assignment']}",
         f"/paper-instances/{ids['paper']}", f"/paper-instances/{ids['paper']}/print-view",
         f"/paper-instances/{ids['paper']}/submission", f"/paper-instances/by-code/unused",
         f"/internal/stage6/paper-instances/{ids['paper']}/answer-card-artifacts",
         f"/internal/stage6/equivalence-tasks/{ids['task']}",
         f"/internal/stage6/assignments/{ids['assignment']}/grading",
+        f"/internal/stage6/assignments/{ids['assignment']}/grading/progress",
         f"/internal/stage6/assignments/{ids['assignment']}/answer-uploads"):
         response = b.get("/api/v1" + path)
         assert response.status_code == 404, (path, response.text)
     assert b.post(f"/api/v1/assignments/{ids['assignment']}/export").status_code == 404
+    verdict_url = f"/api/v1/paper-instances/{ids['paper']}/items/{ids['item']}/verdict"
+    assert b.post(verdict_url, json={"operation_id": str(uuid4()), "is_correct": True}).status_code == 404
     assert b.get("/api/v1/grading/queue").json()["total"] == 0
 
     payload = {"student_id": student_a["id"], "idempotency_key": "teaching-" + uuid4().hex,

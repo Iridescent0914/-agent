@@ -448,6 +448,7 @@ a { color: inherit; }
 
 @media print {
   :root, body, .app-layout, .app-content { background: #fff !important; }
+  body, .app-layout { min-height: 0 !important; }
   .app-header, .print-toolbar, .print-history-alert, .print-error-alert { display: none !important; }
   .app-content { margin: 0 !important; padding: 0 !important; }
   .paper-print-page { width: 100%; padding: 0; }

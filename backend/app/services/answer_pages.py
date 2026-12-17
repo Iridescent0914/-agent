@@ -19,7 +19,7 @@ MAX_STORED_BYTES = 128 * 1024 * 1024
 MAX_EVENTS = 2000
 
 
-def _scope(db, paper_id, artifact_id, *, write=False):
+def _scope(db, paper_id, artifact_id, *, write=False, page_no=None):
     # Same lock order as printing/paper changes: paper, then collection.
     statement = select(PaperInstance).where(PaperInstance.id == paper_id)
     if write:
@@ -33,7 +33,10 @@ def _scope(db, paper_id, artifact_id, *, write=False):
     if write and not active:
         raise AssessmentProblem("INPUT_STALE", "试卷或学生已失效，只能查看照片历史")
     if write and db.scalar(select(Submission.id).where(Submission.paper_instance_id == paper.id).limit(1)):
-        raise AssessmentProblem("ALREADY_SUBMITTED", "该作业已有成绩，答题卡已锁定，请在批改页处理成绩")
+        from app.services.grading_recovery import repairable_page_nos
+        repairable = repairable_page_nos(db, paper.id, artifact.id)
+        if not repairable or (page_no is not None and page_no not in repairable):
+            raise AssessmentProblem("ALREADY_SUBMITTED", "本页成绩已确定，答题卡已锁定；仅未识别成功的页面可补传")
     return paper, artifact, active
 
 
@@ -71,6 +74,8 @@ def collection_view(db, paper_id, artifact_id):
         return None
     current = now()
     submission_id = db.scalar(select(Submission.id).where(Submission.paper_instance_id == paper_id).limit(1))
+    from app.services.grading_recovery import repairable_page_nos
+    repairable = repairable_page_nos(db, paper_id, artifact_id) if submission_id else set()
     images = db.scalars(select(AnswerPageImage).where(AnswerPageImage.collection_id == collection.id)
                         .order_by(AnswerPageImage.created_at, AnswerPageImage.id)).all()
     image_map = {str(image.id): image for image in images}
@@ -94,7 +99,8 @@ def collection_view(db, paper_id, artifact_id):
             "revision_no": collection.revision_no, "total_pages": artifact.total_pages,
             "status": "collected" if not missing else "collecting", "missing_page_nos": missing,
             "collection_ready": not missing and active, "is_active": active,
-            "is_writable": active and submission_id is None,
+            "is_writable": active and (submission_id is None or bool(repairable)),
+            "repairable_page_nos": sorted(repairable),
             "submission_id": str(submission_id) if submission_id else None,
             "identity_status": "manually_assigned_not_model_verified",
             "recognition_status": "tasks_created" if db.scalar(select(VisionPageTask.id).where(
@@ -111,7 +117,7 @@ def collection_view(db, paper_id, artifact_id):
 
 
 def _write_scope(db, paper_id, artifact_id, page_no):
-    _, artifact, _ = _scope(db, paper_id, artifact_id, write=True)
+    _, artifact, _ = _scope(db, paper_id, artifact_id, write=True, page_no=page_no)
     if not 1 <= page_no <= artifact.total_pages:
         raise AssessmentProblem("PAGE_OUT_OF_RANGE", "答题页编号超出范围；不使用整卷PDF页码", 422)
     collection = _collection(db, artifact, write=True)

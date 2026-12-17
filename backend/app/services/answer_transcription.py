@@ -4,13 +4,14 @@ No provider calls. Model results remain untouched; all edits have revisions.
 Lock order follows grading: student (on commit), paper, collection, questions.
 """
 from copy import deepcopy
+from types import SimpleNamespace
 from uuid import UUID
 
 from sqlalchemy import select
 
 from app.models import (
     AnswerTranscription, AnswerTranscriptionRevision, PaperInstance, Question,
-    Student, Submission, PaperRecognitionReview,
+    Student, Submission, PaperRecognitionReview, Attempt, AttemptRevision,
 )
 from app.schemas.submissions import ManualAnswerIn, ManualSubmissionRequest
 from app.services import answer_pages, submission_workflow, vision_pages
@@ -29,6 +30,20 @@ def _head(db, collection, *, lock=False):
     if lock:
         query = query.with_for_update().execution_options(populate_existing=True)
     return db.scalar(query)
+
+
+def submitted_state(db, head):
+    """Amendments append immutable revisions; the submitted original stays sealed."""
+    revision = db.scalar(select(AnswerTranscriptionRevision).where(
+        AnswerTranscriptionRevision.transcription_id == head.id,
+        AnswerTranscriptionRevision.action == "auto_repair")
+        .order_by(AnswerTranscriptionRevision.revision_no.desc()).limit(1))
+    if revision is None:
+        return head
+    state = revision.state
+    return SimpleNamespace(id=head.id, collection_id=head.collection_id, submission_id=head.submission_id,
+        revision_no=revision.revision_no, input_sha256=state["input_sha256"], evidence=deepcopy(state["evidence"]),
+        units=deepcopy(state["units"]), confirmed_page_nos=[])
 
 
 def _capture(db, paper, artifact, collection, *, lock=False, automatic=False):
@@ -153,6 +168,8 @@ def view(db, paper_id, artifact_id):
     head = _head(db, collection)
     if head is None:
         return {"id": None, "revision_no": 0, "can_submit": False, "units": [], "history": []}
+    if head.submission_id:
+        head = submitted_state(db, head)
     stale, message = False, None
     if not head.submission_id:
         try:
@@ -331,6 +348,91 @@ def _submit_head(db, paper, artifact, collection, head, request, *, grading_run_
     return submission_workflow.submission_view(db, paper.id)
 
 
+def repair_automatic(db, paper_id, artifact_id, request, *, grading_run_id):
+    """Fill only previously unresolved units; never regrade a decided attempt."""
+    initial = db.get(PaperInstance, paper_id)
+    db.scalar(select(Student).where(Student.id == initial.student_id).with_for_update())
+    paper, artifact, collection = vision_pages._context(db, paper_id, artifact_id, lock=True)
+    head = _head(db, collection, lock=True)
+    if head is None or head.submission_id is None or head.confirmed_page_nos:
+        _problem("ALREADY_SUBMITTED", "原作答不是可补提取的自动识别记录")
+    original = head
+    head = submitted_state(db, head)
+    if head is original:
+        head = SimpleNamespace(id=head.id, collection_id=head.collection_id, submission_id=head.submission_id,
+            revision_no=head.revision_no, input_sha256=head.input_sha256, evidence=deepcopy(head.evidence),
+            units=deepcopy(head.units), confirmed_page_nos=[])
+    evidence, fresh = _capture(db, paper, artifact, collection, lock=True, automatic=True)
+    if (request.expected_collection_revision != collection.revision_no
+            or request.expected_input_sha256 != evidence["collection_input_sha256"]):
+        _problem("INPUT_STALE", "照片已变化，请等待当前照片匹配结束")
+    if head.revision_no >= 998:
+        _problem("TRANSCRIPTION_REVISION_LIMIT", "答案修订已达上限")
+    attempts = list(db.scalars(select(Attempt).where(Attempt.submission_id == head.submission_id)
+        .order_by(Attempt.id).with_for_update().execution_options(populate_existing=True)))
+    targets = {str(a.paper_instance_item_id): a for a in attempts
+        if a.grade_status == "needs_review" and not a.manual_override
+        and a.grading_details.get("recognition_accepted_automatically") is True
+        and a.grading_details.get("recognition_issues")}
+    by_key = {unit["slot_key"]: unit for unit in fresh}
+    merged, changed, changed_pages = [], set(), set()
+    for original in head.units:
+        unit = original
+        candidate = by_key.get(original["slot_key"])
+        if (original["paper_instance_item_id"] in targets and original["recognition_status"] not in {"readable", "blank"}
+                and candidate and candidate["recognition_status"] in {"readable", "blank"}):
+            unit = candidate
+            changed.add(original["paper_instance_item_id"])
+            changed_pages.add(original["page_no"])
+        merged.append(deepcopy(unit))
+    if not changed:
+        return submission_workflow.submission_view(db, paper.id)
+    old_pages = head.evidence["pages"]
+    new_pages = {p["page_no"]: p for p in evidence["pages"]}
+    previous = list(head.evidence.get("previous_pages", []))
+    previous.extend(deepcopy(p) for p in old_pages if p["page_no"] in changed_pages and p.get("image_id")
+        and p.get("image_id") != new_pages[p["page_no"]].get("image_id"))
+    head.evidence = {**evidence,
+        "pages": [new_pages[p["page_no"]] if p["page_no"] in changed_pages else p for p in old_pages],
+        "previous_pages": previous}
+    head.units, head.input_sha256 = merged, input_hash(head.evidence)
+    head.revision_no += 1
+    _record(db, head, "auto_repair", request)
+    grouped = {}
+    for unit in merged:
+        grouped.setdefault(unit["paper_instance_item_id"], []).append(unit)
+    items = {str(item.id): item for item in submission_workflow._items(db, paper.id)}
+    for item_id in changed:
+        attempt, item, units = targets[item_id], items[item_id], grouped[item_id]
+        before = deepcopy(submission_workflow._attempt_state(attempt))
+        issues = [u for u in units if u["recognition_status"] not in {"readable", "blank"}]
+        answer = None if all(u["recognition_status"] == "blank" for u in units) else (
+            {"kind": "group", "schema_version": "answer-units-v1", "items": [
+                {"item_id": u["item_id"], "answer": u["answer"]} for u in units]}
+            if isinstance(item.answer_snapshot, dict) and item.answer_snapshot.get("kind") == "group" else units[0]["answer"])
+        reference, rule, _ = submission_workflow._grading_reference(item, attempt)
+        result = submission_workflow.GradeResult(normalized_answer=None, grade_status="needs_review", is_correct=None,
+            reason_code="recognition_unresolved", match_type=rule.get("answer_match_type", "exact")) if issues else (
+            submission_workflow.grade_answer(answer, reference, rule, response_status="blank" if answer is None else "answered"))
+        details = {**attempt.grading_details, **result.details()}
+        details.pop("automatic_grading_pending", None)
+        details.pop("recognition_issues", None)
+        if issues:
+            details["recognition_issues"] = deepcopy(issues)
+        details["answer_transcription"] = {**details.get("answer_transcription", {}),
+            "revision_no": head.revision_no, "input_sha256": head.input_sha256, "grading_run_id": str(grading_run_id)}
+        attempt.student_answer, attempt.normalized_answer = answer, result.normalized_answer
+        attempt.grade_status, attempt.is_correct, attempt.grading_details = result.grade_status, result.is_correct, details
+        attempt.recognition_status = "illegible" if issues else "blank" if answer is None else "readable"
+        attempt.revision_no += 1
+        db.add(AttemptRevision(attempt_id=attempt.id, revision_no=attempt.revision_no, before_state=before,
+            after_state=submission_workflow._attempt_state(attempt), operator_type="system", operator_id=request.reviewer,
+            reason="仅补齐原未识别成功的答案，保留已确定成绩及人工判分"))
+    db.flush()
+    submission_workflow.refresh_student_profiles(db, paper.student_id)
+    return submission_workflow.submission_view(db, paper.id)
+
+
 def submission_provenance(db, submission):
     """Images bound to the submitted evidence, never silently use retakes."""
     if submission is None:
@@ -338,12 +440,19 @@ def submission_provenance(db, submission):
     head = db.scalar(select(AnswerTranscription).where(AnswerTranscription.submission_id == submission.id))
     if head is None:
         return None
+    head = submitted_state(db, head)
     from app.models import AnswerPageImage
     from app.services.assessment import now
     pages = []
-    for page in head.evidence["pages"]:
+    seen = set()
+    for page in [*head.evidence["pages"], *head.evidence.get("previous_pages", [])]:
+        key = (page["page_no"], page.get("image_id"))
+        if key in seen:
+            continue
+        seen.add(key)
         image = db.get(AnswerPageImage, UUID(page["image_id"])) if page.get("image_id") else None
         base = f"/internal/stage6/paper-instances/{submission.paper_instance_id}/answer-card-artifacts/{head.evidence['artifact_id']}/page-collection"
-        pages.append({"page_no": page["page_no"], "provider": page["provider"], "model": page["model"],
+        pages.append({"page_no": page["page_no"], "image_id": page.get("image_id"),
+            "historical": page in head.evidence.get("previous_pages", []), "provider": page["provider"], "model": page["model"],
             "image_url": f"{base}/images/{image.id}" if image and answer_pages._available(image, now()) else None})
     return {"id": str(head.id), "revision_no": head.revision_no, "pages": pages}

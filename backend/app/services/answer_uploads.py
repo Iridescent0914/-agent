@@ -128,6 +128,7 @@ def batch_view(db, assignment_id, batch_id):
     auto_resume_pending = not grading_run and batch.status in {"completed", "needs_attention"} and photo_recovery_pending(
         db, assignment_id, [i.paper_instance_id for i in rows if i.status == "matched" and i.paper_instance_id])
     return {**_summary(batch, rows), "assignment_id": str(assignment_id),
+            "operation_id": str(batch.operation_id), "external_images_reviewed": batch.external_images_reviewed,
             "grading_run_id": str(grading_run.id) if grading_run else None,
             "auto_resume_pending": bool(auto_resume_pending),
             "paper_instance_id": grading_run.action_history[0].get("paper_instance_id") if grading_run and grading_run.action_history else None,
@@ -161,7 +162,9 @@ def overview(db, assignment_id):
         config, config_error = {"provider": get_settings().stage6_vision_provider}, exc.code
     batches = list(db.scalars(select(AnswerUploadBatch).where(AnswerUploadBatch.assignment_id == assignment_id)
                              .order_by(AnswerUploadBatch.created_at.desc(), AnswerUploadBatch.id.desc()).limit(20)))
-    batch_ids = [b.id for b in batches]
+    unfinished = list(db.scalars(select(AnswerUploadBatch).where(AnswerUploadBatch.assignment_id == assignment_id,
+        AnswerUploadBatch.status == "uploading").order_by(AnswerUploadBatch.created_at)))
+    batch_ids = list({b.id for b in [*batches, *unfinished]})
     grouped = defaultdict(list)
     if batch_ids:
         for image in db.scalars(select(AnswerUploadImage).where(AnswerUploadImage.batch_id.in_(batch_ids))):
@@ -215,6 +218,10 @@ def overview(db, assignment_id):
             "max_file_bytes": get_settings().recognition_max_upload_bytes, "max_batch_bytes": MAX_BATCH_BYTES,
             "budget": budget_state(db), "batches": [{**_summary(b, grouped[b.id]),
                 "paper_instance_id": run_scopes.get(b.operation_id)} for b in batches],
+            "unfinished_uploads": [{**_summary(b, grouped[b.id]), "operation_id": str(b.operation_id),
+                "external_images_reviewed": b.external_images_reviewed,
+                "uploaded_files": [{"file_index": image.file_index, "filename": image.filename} for image in grouped[b.id]]}
+                for b in unfinished],
             "students": students, "collected_student_count": sum(s["collected"] for s in students)}
 
 
@@ -378,7 +385,9 @@ def _attach(db, batch, image, *, replace=False):
         image.answer_page_image_id = existing.id
     else:
         if db.scalar(select(Submission.id).where(Submission.paper_instance_id == paper.id).limit(1)):
-            raise AssessmentProblem("ALREADY_SUBMITTED", ERROR_MESSAGES["ALREADY_SUBMITTED"])
+            from app.services.grading_recovery import repairable_page_nos
+            if page_no not in repairable_page_nos(db, paper.id, artifact.id):
+                raise AssessmentProblem("ALREADY_SUBMITTED", ERROR_MESSAGES["ALREADY_SUBMITTED"])
         if existing and answer_pages._available(existing, now()) and not replace:
             raise AssessmentProblem("EXISTING_PAGE_CONFLICT", ERROR_MESSAGES["EXISTING_PAGE_CONFLICT"])
         if collection is None:

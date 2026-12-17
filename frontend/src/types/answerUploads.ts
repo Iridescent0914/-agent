@@ -1,4 +1,5 @@
 export interface AnswerUploadImage {
+  batch_id?: string
   id: string
   file_index: number
   filename: string
@@ -63,6 +64,8 @@ export interface AnswerUploadStudent {
 }
 
 export interface AnswerUploadOverview {
+  unfinished_uploads?: Array<AnswerUploadSummary & { operation_id: string; external_images_reviewed: boolean;
+    uploaded_files: Array<{ file_index: number; filename: string }> }>
   assignment_id: string
   title: string
   configuration: { provider: string; synthetic: boolean; error_code: string | null }

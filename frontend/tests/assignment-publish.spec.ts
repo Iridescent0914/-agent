@@ -71,7 +71,8 @@ test('one click publishes all drafts across pages, keeping revisions and shortfa
   expect(state.posts).toHaveLength(0)
   await confirmPublish(page)
   await expect(page.getByRole('button', { name: '一键发布作业' })).toBeDisabled()
-  await expect(page.getByRole('button', { name: '一键导出作业' })).toBeEnabled()
+  await expect(page.getByRole('button', { name: '一键导出全班个性作业' })).toBeEnabled()
+  await expect(page.getByRole('button', { name: '打印必做题' })).toBeEnabled()
   expect(state.fullReads()).toBe(1)
   expect(state.posts).toHaveLength(1)
   const targets = state.posts[0].papers
@@ -106,6 +107,7 @@ test('server revision conflicts stay visible and do not report publication succe
   await confirmPublish(page)
   await expect(page.getByText('试卷已被修改，请刷新后重新发布')).toBeVisible()
   await expect(page.getByText('作业已发布', { exact: true })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: '一键导出作业' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '一键导出全班个性作业' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '打印必做题' })).toBeDisabled()
   expect(state.posts).toHaveLength(1)
 })
