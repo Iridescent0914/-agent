@@ -7,7 +7,6 @@ import { apiDelete, apiGet, apiPost, apiPostForm } from '../api/client'
 import type { AssetInfo, QuestionAnswerItemInput, QuestionDetail } from '../types'
 import { MathTextEditor } from './MathTextEditor'
 import { QuestionAnswerItemsEditor, answerItemFromReference, choiceLabelsInStem, newAnswerItem, normalizedAnswerItems } from './QuestionAnswerItemsEditor'
-import { useTeachingAccess } from './TeachingAccess'
 
 interface ExamPoint { id: string; name: string; is_default: boolean }
 interface KnowledgePoint { key: string; name: string; exam_points: ExamPoint[] }
@@ -42,7 +41,6 @@ const questionTypes = [
 ]
 
 export function SingleQuestionUpload() {
-  const { teacher } = useTeachingAccess()
   const navigate = useNavigate()
   const [form] = Form.useForm<CreateValues>()
   const [open, setOpen] = useState(false)
@@ -120,7 +118,6 @@ export function SingleQuestionUpload() {
         exam_point_id: values.exam_point_id,
         solution: values.solution?.trim() || undefined,
         is_required: values.is_required,
-        operator_name: teacher?.username || '任课教师',
         assets: uploaded.map(asset => ({ path: asset.path })),
       })
       message.success(scoringComplete ? '单题和判分项已保存，当前仍待入库验证'

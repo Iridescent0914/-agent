@@ -3,13 +3,11 @@ import { Button, Popconfirm, message } from 'antd'
 import { useState } from 'react'
 import { apiPost } from '../api/client'
 import type { QuestionDetail, QuestionWithdrawRequest } from '../types'
-import { useTeachingAccess } from './TeachingAccess'
 
 export function QuestionReviewEditor({ question, onUpdated }: {
   question: QuestionDetail
   onUpdated: (question: QuestionDetail) => void
 }) {
-  const { teacher } = useTeachingAccess()
   const [submitting, setSubmitting] = useState(false)
   const isReady = question.grading_readiness === 'machine_ready'
   const canEnterPool = ['choice', 'fill_blank', 'true_false'].includes(question.question_type)
@@ -17,7 +15,6 @@ export function QuestionReviewEditor({ question, onUpdated }: {
   async function changePoolStatus() {
     const body: QuestionWithdrawRequest = {
       expected_review_revision: question.review_revision,
-      reviewer_name: teacher?.username || '任课教师',
     }
     setSubmitting(true)
     try {

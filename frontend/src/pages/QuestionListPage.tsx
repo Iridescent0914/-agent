@@ -119,7 +119,7 @@ export function QuestionListPage() {
       okText: '确认删除', cancelText: '取消', okButtonProps: { danger: true },
       onOk: async () => {
         try {
-          await apiDelete(`/questions/${record.id}`, { operator_name: '任课教师' })
+          await apiDelete(`/questions/${record.id}`, {})
           message.success('题目已删除')
           setRefreshKey((value) => value + 1)
         } catch (reason) {

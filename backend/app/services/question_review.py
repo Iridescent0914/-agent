@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -19,6 +20,8 @@ from app.services.grading.normalize import EXACT_ANSWER_MAX_LENGTH
 from app.services.grading.numeric import NumericComplexityError, NumericParseError, parse_numeric
 from app.services.literacy_catalog import normalize_literacy_label
 from app.services.question_pool_quality import pool_answer_issues
+from app.services.question_exact_duplicates import find_exact_duplicate, lock_question_catalog
+from app.services.question_fingerprint_v2 import catalog_content_key
 from app.services.profile_evidence import PROFILE_QUESTION_TYPES
 
 
@@ -175,6 +178,35 @@ def _require_available_assets(question: Question) -> None:
         raise QuestionReviewValidation('题目图片不可用，请先在“编辑题目内容”中重新上传或移除')
 
 
+def _check_single_numeric_reference(
+    question_type: str, reference: str,
+    items: list[QuestionAnswerItemInput], rules: dict[str, Any],
+) -> None:
+    """Catch an unambiguous reference answer that the stored rule would mark wrong."""
+    if question_type != 'fill_blank' or len(items) != 1:
+        return
+    value = reference.strip()
+    if value.startswith(r'\(') and value.endswith(r'\)'):
+        value = value[2:-2].strip()
+    elif value.startswith('$') and value.endswith('$') and len(value) > 2:
+        value = value[1:-1].strip()
+    value = unicodedata.normalize('NFKC', value).replace('−', '-')
+    if not _NUMERIC_RE.fullmatch(value):
+        return
+    item = items[0]
+    if item.answer_match_type not in {'numeric', 'exact'}:
+        return
+    candidates = [item.answer, *item.accepted_answers]
+    outcomes = [grade_answer(value, candidate, {
+        'answer_match_type': item.answer_match_type,
+        'answer_normalization_rule': rules,
+    }, response_status='answered').is_correct for candidate in candidates]
+    if outcomes and all(outcome is False for outcome in outcomes):
+        raise QuestionReviewValidation(
+            '参考答案中的单个数值与判分项不一致；请在“编辑题目内容”中核对标准答案或可接受答案'
+        )
+
+
 def _answer_payload(items: list[QuestionAnswerItemInput | QuestionAnswerItemDraftInput]) -> dict[str, Any]:
     next_blank_by_subquestion: dict[int, int] = {}
     payload_items = []
@@ -283,9 +315,22 @@ def prepare_incomplete_review_draft(
     return _answer_payload(items), rules
 
 
+def _reject_ready_duplicate(db: Session, question: Question) -> None:
+    key = catalog_content_key(
+        question.question_text, question.options, question.assets,
+        has_image=question.has_image,
+    )
+    existing = find_exact_duplicate(db, key, exclude_id=question.id, ready_only=True)
+    if existing is not None:
+        raise QuestionReviewConflict(
+            f'自动组卷池中已有内容相同的题目（{existing.original_qid}），请核对后处理重复题'
+        )
+
+
 def confirm_stored_question(
-    db: Session, question_id: UUID, request: QuestionWithdrawRequest,
+    db: Session, question_id: UUID, request: QuestionWithdrawRequest, *, reviewer_name: str,
 ) -> Question:
+    lock_question_catalog(db)
     question = _locked_question(db, question_id)
     if question.grading_readiness != 'raw_answer_only':
         raise QuestionReviewConflict('该题已经在自动组卷池中')
@@ -329,6 +374,8 @@ def confirm_stored_question(
     answer, rules = prepare_pool_review(
         question.question_type, items, previous_rules=question.answer_normalization_rule,
     )
+    _check_single_numeric_reference(question.question_type, question.reference_answer_raw, items, rules)
+    _reject_ready_duplicate(db, question)
     before_revision = question.review_revision
     question.correct_answer = answer
     question.answer_match_type = 'group'
@@ -339,11 +386,11 @@ def confirm_stored_question(
         if issue not in {'answer_items_not_structured', 'answer_units_need_review', 'missing_reference_answer'}
     ]
     question.review_revision += 1
-    question.reviewed_by = request.reviewer_name
+    question.reviewed_by = reviewer_name
     question.reviewed_at = datetime.now(timezone.utc)
     question.review_history = [*(question.review_history or []), {
         'event_id': str(uuid4()), 'type': 'promoted', 'at': question.reviewed_at.isoformat(),
-        'reviewer': request.reviewer_name, 'note': (request.review_note or '').strip() or None,
+        'reviewer': reviewer_name, 'note': (request.review_note or '').strip() or None,
         'before_revision': before_revision, 'after_revision': question.review_revision,
         'before_answer': answer, 'after_answer': answer,
     }]
@@ -357,7 +404,10 @@ def _mutate(
     request: QuestionReviewRequest,
     *,
     promote: bool,
+    reviewer_name: str,
 ) -> Question:
+    if promote:
+        lock_question_catalog(db)
     question = _locked_question(db, question_id)
     if question.grading_readiness != "raw_answer_only":
         raise QuestionReviewConflict("请先将题目撤回到待审核状态，再修改答案")
@@ -382,6 +432,10 @@ def _mutate(
     before_answer = question.correct_answer
     if promote:
         answer, rules = prepare_pool_review(question.question_type, request.items)
+        _check_single_numeric_reference(
+            question.question_type, question.reference_answer_raw, request.items, rules,
+        )
+        _reject_ready_duplicate(db, question)
     else:
         validate_review_items(question.question_type, items, final_answer_only=final_answer_only)
         answer = _answer_payload(request.items)
@@ -394,7 +448,7 @@ def _mutate(
     question.answer_match_type = "group"
     question.answer_normalization_rule = rules
     question.review_revision += 1
-    question.reviewed_by = request.reviewer_name
+    question.reviewed_by = reviewer_name
     question.reviewed_at = datetime.now(timezone.utc)
     question.import_issues = [
         issue for issue in (question.import_issues or [])
@@ -409,7 +463,7 @@ def _mutate(
             "event_id": str(uuid4()),
             "type": "promoted" if promote else "draft_saved",
             "at": question.reviewed_at.isoformat(),
-            "reviewer": request.reviewer_name,
+            "reviewer": reviewer_name,
             "note": (request.review_note or "").strip() or None,
             "before_revision": before_revision,
             "after_revision": question.review_revision,
@@ -423,19 +477,19 @@ def _mutate(
 
 
 def save_review_draft(
-    db: Session, question_id: UUID, request: QuestionReviewRequest
+    db: Session, question_id: UUID, request: QuestionReviewRequest, *, reviewer_name: str,
 ) -> Question:
-    return _mutate(db, question_id, request, promote=False)
+    return _mutate(db, question_id, request, promote=False, reviewer_name=reviewer_name)
 
 
 def promote_question(
-    db: Session, question_id: UUID, request: QuestionReviewRequest
+    db: Session, question_id: UUID, request: QuestionReviewRequest, *, reviewer_name: str,
 ) -> Question:
-    return _mutate(db, question_id, request, promote=True)
+    return _mutate(db, question_id, request, promote=True, reviewer_name=reviewer_name)
 
 
 def withdraw_question(
-    db: Session, question_id: UUID, request: QuestionWithdrawRequest
+    db: Session, question_id: UUID, request: QuestionWithdrawRequest, *, reviewer_name: str,
 ) -> Question:
     question = _locked_question(db, question_id)
     if question.grading_readiness != "machine_ready":
@@ -448,7 +502,7 @@ def withdraw_question(
     before_revision = question.review_revision
     question.grading_readiness = "raw_answer_only"
     question.review_revision += 1
-    question.reviewed_by = request.reviewer_name
+    question.reviewed_by = reviewer_name
     question.reviewed_at = datetime.now(timezone.utc)
     history = list(question.review_history or [])
     history.append(
@@ -456,7 +510,7 @@ def withdraw_question(
             "event_id": str(uuid4()),
             "type": "withdrawn",
             "at": question.reviewed_at.isoformat(),
-            "reviewer": request.reviewer_name,
+            "reviewer": reviewer_name,
             "note": (request.review_note or "").strip() or None,
             "before_revision": before_revision,
             "after_revision": question.review_revision,

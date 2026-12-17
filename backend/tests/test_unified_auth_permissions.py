@@ -4,7 +4,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 import pytest
@@ -213,6 +213,71 @@ def test_admin_can_manage_shared_exam_points_and_archive_question(scope):
     archived = client.request("DELETE", question_url, json={"operator_name": "管理员回归测试"})
     assert archived.status_code == 200, archived.text
     assert client.get(question_url).status_code == 404
+
+
+def test_question_review_actor_comes_from_authenticated_admin(scope):
+    client = login(scope, 2)
+    actor = scope["accounts"][2]["username"]
+    forged = "伪造的审核人"
+    answer_items = [{
+        "item_id": "sub_1.blank_1", "subquestion_no": 1, "blank_no": 1,
+        "answer": "2", "answer_match_type": "numeric",
+    }]
+    created = client.post("/api/v1/questions", json={
+        "question_type": "fill_blank", "difficulty": 3,
+        "question_text": f"身份记录测试 {uuid4().hex}：1+1=____。",
+        "reference_answer_raw": "2", "answer_items": answer_items,
+        "main_knowledge_point_code": scope["knowledge_code"],
+        "operator_name": forged,
+    })
+    assert created.status_code == 201, created.text
+    question_id = created.json()["id"]
+    assert created.json()["reviewed_by"] == actor
+    assert created.json()["review_history"][-1]["reviewer"] == actor
+
+    edited = client.put(f"/api/v1/questions/{question_id}", json={
+        "expected_review_revision": created.json()["review_revision"],
+        "question_type": "fill_blank", "difficulty": 3,
+        "question_text": created.json()["question_text"] + " 请计算。",
+        "reference_answer_raw": "2", "answer_items": answer_items,
+        "main_knowledge_point_code": scope["knowledge_code"],
+        "operator_name": forged,
+    })
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["reviewed_by"] == actor
+    assert edited.json()["review_history"][-1]["reviewer"] == actor
+
+    draft = client.put(f"/api/v1/questions/{question_id}/review-draft", json={
+        "expected_review_revision": edited.json()["review_revision"],
+        "reviewer_name": forged, "items": answer_items,
+    })
+    assert draft.status_code == 200, draft.text
+    assert draft.json()["review_history"][-1]["reviewer"] == actor
+    promoted = client.post(f"/api/v1/questions/{question_id}/promote", json={
+        "expected_review_revision": draft.json()["review_revision"],
+        "reviewer_name": forged, "items": answer_items,
+    })
+    assert promoted.status_code == 200, promoted.text
+    assert promoted.json()["reviewed_by"] == actor
+    assert promoted.json()["review_history"][-1]["reviewer"] == actor
+    withdrawn = client.post(f"/api/v1/questions/{question_id}/withdraw", json={
+        "expected_review_revision": promoted.json()["review_revision"],
+        "reviewer_name": forged,
+    })
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert withdrawn.json()["review_history"][-1]["reviewer"] == actor
+    confirmed = client.post(f"/api/v1/questions/{question_id}/confirm-pool", json={
+        "expected_review_revision": withdrawn.json()["review_revision"],
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["reviewed_by"] == actor
+    assert confirmed.json()["review_history"][-1]["reviewer"] == actor
+    archived = client.request("DELETE", f"/api/v1/questions/{question_id}", json={
+        "operator_name": forged,
+    })
+    assert archived.status_code == 200, archived.text
+    with scope["factory"]() as db:
+        assert db.get(Question, UUID(question_id)).archived_by == actor
 
 
 def test_admin_catalog_mutations_and_auth_reject_cross_origin(scope):

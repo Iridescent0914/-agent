@@ -7,7 +7,6 @@ import type { AssetInfo, QuestionAnswerItemInput, QuestionCatalogChapter, Questi
 import type { KnowledgePoint } from '../types/profile'
 import { MathTextEditor } from './MathTextEditor'
 import { QuestionAnswerItemsEditor, answerItemFromReference, choiceLabelsInStem, initialAnswerItems, newAnswerItem, normalizedAnswerItems } from './QuestionAnswerItemsEditor'
-import { useTeachingAccess } from './TeachingAccess'
 
 interface EditValues extends Omit<QuestionUpdateRequest, 'expected_review_revision' | 'answer_items' | 'answer_items_draft'> {
   chapter_code: string
@@ -81,7 +80,6 @@ export function QuestionContentEditor({
   question: QuestionDetail
   onUpdated: (question: QuestionDetail) => void
 }) {
-  const { teacher } = useTeachingAccess()
   const [form] = Form.useForm<EditValues>()
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -146,7 +144,6 @@ export function QuestionContentEditor({
       wrong_analysis: question.wrong_analysis || undefined,
       estimated_score_rate: question.estimated_score_rate || undefined,
       is_required: question.is_required,
-      operator_name: teacher?.username || '任课教师',
     })
     setImages(question.assets.map(existingFile))
     setSeparateOptions(question.question_type === 'choice' && hasSeparateOptions(question.options))
@@ -365,7 +362,6 @@ export function QuestionContentEditor({
         <Form.Item name="solution" label="解析"><MathTextEditor rows={3} maxLength={10000} /></Form.Item>
         <Form.Item name="wrong_analysis" label="易错分析"><Input.TextArea rows={2} maxLength={10000} /></Form.Item>
         <Form.Item name="estimated_score_rate" label="预估得分率"><Input maxLength={64} placeholder="例如 65% 或 0.65" /></Form.Item>
-        <Form.Item name="operator_name" label="操作教师" rules={[{ required: true, whitespace: true }]}><Input maxLength={80} /></Form.Item>
       </Form>
     </Modal>
   </>

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import ExamPoint, KnowledgePoint, Question, QuestionImportItem
-from app.services.teaching_access import authorize, require_admin
+from app.services.teaching_access import TeachingPrincipal, authorize, require_admin
 from pydantic import BaseModel
 from app.schemas.common import Page
 from app.schemas.questions import (
@@ -39,6 +39,7 @@ from app.services.assets import (
 from app.services.knowledge_catalog import formal_kp, formal_literacy_dimensions, formal_question_literacy
 from app.services.question_import import content_fingerprint
 from app.services.question_fingerprint_v2 import catalog_content_key, fingerprint
+from app.services.question_exact_duplicates import find_exact_duplicate, lock_question_catalog
 from app.services.question_review import (
     QuestionReviewConflict,
     QuestionReviewValidation,
@@ -52,6 +53,11 @@ from app.services.question_review import (
 
 
 router = APIRouter(prefix="/questions", tags=["questions"], dependencies=[Depends(authorize)])
+
+
+def _admin_actor(principal: TeachingPrincipal | None) -> str:
+    # A principal is absent only when authentication is explicitly disabled.
+    return principal.username if principal is not None else '本地开发'
 
 ALLOWED_QUESTION_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 PHOTO_ONLY_QUESTION_TEXT = '题目见附图（待补充文字题干）'
@@ -242,8 +248,13 @@ def delete_question_asset(
 
 
 @router.post('', response_model=QuestionDetail, status_code=201, dependencies=[Depends(require_admin)])
-def create_question(request: QuestionCreateRequest, db: Session = Depends(get_db)) -> QuestionDetail:
+def create_question(
+    request: QuestionCreateRequest, db: Session = Depends(get_db),
+    principal: TeachingPrincipal | None = Depends(require_admin),
+) -> QuestionDetail:
+    actor = _admin_actor(principal)
     db.execute(text('SELECT pg_advisory_xact_lock(530054)'))
+    lock_question_catalog(db)
     try:
         canonical_kp = formal_kp(request.main_knowledge_point_code)
         core_literacy = formal_question_literacy(request.main_knowledge_point_code)
@@ -291,6 +302,15 @@ def create_question(request: QuestionCreateRequest, db: Session = Depends(get_db
             raise HTTPException(status_code=422, detail='请填写题干或上传至少一张题图')
         if not question_text.startswith(PHOTO_ONLY_QUESTION_TEXT):
             question_text = _question_text_with_assets(PHOTO_ONLY_QUESTION_TEXT, assets)
+    exact_key = catalog_content_key(
+        question_text, request.options, assets, has_image=bool(assets),
+    )
+    existing = find_exact_duplicate(db, exact_key)
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f'题库中已有内容相同的题目（{existing.original_qid}），请编辑原题',
+        )
     try:
         if request.answer_items:
             answer, answer_rules = prepare_review_draft(
@@ -330,14 +350,12 @@ def create_question(request: QuestionCreateRequest, db: Session = Depends(get_db
             *(['answer_items_not_structured'] if request.reference_answer_raw and not answer else []),
         ]),
         content_fingerprint=content_fingerprint(question_text, request.options, assets),
-        exact_fingerprint_v2=fingerprint(catalog_content_key(
-            question_text, request.options, assets, has_image=bool(assets)
-        )),
+        exact_fingerprint_v2=fingerprint(exact_key),
         review_revision=1,
         review_history=[{'event_id': str(uuid.uuid4()), 'type': 'created',
-                         'at': now.isoformat(), 'reviewer': request.operator_name,
+                         'at': now.isoformat(), 'reviewer': actor,
                          'before_revision': 0, 'after_revision': 1}],
-        reviewed_by=request.operator_name, reviewed_at=now,
+        reviewed_by=actor, reviewed_at=now,
     )
     db.add(question)
     db.flush()
@@ -349,7 +367,10 @@ def update_question(
     question_id: uuid.UUID,
     request: QuestionUpdateRequest,
     db: Session = Depends(get_db),
+    principal: TeachingPrincipal | None = Depends(require_admin),
 ) -> QuestionDetail:
+    actor = _admin_actor(principal)
+    lock_question_catalog(db)
     question = db.scalar(
         _base_query().where(Question.id == question_id).with_for_update()
     )
@@ -357,6 +378,10 @@ def update_question(
         raise HTTPException(status_code=404, detail='question not found')
     if question.review_revision != request.expected_review_revision:
         raise HTTPException(status_code=409, detail='题目已被其他操作修改，请刷新后重试')
+    previous_exact_key = catalog_content_key(
+        question.question_text, question.options, question.assets,
+        has_image=question.has_image,
+    )
 
     knowledge_point = db.scalar(
         select(KnowledgePoint).where(
@@ -414,6 +439,25 @@ def update_question(
     if missing_assets:
         raise HTTPException(status_code=422, detail='题目图片不存在或已失效，请重新上传')
     asset_records = [asset.model_dump() for asset in request.assets]
+    new_question_text = _question_text_with_assets(
+        request.question_text, asset_records, question.assets
+    )
+    has_text = _has_question_text(new_question_text)
+    if not has_text and not asset_records:
+        raise HTTPException(status_code=422, detail='请补充题干文字或保留至少一张题图')
+    if not has_text and not new_question_text.startswith(PHOTO_ONLY_QUESTION_TEXT):
+        new_question_text = _question_text_with_assets(PHOTO_ONLY_QUESTION_TEXT, asset_records)
+    new_options = _edited_options(question.options, request.options)
+    exact_key = catalog_content_key(
+        new_question_text, new_options, asset_records, has_image=bool(asset_records),
+    )
+    if exact_key != previous_exact_key:
+        existing = find_exact_duplicate(db, exact_key, exclude_id=question.id)
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f'题库中已有内容相同的题目（{existing.original_qid}），请编辑原题',
+            )
     before_revision = question.review_revision
     now = datetime.now(timezone.utc)
     question.original_qid = original_qid
@@ -432,15 +476,8 @@ def update_question(
     elif question.main_knowledge_point_id != knowledge_point.id:
         question.exam_point_id = None
     question.main_knowledge_point_id = knowledge_point.id
-    question.question_text = _question_text_with_assets(
-        request.question_text, asset_records, question.assets
-    )
-    has_text = _has_question_text(question.question_text)
-    if not has_text and not asset_records:
-        raise HTTPException(status_code=422, detail='请补充题干文字或保留至少一张题图')
-    if not has_text and not question.question_text.startswith(PHOTO_ONLY_QUESTION_TEXT):
-        question.question_text = _question_text_with_assets(PHOTO_ONLY_QUESTION_TEXT, asset_records)
-    question.options = _edited_options(question.options, request.options)
+    question.question_text = new_question_text
+    question.options = new_options
     question.reference_answer_raw = request.reference_answer_raw
     question.solution = request.solution
     question.wrong_analysis = request.wrong_analysis
@@ -455,9 +492,7 @@ def update_question(
     question.content_fingerprint = content_fingerprint(
         question.question_text, question.options, asset_records
     )
-    question.exact_fingerprint_v2 = fingerprint(catalog_content_key(
-        question.question_text, question.options, asset_records, has_image=question.has_image
-    ))
+    question.exact_fingerprint_v2 = fingerprint(exact_key)
     # Content changes require a new pool confirmation. Published papers keep
     # their immutable snapshots and are not affected.
     question.correct_answer = answer
@@ -481,7 +516,7 @@ def update_question(
             'missing_reference_answer' if not request.reference_answer_raw else 'answer_items_not_structured'
         )
     question.review_revision += 1
-    question.reviewed_by = request.operator_name
+    question.reviewed_by = actor
     question.reviewed_at = now
     question.review_history = [
         *(question.review_history or []),
@@ -489,7 +524,7 @@ def update_question(
             'event_id': str(uuid.uuid4()),
             'type': 'content_updated',
             'at': now.isoformat(),
-            'reviewer': request.operator_name,
+            'reviewer': actor,
             'note': '教师编辑题目内容及答案设置，题目转入待入库验证',
             'before_revision': before_revision,
             'after_revision': question.review_revision,
@@ -537,6 +572,7 @@ def archive_question(
     question_id: uuid.UUID,
     request: QuestionArchiveRequest,
     db: Session = Depends(get_db),
+    principal: TeachingPrincipal | None = Depends(require_admin),
 ):
     question = db.scalar(
         select(Question).where(
@@ -547,7 +583,7 @@ def archive_question(
     if question is None:
         raise HTTPException(status_code=404, detail='question not found')
     question.archived_at = datetime.now(timezone.utc)
-    question.archived_by = request.operator_name
+    question.archived_by = _admin_actor(principal)
     question.exam_point_id = None
     db.flush()
     return {'deleted_id': str(question.id)}
@@ -750,9 +786,10 @@ def update_review_draft(
     question_id: uuid.UUID,
     request: QuestionReviewRequest,
     db: Session = Depends(get_db),
+    principal: TeachingPrincipal | None = Depends(require_admin),
 ) -> QuestionDetail:
     try:
-        save_review_draft(db, question_id, request)
+        save_review_draft(db, question_id, request, reviewer_name=_admin_actor(principal))
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc
@@ -763,9 +800,10 @@ def confirm_question_for_pool(
     question_id: uuid.UUID,
     request: QuestionReviewRequest,
     db: Session = Depends(get_db),
+    principal: TeachingPrincipal | None = Depends(require_admin),
 ) -> QuestionDetail:
     try:
-        promote_question(db, question_id, request)
+        promote_question(db, question_id, request, reviewer_name=_admin_actor(principal))
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc
@@ -776,9 +814,10 @@ def confirm_saved_answer_for_pool(
     question_id: uuid.UUID,
     request: QuestionWithdrawRequest,
     db: Session = Depends(get_db),
+    principal: TeachingPrincipal | None = Depends(require_admin),
 ) -> QuestionDetail:
     try:
-        confirm_stored_question(db, question_id, request)
+        confirm_stored_question(db, question_id, request, reviewer_name=_admin_actor(principal))
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc
@@ -789,9 +828,10 @@ def withdraw_question_from_pool(
     question_id: uuid.UUID,
     request: QuestionWithdrawRequest,
     db: Session = Depends(get_db),
+    principal: TeachingPrincipal | None = Depends(require_admin),
 ) -> QuestionDetail:
     try:
-        withdraw_question(db, question_id, request)
+        withdraw_question(db, question_id, request, reviewer_name=_admin_actor(principal))
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc

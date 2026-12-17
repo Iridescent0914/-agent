@@ -12,7 +12,10 @@ from app.models import Assignment, PaperInstance, Question, SchoolClass, Student
 from app.schemas.questions import QuestionAnswerItemInput
 from app.services.grading.contracts import GradeResult
 from app.services.paper_snapshots import new_item, snapshot_payload
-from app.services.question_review import QuestionReviewValidation, prepare_pool_review, validate_review_items
+from app.services.question_review import (
+    QuestionReviewValidation, _check_single_numeric_reference, prepare_pool_review,
+    validate_review_items,
+)
 
 
 def test_self_grade_failure_is_explained_in_chinese():
@@ -66,6 +69,30 @@ def test_four_set_answers_can_be_reviewed_as_separate_units():
              for number, value in enumerate(answers, start=1)]
     answer, _ = prepare_pool_review("fill_blank", items)
     assert len(answer["items"]) == 4
+
+
+def test_single_numeric_reference_must_be_accepted_by_its_scoring_rule():
+    item = QuestionAnswerItemInput(
+        item_id="sub_1.blank_1", answer="3", answer_match_type="numeric",
+    )
+    _, rules = prepare_pool_review("fill_blank", [item])
+    with pytest.raises(QuestionReviewValidation, match="参考答案中的单个数值与判分项不一致"):
+        _check_single_numeric_reference("fill_blank", "2", [item], rules)
+    with pytest.raises(QuestionReviewValidation):
+        _check_single_numeric_reference("fill_blank", r"\(2\)", [item], rules)
+
+    accepted = item.model_copy(update={"accepted_answers": ["2"]})
+    _, accepted_rules = prepare_pool_review("fill_blank", [accepted])
+    _check_single_numeric_reference("fill_blank", "2", [accepted], accepted_rules)
+    equivalent = item.model_copy(update={"answer": "3.0"})
+    _, equivalent_rules = prepare_pool_review("fill_blank", [equivalent])
+    _check_single_numeric_reference("fill_blank", "3", [equivalent], equivalent_rules)
+    exact = item.model_copy(update={"answer_match_type": "exact"})
+    _, exact_rules = prepare_pool_review("fill_blank", [exact])
+    with pytest.raises(QuestionReviewValidation):
+        _check_single_numeric_reference("fill_blank", "2", [exact], exact_rules)
+    _check_single_numeric_reference("fill_blank", "答案：2", [item], rules)
+    _check_single_numeric_reference("fill_blank", "2", [item, item], rules)
 from app.services.seed_importer import _preserve_reviewed_answer
 
 
@@ -164,7 +191,7 @@ def test_teacher_can_save_draft_then_promote_fill_blank(client, db):
     promoted_body = promoted.json()
     assert promoted_body["grading_readiness"] == "machine_ready"
     assert promoted_body["review_history"][-1]["type"] == "promoted"
-    assert promoted_body["reviewed_by"] == "测试教师"
+    assert promoted_body["reviewed_by"] == "本地开发"
 
     withdrawn = client.post(
         f"/api/v1/questions/{question.id}/withdraw",

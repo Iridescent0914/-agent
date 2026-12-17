@@ -69,7 +69,6 @@ export interface QuestionUpdateRequest {
   estimated_score_rate?: string
   core_literacy?: string
   is_required: boolean
-  operator_name: string
   assets?: Array<{ path: string }>
 }
 
@@ -119,14 +118,12 @@ export interface QuestionAnswerItemInput {
 export interface QuestionReviewRequest {
   final_answer_only?: boolean
   expected_review_revision: number
-  reviewer_name: string
   review_note?: string
   items: QuestionAnswerItemInput[]
 }
 
 export interface QuestionWithdrawRequest {
   expected_review_revision: number
-  reviewer_name: string
   review_note?: string
 }
 

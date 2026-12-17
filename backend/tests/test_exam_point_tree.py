@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -95,6 +95,57 @@ def test_single_question_upload_with_optional_text_and_answer():
                 })
                 assert confirmed.status_code == 200, confirmed.text
                 assert confirmed.json()['grading_readiness'] == 'machine_ready'
+                duplicate_upload = client.post('/api/v1/questions', json=base | {
+                    'original_qid': f'test-duplicate-{uuid4().hex}',
+                    'question_text': '计算 1+2=____。', 'reference_answer_raw': '3',
+                })
+                assert duplicate_upload.status_code == 409, duplicate_upload.text
+                assert scored_upload.json()['original_qid'] in duplicate_upload.json()['message']
+                duplicate_edit = client.put(f"/api/v1/questions/{created.json()['id']}", json={
+                    'expected_review_revision': created.json()['review_revision'],
+                    'question_type': 'fill_blank', 'difficulty': 3,
+                    'main_knowledge_point_code': key, 'exam_point_id': str(exam_point.id),
+                    'operator_name': '测试教师', 'question_text': '计算 1+2=____。',
+                    'reference_answer_raw': '3',
+                })
+                assert duplicate_edit.status_code == 409, duplicate_edit.text
+                assert db.get(Question, UUID(created.json()['id'])).question_text == '计算 1+1=____。'
+                # Simulate an older pending duplicate already in the catalog.
+                pending_duplicate = db.get(Question, UUID(created.json()['id']))
+                ready_question = db.get(Question, UUID(scored_upload.json()['id']))
+                pending_duplicate.question_text = ready_question.question_text
+                pending_duplicate.exact_fingerprint_v2 = ready_question.exact_fingerprint_v2
+                pending_duplicate.reference_answer_raw = '3'
+                pending_duplicate.correct_answer = ready_question.correct_answer
+                pending_duplicate.answer_normalization_rule = ready_question.answer_normalization_rule
+                db.flush()
+                duplicate_confirm = client.post(f"/api/v1/questions/{created.json()['id']}/confirm-pool", json={
+                    'expected_review_revision': created.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                })
+                assert duplicate_confirm.status_code == 409, duplicate_confirm.text
+                duplicate_promote = client.post(f"/api/v1/questions/{created.json()['id']}/promote", json={
+                    'expected_review_revision': created.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                    'items': ready_question.correct_answer['items'],
+                })
+                assert duplicate_promote.status_code == 409, duplicate_promote.text
+                mismatched = client.post('/api/v1/questions', json=base | {
+                    'question_text': '计算 2+2=____。', 'reference_answer_raw': '4',
+                    'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                      'blank_no': 1, 'answer': '5', 'answer_match_type': 'numeric'}],
+                })
+                assert mismatched.status_code == 201, mismatched.text
+                mismatch_id = mismatched.json()['id']
+                mismatch_revision = mismatched.json()['review_revision']
+                assert client.post(f'/api/v1/questions/{mismatch_id}/confirm-pool', json={
+                    'expected_review_revision': mismatch_revision, 'reviewer_name': '测试教师',
+                }).status_code == 422
+                assert client.post(f'/api/v1/questions/{mismatch_id}/promote', json={
+                    'expected_review_revision': mismatch_revision, 'reviewer_name': '测试教师',
+                    'items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                               'blank_no': 1, 'answer': '5', 'answer_match_type': 'numeric'}],
+                }).status_code == 422
                 draft_upload = client.post('/api/v1/questions', json=base | {
                     'question_text': '计算 1+3=____。', 'reference_answer_raw': '4',
                     'answer_items_draft': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
@@ -104,7 +155,7 @@ def test_single_question_upload_with_optional_text_and_answer():
                 assert draft_upload.json()['grading_readiness'] == 'raw_answer_only'
                 assert 'answer_units_need_review' in draft_upload.json()['import_issues']
                 no_reference_draft = client.post('/api/v1/questions', json=base | {
-                    'question_text': '计算 2+2=____。',
+                    'question_text': '计算 2+4=____。',
                     'answer_items_draft': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
                                             'blank_no': 1, 'answer': '', 'answer_match_type': 'numeric'}],
                 })

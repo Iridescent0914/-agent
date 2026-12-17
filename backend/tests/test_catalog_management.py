@@ -144,7 +144,7 @@ def test_teacher_can_review_edit_and_archive_existing_question(client, db, catal
         select(func.count(Question.id)).where(Question.archived_at.is_(None))
     ) or 0) == before - 1
     archived = db.get(Question, body['id'])
-    assert archived is not None and archived.archived_by == '测试教师'
+    assert archived is not None and archived.archived_by == '本地开发'
 
 
 def test_teacher_can_upload_images_when_editing_existing_question(client, db, catalog_question, tmp_path, monkeypatch):
@@ -303,7 +303,7 @@ def test_teacher_can_create_and_archive_student_with_history_preserved(client, d
     assert deleted.status_code == 200, deleted.text
     assert client.get(f'/api/v1/students/{student_id}').status_code == 404
     archived = db.get(Student, body['id'])
-    assert archived is not None and archived.archived_by == '测试教师'
+    assert archived is not None and archived.archived_by == '本地开发'
 
     paper = db.scalar(select(PaperInstance).limit(1))
     assert paper is not None

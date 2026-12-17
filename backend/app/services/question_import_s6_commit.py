@@ -246,10 +246,10 @@ def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) ->
             if route == "direct_pool":
                 answer_event = _answer_event(db, batch_id, item.id, selection.question_event_id)
                 promote_question(db, question.id, QuestionReviewRequest(
-                    expected_review_revision=1, reviewer_name=OWNER_SCOPE,
+                    expected_review_revision=1,
                     review_note="S5 教师确认后正式入池",
                     items=answer_event.detail["review_items"],
-                ))
+                ), reviewer_name=OWNER_SCOPE)
             now = datetime.now(timezone.utc).isoformat()
             item.payload = {**payload, "imported_question_id": str(question.id),
                             "imported_at": now, "import_operation_id": str(request.operation_id)}

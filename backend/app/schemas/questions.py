@@ -88,7 +88,8 @@ class QuestionCreateRequest(BaseModel):
     wrong_analysis: str | None = Field(default=None, max_length=10000)
     estimated_score_rate: str | None = Field(default=None, max_length=64)
     is_required: bool = False
-    operator_name: str = Field(min_length=1, max_length=80)
+    # Accepted from older clients, but API routes derive the actor from login.
+    operator_name: str | None = Field(default=None, max_length=80)
     assets: list[QuestionAssetInput] = Field(default_factory=list, max_length=64)
 
     @field_validator('original_qid', 'solution', 'wrong_analysis', 'estimated_score_rate')
@@ -101,7 +102,7 @@ class QuestionCreateRequest(BaseModel):
     def strip_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator('main_knowledge_point_code', 'operator_name')
+    @field_validator('main_knowledge_point_code')
     @classmethod
     def strip_required_text(cls, value: str) -> str:
         if not value.strip():
@@ -153,12 +154,13 @@ class QuestionUpdateRequest(BaseModel):
     # Legacy clients may send this; the service derives the label from KP.
     core_literacy: str | None = Field(default=None, max_length=255)
     is_required: bool = False
-    operator_name: str = Field(min_length=1, max_length=80)
+    # Accepted from older clients, but API routes derive the actor from login.
+    operator_name: str | None = Field(default=None, max_length=80)
     assets: list[QuestionAssetInput] = Field(default_factory=list, max_length=64)
 
     @field_validator(
         'question_text',
-        'main_knowledge_point_code', 'operator_name',
+        'main_knowledge_point_code',
     )
     @classmethod
     def strip_required_text(cls, value: str) -> str:
@@ -202,15 +204,7 @@ class QuestionUpdateRequest(BaseModel):
 class QuestionArchiveRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    operator_name: str = Field(min_length=1, max_length=80)
-
-    @field_validator('operator_name')
-    @classmethod
-    def strip_operator(cls, value: str) -> str:
-        clean = value.strip()
-        if not clean:
-            raise ValueError('操作人不能为空')
-        return clean
+    operator_name: str | None = Field(default=None, max_length=80)
 
 
 class QuestionAnswerItemInput(BaseModel):
@@ -277,17 +271,10 @@ class QuestionReviewRequest(BaseModel):
     final_answer_only: bool = False
 
     expected_review_revision: int = Field(ge=1, strict=True)
-    reviewer_name: str = Field(min_length=1, max_length=80)
+    # Accepted from older clients; authenticated routes overwrite this value.
+    reviewer_name: str | None = Field(default=None, max_length=80)
     review_note: str | None = Field(default=None, max_length=500)
     items: list[QuestionAnswerItemInput] = Field(min_length=1, max_length=50)
-
-    @field_validator("reviewer_name")
-    @classmethod
-    def strip_reviewer(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("审核人不能为空")
-        return value
 
     @model_validator(mode="after")
     def unique_item_ids(self):
@@ -308,16 +295,8 @@ class QuestionWithdrawRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_review_revision: int = Field(ge=1, strict=True)
-    reviewer_name: str = Field(min_length=1, max_length=80)
+    reviewer_name: str | None = Field(default=None, max_length=80)
     review_note: str | None = Field(default=None, max_length=500)
-
-    @field_validator("reviewer_name")
-    @classmethod
-    def strip_reviewer(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("操作人不能为空")
-        return value
 
 
 class QuestionDetail(QuestionListItem):
