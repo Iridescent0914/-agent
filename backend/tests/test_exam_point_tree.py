@@ -80,6 +80,34 @@ def test_single_question_upload_with_optional_text_and_answer():
                                'blank_no': 1, 'answer': '2', 'answer_match_type': 'exact'}],
                 })
                 assert legacy_without_answer.status_code == 422
+                scored_upload = client.post('/api/v1/questions', json=base | {
+                    'question_text': '计算 1+2=____。', 'reference_answer_raw': '3',
+                    'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                      'blank_no': 1, 'answer': '3', 'answer_match_type': 'numeric'}],
+                })
+                assert scored_upload.status_code == 201, scored_upload.text
+                assert scored_upload.json()['grading_readiness'] == 'raw_answer_only'
+                assert scored_upload.json()['correct_answer']['items'][0]['answer'] == '3'
+                assert 'answer_items_not_structured' not in scored_upload.json()['import_issues']
+                confirmed = client.post(f"/api/v1/questions/{scored_upload.json()['id']}/confirm-pool", json={
+                    'expected_review_revision': scored_upload.json()['review_revision'],
+                    'reviewer_name': '测试教师',
+                })
+                assert confirmed.status_code == 200, confirmed.text
+                assert confirmed.json()['grading_readiness'] == 'machine_ready'
+                draft_upload = client.post('/api/v1/questions', json=base | {
+                    'question_text': '计算 1+3=____。', 'reference_answer_raw': '4',
+                    'answer_items_draft': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                            'blank_no': 1, 'answer': '', 'answer_match_type': 'numeric'}],
+                })
+                assert draft_upload.status_code == 201, draft_upload.text
+                assert draft_upload.json()['grading_readiness'] == 'raw_answer_only'
+                assert 'answer_units_need_review' in draft_upload.json()['import_issues']
+                assert client.post('/api/v1/questions', json=base | {
+                    'question_text': '计算 2+3=____。',
+                    'answer_items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                                      'blank_no': 1, 'answer': '5', 'answer_match_type': 'numeric'}],
+                }).status_code == 422
                 two_option = client.post('/api/v1/questions', json=base | {
                     'question_type': 'choice', 'question_text': '选择正确答案',
                     'options': ['正确', '错误'], 'reference_answer_raw': 'A',

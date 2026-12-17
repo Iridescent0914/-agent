@@ -1,11 +1,12 @@
 import { PlusOutlined, UploadOutlined } from '@ant-design/icons'
-import { Alert, Button, Col, Form, Input, Modal, Radio, Row, Select, Space, Typography, Upload, message } from 'antd'
+import { Alert, Button, Checkbox, Col, Divider, Form, Input, Modal, Radio, Row, Select, Space, Typography, Upload, message } from 'antd'
 import type { UploadFile } from 'antd/es/upload/interface'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { apiDelete, apiGet, apiPost, apiPostForm } from '../api/client'
-import type { AssetInfo, QuestionDetail } from '../types'
+import type { AssetInfo, QuestionAnswerItemInput, QuestionDetail } from '../types'
 import { MathTextEditor } from './MathTextEditor'
+import { QuestionAnswerItemsEditor, answerItemFromReference, choiceLabelsInStem, newAnswerItem, normalizedAnswerItems } from './QuestionAnswerItemsEditor'
 import { useTeachingAccess } from './TeachingAccess'
 
 interface ExamPoint { id: string; name: string; is_default: boolean }
@@ -49,11 +50,16 @@ export function SingleQuestionUpload() {
   const [tree, setTree] = useState<ExamPointTree | null>(null)
   const [images, setImages] = useState<UploadFile[]>([])
   const [separateOptions, setSeparateOptions] = useState(false)
+  const [configureScoring, setConfigureScoring] = useState(false)
+  const [answerItems, setAnswerItems] = useState<QuestionAnswerItemInput[]>([newAnswerItem('fill_blank')])
   const gradeName = Form.useWatch('grade', form)
   const chapterCode = Form.useWatch('chapter_code', form)
   const sectionName = Form.useWatch('section', form)
   const knowledgeCode = Form.useWatch('main_knowledge_point_code', form)
   const questionType = Form.useWatch('question_type', form)
+  const questionText = Form.useWatch('question_text', form)
+  const referenceAnswer = Form.useWatch('reference_answer_raw', form)
+  const options = Form.useWatch('options', form)
   const grade = tree?.grades.find(item => item.name === gradeName)
   const chapter = grade?.chapters.find(item => item.code === chapterCode)
   const section = chapter?.sections.find(item => item.name === sectionName)
@@ -69,6 +75,8 @@ export function SingleQuestionUpload() {
     form.resetFields()
     form.setFieldsValue({ question_type: 'unknown', difficulty: 3, is_required: false })
     setSeparateOptions(false)
+    setConfigureScoring(false)
+    setAnswerItems([newAnswerItem('fill_blank')])
     setImages([])
     setOpen(true)
   }
@@ -80,6 +88,13 @@ export function SingleQuestionUpload() {
       message.error('请填写题干，或上传至少一张题图')
       return
     }
+    const hasScoring = Boolean(values.reference_answer_raw?.trim()) && configureScoring
+    const normalized = normalizedAnswerItems(answerItems)
+    if (hasScoring && new Set(normalized.map(item => item.item_id)).size !== normalized.length) {
+      message.error('同一小题的空号不能重复')
+      return
+    }
+    const scoringComplete = hasScoring && normalized.every(item => item.answer)
     setSaving(true)
     const uploaded: AssetInfo[] = []
     try {
@@ -98,6 +113,8 @@ export function SingleQuestionUpload() {
         question_text: values.question_text?.trim() || '',
         options,
         reference_answer_raw: values.reference_answer_raw?.trim() || '',
+        answer_items: scoringComplete ? normalized : undefined,
+        answer_items_draft: hasScoring && !scoringComplete ? normalized : undefined,
         main_knowledge_point_code: values.main_knowledge_point_code,
         exam_point_id: values.exam_point_id,
         solution: values.solution?.trim() || undefined,
@@ -105,7 +122,8 @@ export function SingleQuestionUpload() {
         operator_name: teacher?.username || '任课教师',
         assets: uploaded.map(asset => ({ path: asset.path })),
       })
-      message.success('单题已上传，当前处于待入库验证')
+      message.success(scoringComplete ? '单题和判分项已保存，当前仍待入库验证'
+        : hasScoring ? '未完成的判分项已保存为草稿，当前仍待入库验证' : '单题已上传，当前处于待入库验证')
       setOpen(false)
       navigate(`/questions/${created.id}`)
     } catch (reason) {
@@ -127,13 +145,15 @@ export function SingleQuestionUpload() {
       onOk={() => void save()} onCancel={() => { if (!saving) setOpen(false) }} destroyOnClose>
       <Alert showIcon type="info" style={{ marginBottom: 16 }}
         message="上传后先进入待入库验证"
-        description="可以只上传题图，稍后补充文字、题型和答案。需要用于自动组卷时，请到题目详情中补齐判分项并确认入池。" />
+        description="参考答案和判分项均可暂不填写。符合入池条件的题目，上传后仍需在题目详情中单独确认进入组卷池。" />
       <Form form={form} layout="vertical" disabled={saving}>
         <Row gutter={16}>
           <Col xs={24} md={12}><Form.Item name="original_qid" label="题目编号（可留空，系统自动生成）"><Input maxLength={180} /></Form.Item></Col>
           <Col xs={12} md={6}><Form.Item name="question_type" label="题型" rules={[{ required: true }]}>
             <Select options={questionTypes} onChange={(value: string) => {
               setSeparateOptions(false)
+              setConfigureScoring(false)
+              setAnswerItems([newAnswerItem(value)])
               if (value === 'choice') form.setFieldValue('options', ['', '', '', ''])
             }} /></Form.Item></Col>
           <Col xs={12} md={6}><Form.Item name="difficulty" label="难度" rules={[{ required: true }]}>
@@ -213,6 +233,29 @@ export function SingleQuestionUpload() {
           </Form.Item>}
         </Form.List>}
         <Form.Item name="reference_answer_raw" label="参考答案（可留空）"><MathTextEditor rows={3} maxLength={5000} /></Form.Item>
+        {referenceAnswer?.trim() && questionType !== 'unknown' && <Checkbox checked={configureScoring} onChange={event => {
+          setConfigureScoring(event.target.checked)
+          if (event.target.checked && answerItems.length === 1 && !answerItems[0].answer.trim()) {
+            setAnswerItems([answerItemFromReference(questionType, referenceAnswer)])
+          }
+        }}>设置判分项（可选；确认入池前完成）</Checkbox>}
+        {referenceAnswer?.trim() && questionType !== 'unknown' && configureScoring && <>
+          <Divider orientation="left">判分项设置</Divider>
+          <Typography.Paragraph type="secondary">已从参考答案预填标准答案。多空题可按小题号、空号分别调整；上传后仍需单独确认入池。</Typography.Paragraph>
+          {answerItems.length === 1 && <Button style={{ marginBottom: 16 }} onClick={() => {
+            const copied = answerItemFromReference(questionType, referenceAnswer)
+            if (!copied.answer) {
+              message.info('参考答案不是单个选项或判断结果，请在下方选择标准答案')
+              return
+            }
+            setAnswerItems([{ ...answerItems[0], answer: copied.answer,
+              answer_match_type: copied.answer_match_type, accepted_answers: [] }])
+          }}>用当前参考答案更新标准答案</Button>}
+          <QuestionAnswerItemsEditor questionType={questionType} items={answerItems} onChange={setAnswerItems}
+            optionLabels={separateOptions && Array.isArray(options)
+              ? 'ABCDEFGH'.slice(0, options.length).split('')
+              : choiceLabelsInStem(questionText || '')} />
+        </>}
         <Form.Item name="solution" label="解析（可留空）"><MathTextEditor rows={3} maxLength={10000} /></Form.Item>
         <Form.Item name="is_required" label="是否必做"><Select options={[{ value: false, label: '否' }, { value: true, label: '是' }]} /></Form.Item>
       </Form>

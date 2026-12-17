@@ -26,6 +26,34 @@ export function newAnswerItem(questionType: string, subquestionNo = 1, blankNo =
   }
 }
 
+export function answerItemFromReference(questionType: string, reference: string, finalAnswerOnly = false): QuestionAnswerItemInput {
+  const item = newAnswerItem(questionType, 1, 1, finalAnswerOnly)
+  const raw = reference.trim()
+  const formula = raw.match(/^\\\(([\s\S]+)\\\)$/) || raw.match(/^\$([^$]+)\$$/)
+  if (questionType === 'choice') {
+    item.answer = /^[A-H]$/i.test(raw) ? raw.toUpperCase() : ''
+  } else if (questionType === 'true_false') {
+    item.answer = ['正确', '错误'].includes(raw) ? raw : ''
+  } else if (formula) {
+    item.answer = formula[1].trim()
+    item.answer_match_type = questionType === 'fill_blank' ? 'latex_exact' : item.answer_match_type
+  } else {
+    item.answer = raw.length <= 2000 ? raw : ''
+    if (questionType === 'fill_blank' && /^-?(?:\d+\.?\d*|\.\d+)$/.test(raw)) {
+      item.answer_match_type = 'numeric'
+    }
+  }
+  return item
+}
+
+export function choiceLabelsInStem(text: string): string[] {
+  const labels = Array.from(text.normalize('NFKC').matchAll(
+    /(?:^|[\s;。])\(?\s*([A-H])\s*(?:\)|[.、:])/gm,
+  ), match => match[1])
+  const unique = Array.from(new Set(labels)).sort()
+  return unique.includes('A') && unique.includes('B') ? unique : 'ABCDEFGH'.split('')
+}
+
 export function initialAnswerItems(question: QuestionDetail): QuestionAnswerItemInput[] {
   const stored = question.correct_answer
   const rawItems = stored && typeof stored === 'object' && 'kind' in stored &&
@@ -109,7 +137,7 @@ export function QuestionAnswerItemsEditor({
                 placeholder={item.answer_match_type === 'numeric' ? '例如：-2.5' : '输入标准答案或参考解答'}
                 onChange={event => update(index, { answer: event.target.value })} />}
       </Form.Item>
-      {!isManual && <Form.Item label="其他可接受答案" extra="每行一个；不会增加空格数量">
+      {!isManual && <Form.Item label="其他可接受答案（可留空）" extra="每行一个；不会增加空格数量">
         <Input.TextArea rows={2} value={item.accepted_answers.join('\n')}
           onChange={event => update(index, { accepted_answers: event.target.value.split('\n') })} />
       </Form.Item>}

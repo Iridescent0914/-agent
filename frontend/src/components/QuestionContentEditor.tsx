@@ -6,7 +6,7 @@ import { apiDelete, apiGet, apiPostForm, apiPut } from '../api/client'
 import type { AssetInfo, QuestionAnswerItemInput, QuestionCatalogChapter, QuestionDetail, QuestionUpdateRequest } from '../types'
 import type { KnowledgePoint } from '../types/profile'
 import { MathTextEditor } from './MathTextEditor'
-import { QuestionAnswerItemsEditor, initialAnswerItems, newAnswerItem, normalizedAnswerItems } from './QuestionAnswerItemsEditor'
+import { QuestionAnswerItemsEditor, answerItemFromReference, choiceLabelsInStem, initialAnswerItems, newAnswerItem, normalizedAnswerItems } from './QuestionAnswerItemsEditor'
 import { useTeachingAccess } from './TeachingAccess'
 
 interface EditValues extends Omit<QuestionUpdateRequest, 'expected_review_revision' | 'answer_items' | 'answer_items_draft'> {
@@ -62,34 +62,6 @@ function editableOptions(options: unknown): string[] {
 function hasSeparateOptions(options: unknown): boolean {
   if (Array.isArray(options)) return options.length > 0
   return Boolean(options && typeof options === 'object' && Object.keys(options).length > 0)
-}
-
-function choiceLabelsInStem(text: string): string[] {
-  const labels = Array.from(text.normalize('NFKC').matchAll(
-    /(?:^|[\s;。])\(?\s*([A-H])\s*(?:\)|[.、:])/gm,
-  ), match => match[1])
-  const unique = Array.from(new Set(labels)).sort()
-  return unique.includes('A') && unique.includes('B') ? unique : 'ABCDEFGH'.split('')
-}
-
-function answerItemFromReference(questionType: string, reference: string, finalAnswerOnly = false): QuestionAnswerItemInput {
-  const item = newAnswerItem(questionType, 1, 1, finalAnswerOnly)
-  const raw = reference.trim()
-  const formula = raw.match(/^\\\(([\s\S]+)\\\)$/) || raw.match(/^\$([^$]+)\$$/)
-  if (questionType === 'choice') {
-    item.answer = /^[A-H]$/i.test(raw) ? raw.toUpperCase() : ''
-  } else if (questionType === 'true_false') {
-    item.answer = ['正确', '错误'].includes(raw) ? raw : ''
-  } else if (formula) {
-    item.answer = formula[1].trim()
-    item.answer_match_type = questionType === 'fill_blank' ? 'latex_exact' : item.answer_match_type
-  } else {
-    item.answer = raw.length <= 2000 ? raw : ''
-    if (questionType === 'fill_blank' && /^-?(?:\d+\.?\d*|\.\d+)$/.test(raw)) {
-      item.answer_match_type = 'numeric'
-    }
-  }
-  return item
 }
 
 function existingFile(asset: AssetInfo): UploadFile {

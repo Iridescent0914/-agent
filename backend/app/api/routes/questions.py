@@ -291,6 +291,19 @@ def create_question(request: QuestionCreateRequest, db: Session = Depends(get_db
             raise HTTPException(status_code=422, detail='请填写题干或上传至少一张题图')
         if not question_text.startswith(PHOTO_ONLY_QUESTION_TEXT):
             question_text = _question_text_with_assets(PHOTO_ONLY_QUESTION_TEXT, assets)
+    try:
+        if request.answer_items:
+            answer, answer_rules = prepare_review_draft(
+                request.question_type, request.answer_items,
+            )
+        elif request.answer_items_draft:
+            answer, answer_rules = prepare_incomplete_review_draft(
+                request.question_type, request.answer_items_draft,
+            )
+        else:
+            answer, answer_rules = None, {}
+    except QuestionReviewValidation as exc:
+        raise _review_error(exc) from exc
     now = datetime.now(timezone.utc)
     question = Question(
         original_qid=original_qid, schema_version='teacher-question-v1',
@@ -299,9 +312,10 @@ def create_question(request: QuestionCreateRequest, db: Session = Depends(get_db
         question_type=request.question_type, difficulty=request.difficulty,
         main_knowledge_point_id=knowledge_point.id,
         exam_point_id=None if selected_exam_point.is_default else selected_exam_point.id,
-        question_text=question_text, options=request.options, correct_answer=None,
-        reference_answer_raw=request.reference_answer_raw, answer_match_type=None,
-        answer_normalization_rule={}, solution=request.solution,
+        question_text=question_text, options=request.options, correct_answer=answer,
+        reference_answer_raw=request.reference_answer_raw,
+        answer_match_type='group' if answer else None,
+        answer_normalization_rule=answer_rules, solution=request.solution,
         wrong_analysis=request.wrong_analysis, estimated_score_rate=request.estimated_score_rate,
         core_literacy=core_literacy, is_required=request.is_required,
         has_image=bool(assets),
@@ -311,7 +325,9 @@ def create_question(request: QuestionCreateRequest, db: Session = Depends(get_db
         import_status='teacher_created',
         import_issues=([
             *(['missing_question_text'] if not has_text else []),
-            'answer_items_not_structured' if request.reference_answer_raw else 'missing_reference_answer',
+            *(['answer_units_need_review'] if request.answer_items_draft else []),
+            *(['missing_reference_answer'] if not request.reference_answer_raw else []),
+            *(['answer_items_not_structured'] if request.reference_answer_raw and not answer else []),
         ]),
         content_fingerprint=content_fingerprint(question_text, request.options, assets),
         exact_fingerprint_v2=fingerprint(catalog_content_key(

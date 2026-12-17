@@ -80,6 +80,8 @@ class QuestionCreateRequest(BaseModel):
     question_text: str = Field(default='', max_length=10000)
     options: list[str] | None = Field(default=None, min_length=2, max_length=8)
     reference_answer_raw: str = Field(default='', max_length=5000)
+    answer_items: list[QuestionAnswerItemInput] | None = Field(default=None, min_length=1, max_length=50)
+    answer_items_draft: list[QuestionAnswerItemDraftInput] | None = Field(default=None, min_length=1, max_length=50)
     main_knowledge_point_code: str = Field(min_length=1, max_length=160)
     exam_point_id: uuid.UUID | None = None
     solution: str | None = Field(default=None, max_length=10000)
@@ -110,6 +112,10 @@ class QuestionCreateRequest(BaseModel):
     def validate_content(self):
         if not self.question_text and not self.assets:
             raise ValueError('请填写题干或上传至少一张题图')
+        if self.answer_items and self.answer_items_draft:
+            raise ValueError('完整判分项与未完成判分项草稿不能同时提交')
+        if not self.reference_answer_raw and self.answer_items:
+            raise ValueError('填写判分项前请先填写参考答案')
         if self.question_type == 'choice' and self.options is not None:
             self.options = [option.strip() for option in self.options]
             if any(not option for option in self.options) or len(set(self.options)) != len(self.options):
