@@ -75,10 +75,10 @@ async function workspace(page: Page, options: { restore?: boolean; pollFailure?:
     }
     if (path === '/paper-instances/paper-8/submission') return route.fulfill({ json: submission() })
     if (path === '/paper-instances/paper-8/accuracy-comparison') return route.fulfill({ status: 503, json: { message: '离线测试' } })
-    if (path === `/internal/stage6/assignments/${assignmentId}/grading/runs/${runId}`) {
+    if (path === `/internal/stage6/assignments/${assignmentId}/grading/progress`) {
       reads++
       if (options.pollFailure) return route.fulfill({ status: 503, json: { message: '暂不可用' } })
-      return route.fulfill({ json: run() })
+      return route.fulfill({ json: { ...run(), has_runs: started } })
     }
     unexpected.push(path)
     return route.fulfill({ status: 500, json: { message: '未配置的离线请求' } })
@@ -139,7 +139,8 @@ test('final exceptions contain only affected students, coordinates and handling 
   await expect(page.getByText('需要人工处理', { exact: true })).toBeVisible()
   await expect(page.getByText('S9 · 学生9', { exact: true })).toBeVisible()
   await expect(page.getByText('第 2 页 · 第 4 题（2）第 1 空：涂改答案无法辨认', { exact: true })).toBeVisible()
-  await expect(page.getByRole('link', { name: '人工判对／错', exact: true })).toHaveAttribute('href', '/paper-instances/paper-8/grading')
+  await expect(page.locator('a[href="/paper-instances/paper-8/grading"]')).toHaveText('人工判对／错')
+  await expect(page.locator('a[href="/paper-instances/paper-9/grading"]')).toHaveText('人工判对／错')
   await expect(page.getByText('缺答题页 2，请补齐对应照片后继续。', { exact: true })).toBeVisible()
   await expect(page.getByText('S1 · 学生1', { exact: true })).toHaveCount(0)
   await expect(page.locator('table')).toHaveCount(0)
@@ -252,7 +253,7 @@ test('legacy batches with all grades saved show completion without restarting gr
   await expect(page.getByText('本轮处理完成，无需人工处理。完整成绩可返回本批学生列表查看。', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '继续批改未完成作业', exact: true })).toHaveCount(0)
   expect(state.counts().writes).toBe(0)
-  expect(state.counts().reads).toBe(0)
+  expect(state.counts().reads).toBeGreaterThan(0)
   expect(state.unexpected).toEqual([])
 })
 

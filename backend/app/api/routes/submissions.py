@@ -13,13 +13,13 @@ from app.services.paper_accuracy import paper_accuracy_comparison
 from app.schemas.submissions import (
     AttemptReviewRequest, AttemptRevisionOut, GradingQueueOut,
     AssignmentGradingQueueOut, GradingAssignmentQueueOut,
-    ManualSubmissionRequest, SubmissionDetailOut, SubmissionRegradeRequest,
+    ManualSubmissionRequest, SubmissionDetailOut, SubmissionRegradeRequest, ItemVerdictRequest,
 )
 from app.services.submission_workflow import (
     GradingConflict, GradingValidation, create_manual_submission, grading_queue,
     grading_assignment_queue,
     regrade_submission, review_attempt, revision_history, submission_by_id,
-    submission_view,
+    submission_view, review_paper_item,
 )
 
 
@@ -132,4 +132,12 @@ def get_revisions(attempt_id: UUID, db: Session = Depends(get_db)):
     try:
         return revision_history(db, attempt_id)
     except LookupError as exc:
+        raise _error(exc) from exc
+
+
+@router.post("/paper-instances/{paper_id}/items/{item_id}/verdict", response_model=SubmissionDetailOut)
+def item_verdict(paper_id: UUID, item_id: UUID, request: ItemVerdictRequest, db: Session = Depends(get_db)):
+    try:
+        return review_paper_item(db, paper_id, item_id, request)
+    except (LookupError, ValueError, RuntimeError) as exc:
         raise _error(exc) from exc

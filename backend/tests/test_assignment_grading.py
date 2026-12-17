@@ -278,12 +278,12 @@ def test_teacher_changes_while_text_pending_are_preserved(real_context):
         action="confirm", is_correct=False, actor="fixture-teacher", reason="人工核对为错误"))
     db.commit(); tick(real_context)
     result = read(real_context, run_id)
-    # The teacher resolved the grade, so the progress view no longer asks for
-    # manual handling. Keep the automatic worker's stop reason in its audit.
+    # A manual verdict protects this question without stopping the paper.
     assert result["jobs"][0]["status"] == "completed"
     assert result["jobs"][0]["error_code"] is None
     job = db.scalar(select(AssignmentGradingJob).where(AssignmentGradingJob.run_id == run_id))
-    assert job.error_code == "GRADES_CHANGED"
+    assert job.status == "completed" and job.error_code is None
+    assert any(event["action"] == "preserve_manual_verdicts" for event in job.action_history)
     db.refresh(attempt)
     assert attempt.grade_status == "teacher_confirmed" and attempt.is_correct is False
 
@@ -950,7 +950,7 @@ def test_partial_grading_preserves_successful_pages_even_while_classmates_run(re
     for slot, reason in zip(bad.request_payload["slots"][:3], ("字迹无法辨认", "涂改答案无法辨认", "作答区域未拍全"), strict=True):
         assert f"第 3 题（{slot['subquestion_no']}）第 1 空：{reason}" in page["error_message"]
     assert job["submission_id"] is not None, job
-    assert not page["can_retry"]
+    assert page["can_retry"]
     tick(context)
     for task_id, revision, result in good_before:
         db.refresh(db.get(VisionPageTask, task_id))

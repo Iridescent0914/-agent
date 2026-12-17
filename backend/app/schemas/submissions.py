@@ -102,6 +102,8 @@ class SubmissionCounts(BaseModel):
 
 
 class SubmissionDetailOut(BaseModel):
+    grading_workflow: dict[str, Any] | None = None
+    can_manual_grade: bool = False
     answer_transcription: dict[str, Any] | None = None
     submission_id: UUID | None
     paper_instance_id: UUID
@@ -161,6 +163,13 @@ class AttemptReviewRequest(BaseModel):
         elif self.corrected_response_status is not None or self.corrected_answer is not None:
             raise ValueError("只有 correct 操作可以修改学生答案")
         return self
+
+
+class ItemVerdictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    operation_id: UUID
+    expected_attempt_revision: int | None = Field(default=None, ge=1, strict=True)
+    is_correct: bool = Field(strict=True)
 
 
 class SubmissionRegradeRequest(BaseModel):

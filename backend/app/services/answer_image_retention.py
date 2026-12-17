@@ -67,7 +67,10 @@ def retire_collection_images(db, collection, *, current=None):
     protected = set(collection.effective_pages.values())
     for head in db.scalars(select(AnswerTranscription).where(
             AnswerTranscription.collection_id == collection.id, AnswerTranscription.submission_id.is_not(None))):
-        protected.update(str(page["image_id"]) for page in head.evidence.get("pages", []) if page.get("image_id"))
+        from app.services.answer_transcription import submitted_state
+        head = submitted_state(db, head)
+        protected.update(str(page["image_id"]) for page in [*head.evidence.get("pages", []),
+            *head.evidence.get("previous_pages", [])] if page.get("image_id"))
     count = 0
     for image in db.scalars(select(AnswerPageImage).where(AnswerPageImage.collection_id == collection.id,
             AnswerPageImage.purged_at.is_(None))):

@@ -12,6 +12,8 @@ interface UploadSession {
   batch_id?: string
   files: string[]
   external_images_reviewed: boolean
+  expected_count?: number
+  recovered_files?: Array<{ file_index: number; filename: string }>
 }
 
 const fileKey = (file: File) => JSON.stringify([file.name, file.size, file.lastModified])
@@ -58,7 +60,8 @@ export function AssignmentAnswerUploadPage() {
     apiGet<AnswerUploadOverview>(base, controller.signal).then(value => {
       if (controller.signal.aborted) return
       setOverview(value)
-      setBatchId(saved?.batch_id ?? value.batches.find(batch => !paperInstanceId || batch.paper_instance_id === paperInstanceId)?.id)
+      setBatchId(saved?.batch_id ?? value.batches.find(batch => paperInstanceId
+        ? batch.paper_instance_id === paperInstanceId : !batch.paper_instance_id)?.id ?? (!paperInstanceId ? value.batches[0]?.id : undefined))
       if (saved?.batch_id && value.batches.some(b => b.id === saved.batch_id && b.status !== 'uploading')) {
         localStorage.removeItem(storageKey); setSession(null)
       }
@@ -111,6 +114,20 @@ export function AssignmentAnswerUploadPage() {
       let current = session
       const keys = files.map(fileKey)
       let uploadFiles = files
+      if (current?.recovered_files) {
+        if (files.length !== current.expected_count) throw new Error(`请重新选择本批全部 ${current.expected_count} 张原照片`)
+        const remaining = [...files]
+        const ordered: Array<File | undefined> = Array.from({ length: files.length })
+        for (const saved of current.recovered_files) {
+          const matches = remaining.filter(file => file.name === saved.filename)
+          if (matches.length !== 1) throw new Error('无法唯一对应已上传照片，请选择本批全部原照片；同名文件无法恢复时可取消本批后重新上传')
+          ordered[saved.file_index] = matches[0]
+          remaining.splice(remaining.indexOf(matches[0]), 1)
+        }
+        uploadFiles = ordered.map(file => file ?? remaining.shift()!)
+        current = { ...current, files: uploadFiles.map(fileKey), recovered_files: undefined }
+        remember(current)
+      }
       if (current) {
         const pool = new Map<string, File[]>()
         for (const file of files) pool.set(fileKey(file), [...(pool.get(fileKey(file)) ?? []), file])
@@ -158,10 +175,10 @@ export function AssignmentAnswerUploadPage() {
     setBusy(true); setError(null)
     try {
       // If create's response was lost, replay its operation ID before cancelling.
-      let targetId = id
+      let targetId = id ?? session?.batch_id
       if (!targetId && session) {
         const restored = await apiPost<AnswerUploadBatch>(base, {
-          operation_id: session.operation_id, expected_count: session.files.length,
+          operation_id: session.operation_id, expected_count: session.expected_count ?? session.files.length,
           external_images_reviewed: session.external_images_reviewed,
         }, abort.current.signal)
         targetId = restored.id
@@ -173,11 +190,14 @@ export function AssignmentAnswerUploadPage() {
     finally { if (!abort.current.signal.aborted) setBusy(false) }
   }
   const act = async (image: AnswerUploadImage, action: 'retry' | 'ignore' | 'use') => {
-    if (!batchId) return
+    const targetBatch = image.batch_id ?? batchId
+    if (!targetBatch) return
     setBusy(true); setError(null)
     try {
-      setBatch(await apiPost<AnswerUploadBatch>(`${base}/${batchId}/images/${image.id}/${action}`,
-        { expected_revision_no: image.revision_no }, abort.current.signal))
+      const updated = await apiPost<AnswerUploadBatch>(`${base}/${targetBatch}/images/${image.id}/${action}`,
+        { expected_revision_no: image.revision_no }, abort.current.signal)
+      if (targetBatch === batchId) setBatch(updated)
+      setRefreshVersion(value => value + 1)
       notifyGradingProgress(assignmentId!)
       setOverview(await apiGet<AnswerUploadOverview>(base, abort.current.signal))
     } catch (value) { if (!abort.current.signal.aborted) setError((value as Error).message) }
@@ -224,7 +244,16 @@ export function AssignmentAnswerUploadPage() {
         {realProvider && <Checkbox checked={externalReviewed} disabled={busy || !!session} onChange={event => setExternalReviewed(event.target.checked)}>
           已核对照片并遮挡姓名、学号等个人信息，保留试卷短码及页码；照片将发送至百炼识别
         </Checkbox>}
-        {session && <Alert type="info" message={`有一批 ${session.files.length} 张照片的上传尚未完成，可重新选择原照片继续。`}
+        {overview?.unfinished_uploads?.filter(upload => upload.id !== session?.batch_id).map(upload => <Alert key={upload.id} type="warning" showIcon
+          message={`有未完成上传：已上传 ${upload.uploaded_count} / ${upload.expected_count} 张`}
+          description={<Space direction="vertical"><Typography.Text>可选择本批全部原照片继续，或取消此批上传以解除对后续处理的等待。</Typography.Text>
+          <Space wrap><Button disabled={busy} onClick={() => {
+            remember({ operation_id: upload.operation_id, batch_id: upload.id, files: [], expected_count: upload.expected_count,
+              recovered_files: upload.uploaded_files, external_images_reviewed: upload.external_images_reviewed })
+            setBatchId(upload.id); setFiles([]); setExternalReviewed(upload.external_images_reviewed)
+            if (input.current) input.current.value = ''
+          }}>继续此批上传</Button><Button disabled={busy} onClick={() => cancel(upload.id)}>取消此批上传</Button></Space></Space>} />)}
+        {session && <Alert type="info" message={`有一批 ${session.expected_count ?? session.files.length} 张照片的上传尚未完成，可重新选择原照片继续。`}
           action={<Button disabled={busy} onClick={() => cancel()}>取消未完成上传</Button>} />}
         {busy && files.length > 0 && <Progress percent={Math.round(progress / files.length * 100)} format={() => `已上传 ${progress} / ${files.length}`} />}
         <Space wrap>

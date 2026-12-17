@@ -15,6 +15,7 @@ interface ExtractionPage {
 }
 interface GradingJob {
   id: string
+  run_id?: string | null
   paper_instance_id?: string
   status: string
   student_code: string
@@ -29,6 +30,8 @@ interface GradingJob {
 }
 interface GradingRun {
   id: string
+  has_runs?: boolean
+  photo_issues?: AnswerUploadImage[]
   status: string
   workflow_status?: string
   retrying_count?: number
@@ -56,6 +59,7 @@ export function AssignmentBatchGradingPanel({ assignmentId, batch, students, stu
 }) {
   const base = `/internal/stage6/assignments/${assignmentId}/grading`
   const runId = batch?.grading_run_id
+  const paperId = studentScoped ? students[0]?.paper_instance_id : undefined
   const [run, setRun] = useState<GradingRun | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [actionBusy, setActionBusy] = useState(false)
@@ -72,18 +76,18 @@ export function AssignmentBatchGradingPanel({ assignmentId, batch, students, stu
   }, [])
 
   useEffect(() => {
-    setRun(value => value?.id === runId ? value : null); setError(null)
+    setError(null)
     // Abort old reads during a mutation, then restart even if the previous
     // run had stopped polling in a terminal state.
-    if (!runId || busy || actionBusy) return
+    if (!batch || busy || actionBusy || studentScoped && !paperId) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     let failures = 0
     const poll = async () => {
       try {
-        const value = await apiGet<GradingRun>(`${base}/runs/${runId}`, controller.signal)
+        const value = await apiGet<GradingRun>(`${base}/progress${paperId ? `?paper_instance_id=${paperId}` : ''}`, controller.signal)
         if (controller.signal.aborted) return
-        setRun(value); setError(null); failures = 0
+        setRun(value.has_runs === false ? null : value); setError(null); failures = 0
         if (active(value.status)) settled.current = undefined
         else {
           const signature = JSON.stringify([value.id, value.status, value.completed_count,
@@ -102,29 +106,31 @@ export function AssignmentBatchGradingPanel({ assignmentId, batch, students, stu
     }
     void poll()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [base, runId, refreshKey, refresh, busy, actionBusy])
+  }, [base, batch?.id, runId, paperId, studentScoped, refreshKey, refresh, busy, actionBusy])
 
   const retryPage = async (job: GradingJob, page: ExtractionPage) => {
     if (!run || actionBusy || !page.task_id || page.task_revision_no == null) return
-    const key = `${run.id}:${job.id}:${page.page_no}`
+    const targetRun = job.run_id ?? runId
+    if (!targetRun) return
+    const key = `${targetRun}:${job.id}:${page.page_no}`
     const previous = operations.current.get(key)
     const request = previous?.expected_task_id === page.task_id && previous.expected_task_revision_no === page.task_revision_no ? previous : {
       operation_id: crypto.randomUUID(), expected_task_id: page.task_id, expected_task_revision_no: page.task_revision_no,
     }
     operations.current.set(key, request); setActionBusy(true)
     try {
-      const value = await apiPost<GradingRun>(`${base}/runs/${run.id}/jobs/${job.id}/pages/${page.page_no}/retry-extraction`, request, lifecycle.current.signal)
-      if (!lifecycle.current.signal.aborted) { operations.current.delete(key); settled.current = undefined; setRun(value); setRefresh(value => value + 1) }
+      await apiPost<GradingRun>(`${base}/runs/${targetRun}/jobs/${job.id}/pages/${page.page_no}/retry-extraction`, request, lifecycle.current.signal)
+      if (!lifecycle.current.signal.aborted) { operations.current.delete(key); settled.current = undefined; setRefresh(value => value + 1) }
     } catch (reason) {
       if (!lifecycle.current.signal.aborted) { setError((reason as Error).message); setRefresh(value => value + 1) }
     } finally { if (!lifecycle.current.signal.aborted) setActionBusy(false) }
   }
 
   const matching = batch?.status === 'queued' || batch?.status === 'running'
-  const grading = !!batch?.auto_resume_pending || !!runId && (!run || active(run.status))
+  const grading = !!batch?.auto_resume_pending || !!run && active(run.status) || !!runId && !run
   const final = !!batch && batch.status !== 'uploading' && !matching && !grading
   useEffect(() => { onRunningChange(matching || grading) }, [matching, grading, onRunningChange])
-  const photos = final ? batch.images.filter(image => ['failed', 'needs_attention'].includes(image.status)) : []
+  const photos = final ? run?.photo_issues ?? batch.images.filter(image => ['failed', 'needs_attention'].includes(image.status)) : []
   const jobs = final ? run?.jobs.filter(job => ['failed', 'needs_attention', 'cancelled'].includes(job.status)) ?? [] : []
   const missing = final ? students.filter(student => !student.collected && !student.submission_id && !run?.jobs.some(job => job.paper_instance_id === student.paper_instance_id)) : []
   const total = students.length || run?.total_count || 0
@@ -133,7 +139,7 @@ export function AssignmentBatchGradingPanel({ assignmentId, batch, students, stu
   const legacyReviews = final && !runId ? students.filter(student => student.grading_status === 'needs_review') : []
   const saved = students.filter(student => !!student.submission_id).length
   const completed = students.filter(student => student.grading_status === 'completed').length
-  const legacy = final && !runId && batch.status !== 'cancelled'
+  const legacy = final && !runId && !run && batch.status !== 'cancelled'
   const legacyComplete = legacy && total > 0 && completed === total
   const legacyPending = legacy && unsubmitted.length > 0
   const matchingPercent = batch?.uploaded_count ? Math.round((batch.uploaded_count - batch.pending_count) / batch.uploaded_count * 100) : 0
@@ -162,7 +168,7 @@ export function AssignmentBatchGradingPanel({ assignmentId, batch, students, stu
           {matching && <Typography.Text type="secondary"> · 正在匹配，结束后确认缺页情况</Typography.Text>}
         </section>
         {(matching || grading) && <Typography.Text type="secondary">正在后台处理并自动重试，进度会自动更新。可离开页面，稍后回来查看结果。</Typography.Text>}
-        {final && (run?.status === 'completed' || legacyComplete) && !photos.length && !jobs.length && !missing.length && <Typography.Text type="success">本轮处理完成，无需人工处理。完整成绩可返回本批学生列表查看。</Typography.Text>}
+        {final && (run?.status === 'completed' && !unsubmitted.length || legacyComplete) && !photos.length && !jobs.length && !missing.length && <Typography.Text type="success">本轮处理完成，无需人工处理。完整成绩可返回本批学生列表查看。</Typography.Text>}
         {legacy && !legacyComplete && <Alert type="warning" showIcon
           message={legacyPending ? `照片已匹配，但仍有 ${unsubmitted.length} 份作业尚未批改` : legacyReviews.length ? '已有成绩中仍有题目需要人工判分' : '照片已匹配，尚未确认批改结果'}
           description={legacyPending ? '这是未关联自动批改任务的上传批次。继续后会复用已有照片进行识别和自动批改，保留已有成绩，无需重新上传。'
@@ -197,14 +203,15 @@ export function AssignmentBatchGradingPanel({ assignmentId, batch, students, stu
             <Typography.Text>{issue.page_no ? `第 ${issue.page_no} 页 · ` : ''}第 {issue.order_no} 题{issue.subquestion_no ? `（${issue.subquestion_no}）第 ${issue.blank_no} 空` : ''}：{issue.message}</Typography.Text>
             <div><Typography.Text type="secondary">{issue.advice}</Typography.Text></div>
           </div>) : <Typography.Text>{job.error_message || '本份作业未能自动处理完成，请检查答题卡或联系维护人员。'}</Typography.Text>}
-          {!job.submission_id && job.pages?.filter(page => ['failed', 'missing'].includes(page.status)).map(page => <Space key={page.page_no} wrap>
+          {job.pages?.filter(page => ['failed', 'missing'].includes(page.status)).map(page => <Space key={page.page_no} wrap>
             <Typography.Text>答题页 {page.page_no}：{page.error_message || '缺少有效照片'}</Typography.Text>
             {page.can_retry && <Button size="small" disabled={actionBusy} aria-label={`重新提取 ${job.student_code} 第 ${page.page_no} 页`} onClick={() => retryPage(job, page)}>重新提取本页</Button>}
           </Space>)}
-          {job.submission_id ? <Link to={job.grading_url}>人工判对／错</Link> : <>
+          <Link to={job.grading_url}>人工判对／错</Link>
+          {!job.submission_id || job.pages?.some(page => ['failed', 'missing'].includes(page.status)) ? <>
             <Typography.Text type="secondary">请按上述原因补齐清晰答题页，或调整识别服务配置后处理本页。</Typography.Text>
             <Link to={job.recognition_url}>查看或补传答题卡</Link>
-          </>}
+          </> : null}
         </Space>} />)}
         {missing.map(student => <Alert key={student.paper_instance_id} type="warning" showIcon message={`${student.student_code} · ${student.student_name}`} description={
           student.artifacts.length ? student.artifacts.filter(artifact => artifact.missing_page_nos.length).map(artifact => <div key={artifact.artifact_id}>

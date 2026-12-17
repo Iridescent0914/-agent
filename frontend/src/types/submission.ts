@@ -51,7 +51,10 @@ export interface SubmissionPaperItem {
 }
 
 export interface SubmissionDetail {
-  answer_transcription?: { id: string; revision_no: number; pages: Array<{ page_no: number; image_url: string | null; provider: string; model: string }> } | null
+  can_manual_grade?: boolean
+  grading_workflow?: { status: string; processing_item_ids: string[]; photos?: Array<{ page_no: number; image_url: string }>;
+    error_code?: string | null; error_message?: string | null } | null
+  answer_transcription?: { id: string; revision_no: number; pages: Array<{ page_no: number; image_id?: string | null; historical?: boolean; image_url: string | null; provider: string; model: string }> } | null
   submission_id: string | null
   paper_instance_id: string
   assignment_id: string

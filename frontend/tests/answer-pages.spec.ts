@@ -7,7 +7,7 @@ const artifactCode = 'A123456789ABCDEF'
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHZkAAAAASUVORK5CYII=', 'base64')
 const prefix = `/api/v1/internal/stage6/paper-instances/${paperId}/answer-card-artifacts`
 
-async function mockWorkspace(page: Page, { failSecond = false, archived = false, submitted = false, noArtifacts = false, vision = false, realVision = false, usageUnknown = false, visionMisconfigured = false, transcription = false, queuedVision = false, pollingFailure = false } = {}) {
+async function mockWorkspace(page: Page, { failSecond = false, archived = false, submitted = false, repairable = false, noArtifacts = false, vision = false, realVision = false, usageUnknown = false, visionMisconfigured = false, transcription = false, queuedVision = false, pollingFailure = false } = {}) {
   const images: Array<{ id: string; available: boolean; image_url: string | null }> = []
   const history: Array<{ revision_no: number; page_no: number; action: string; before_image_id: string | null; after_image_id: string | null; reviewer: string; reason: string }> = []
   const selected: Record<number, string | null> = {}
@@ -47,7 +47,7 @@ async function mockWorkspace(page: Page, { failSecond = false, archived = false,
     status: selected[1] && selected[2] ? 'collected' : 'collecting',
     missing_page_nos: [1, 2].filter(n => !selected[n]), collection_ready: Boolean(selected[1] && selected[2]),
     is_active: !archived, recognition_status: 'not_started', can_submit: false,
-    is_writable: !archived && !submitted, submission_id: submitted ? 'saved-grade' : null,
+    is_writable: !archived && (!submitted || repairable), repairable_page_nos: repairable ? [2] : [], submission_id: submitted ? 'saved-grade' : null,
     effective_input_sha256: String(revision),
     pages: [1, 2].map(n => ({ page_no: n, effective_image_id: selected[n] ?? null, status: selected[n] ? 'uploaded' : 'missing' })),
     images, history: [...history].reverse(),
@@ -469,5 +469,17 @@ test('saved grades lock every photo editing control', async ({ page }) => {
   await expect(page.getByText('该作业已有成绩，答题卡已锁定', { exact: true })).toBeVisible()
   await expect(page.getByLabel('选择多页照片', { exact: true })).toBeDisabled()
   expect(mock.uploads()).toBe(0)
+  expect(mock.unexpected).toEqual([])
+})
+
+test('partial grades permit retaking only the unresolved page', async ({ page }) => {
+  const mock = await mockWorkspace(page, { submitted: true, repairable: true })
+  await page.goto(`/paper-instances/${paperId}/recognize?artifact_id=${artifactId}`)
+  await expect(page.getByText('仅答题页 2 可补传或重新提取', { exact: true })).toBeVisible()
+  await page.getByLabel('选择多页照片', { exact: true }).setInputFiles({ name: 'page2.png', mimeType: 'image/png', buffer: png })
+  await expect(page.locator('.ant-select[aria-label="照片 page2.png 的答题页编号"]')).toContainText('答题页 2')
+  await page.getByRole('button', { name: '上传所选照片（1 张）', exact: true }).click()
+  await expect(page.getByText('照片已更新，已启动过的批改将在照片异常解除后自动继续，可返回整班批改查看进度。', { exact: true })).toBeVisible()
+  expect(mock.uploads()).toBe(1)
   expect(mock.unexpected).toEqual([])
 })

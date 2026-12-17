@@ -245,6 +245,7 @@ def submission_view(db: Session, paper_id: UUID, *, replayed: bool = False,
             grading_answer, grading_rule, answer_source = _grading_reference(item, attempt)
         answer_key_update_available = bool(
             attempt is not None
+            and not attempt.grading_details.get("answer_not_extracted")
             and question is not None
             and question.archived_at is None
             and question.grading_readiness == "machine_ready"
@@ -280,7 +281,12 @@ def submission_view(db: Session, paper_id: UUID, *, replayed: bool = False,
         ))
     values = list(attempts.values())
     from app.services.answer_transcription import submission_provenance
+    from app.services.assignment_grading import paper_workflow_status
+    workflow = paper_workflow_status(db, paper.id)
     return SubmissionDetailOut(
+        grading_workflow=workflow,
+        can_manual_grade=paper_is_active and student.archived_at is None
+            and (submission is not None or workflow["status"] not in {"queued", "extracting", "equivalence"}),
         submission_id=submission.id if submission else None,
         paper_instance_id=paper.id, assignment_id=assignment.id,
         assignment_title=assignment.title, instance_code=paper.instance_code,
@@ -454,7 +460,7 @@ def _create_graded_submission(db, paper_id, request, *, transcription=None, unre
 
 
 def review_attempt(db: Session, attempt_id: UUID,
-                   request: AttemptReviewRequest) -> SubmissionDetailOut:
+                   request: AttemptReviewRequest, *, operation_id=None) -> SubmissionDetailOut:
     initial = db.get(Attempt, attempt_id)
     if initial is None:
         raise LookupError("attempt not found")
@@ -517,12 +523,74 @@ def review_attempt(db: Session, attempt_id: UUID,
     attempt.reviewed_at = datetime.now(timezone.utc)
     db.add(AttemptRevision(
         attempt_id=attempt.id, revision_no=attempt.revision_no,
-        before_state=before, after_state=_attempt_state(attempt),
+        before_state=before, after_state={**_attempt_state(attempt),
+            **({"manual_verdict_operation_id": str(operation_id)} if operation_id else {})},
         operator_type="teacher", operator_id=request.actor, reason=request.reason,
     ))
     db.flush()
     mastery_stats = refresh_student_profiles(db, attempt.student_id)["mastery"]
     return submission_view(db, submission.paper_instance_id, mastery_stats=mastery_stats)
+
+
+def review_paper_item(db, paper_id, item_id, request):
+    """Explicit teacher verdict, including when OCR could not create any answers."""
+    paper = db.get(PaperInstance, paper_id)
+    if paper is None:
+        raise LookupError("paper instance not found")
+    student = db.scalar(select(Student).where(Student.id == paper.student_id).with_for_update())
+    paper = db.scalar(select(PaperInstance).where(PaperInstance.id == paper_id).with_for_update()
+        .execution_options(populate_existing=True))
+    if student is None or student.archived_at or paper.status != "published" or paper.invalidated_at:
+        raise GradingValidation("学生或试卷已失效，不能人工判分")
+    items = _items(db, paper.id)
+    if item_id not in {item.id for item in items}:
+        raise LookupError("题目不属于当前试卷")
+    receipt = db.scalar(select(AttemptRevision).where(
+        AttemptRevision.after_state["manual_verdict_operation_id"].astext == str(request.operation_id)))
+    if receipt:
+        previous = db.get(Attempt, receipt.attempt_id)
+        if previous.paper_instance_item_id != item_id or receipt.after_state.get("is_correct") != request.is_correct:
+            raise GradingConflict("操作编号已用于另一判分，请刷新")
+        return submission_view(db, paper.id, replayed=True)
+    submission = db.scalar(select(Submission).where(Submission.paper_instance_id == paper.id))
+    if submission is None:
+        from app.services.assignment_grading import paper_workflow_status
+        if paper_workflow_status(db, paper.id)["status"] in {"queued", "extracting", "equivalence"}:
+            raise GradingConflict("识别仍在进行，请等待结果后人工判分")
+        if request.expected_attempt_revision is not None:
+            raise GradingConflict("作答记录已变化，请刷新")
+        current = datetime.now(timezone.utc)
+        submission = Submission(student_id=paper.student_id, paper_instance_id=paper.id, source="manual",
+            idempotency_key=f"manual-verdict-{request.operation_id}",
+            request_fingerprint=hashlib.sha256(str(request.operation_id).encode()).hexdigest(),
+            submitted_at=current, attachments=[{"kind": "teacher_verdict_only"}])
+        db.add(submission); db.flush()
+        for item in items:
+            question = db.get(Question, item.question_id)
+            _, rule, source = _initial_grading_reference(item, question)
+            details = {"reason_code": "manual_verdict_pending", "answer_match_type": rule.get("answer_match_type"),
+                       "answer_not_extracted": True}
+            if source == "question_revision":
+                details = _reference_details(details, question, rule, current, regraded=False)
+            attempt = Attempt(submission_id=submission.id, student_id=paper.student_id,
+                paper_instance_item_id=item.id, question_id=item.question_id, student_answer=None,
+                normalized_answer=None, grading_details=details, grade_status="needs_review", is_correct=None,
+                manual_override=False, revision_no=1, answered_at=current)
+            db.add(attempt); db.flush()
+            db.add(AttemptRevision(attempt_id=attempt.id, revision_no=1, before_state=None,
+                after_state=_attempt_state(attempt), operator_type="system", operator_id="manual-verdict",
+                reason="教师开始人工判分；未提取的答案保持未知，不判留白或错误"))
+        db.flush()
+    attempt = db.scalar(select(Attempt).where(Attempt.submission_id == submission.id,
+        Attempt.paper_instance_item_id == item_id).with_for_update().execution_options(populate_existing=True))
+    if request.expected_attempt_revision is None:
+        if not (attempt.revision_no == 1 and attempt.grading_details.get("answer_not_extracted")):
+            raise GradingConflict("已有识别或判分结果，请刷新后再人工判分")
+    elif attempt.revision_no != request.expected_attempt_revision:
+        raise GradingConflict("判分结果已变化，请刷新")
+    return review_attempt(db, attempt.id, AttemptReviewRequest(action="confirm", expected_revision_no=attempt.revision_no,
+        is_correct=request.is_correct, actor="当前教师", reason=f"教师人工判为{'正确' if request.is_correct else '错误'}"),
+        operation_id=request.operation_id)
 
 
 def record_equivalence_review(db, attempt, item, decisions, request, receipt, *, automatic_run_id=None):
@@ -609,7 +677,8 @@ def regrade_submission(
         question = questions.get(attempt.question_id)
         if item is None or question is None:
             raise GradingValidation("attempt grading ownership is incomplete")
-        if attempt.grade_status == "needs_review" and attempt.grading_details.get("recognition_issues"):
+        if attempt.grading_details.get("answer_not_extracted") or (
+                attempt.grade_status == "needs_review" and attempt.grading_details.get("recognition_issues")):
             continue
         if question.archived_at is not None or question.grading_readiness != "machine_ready":
             continue
