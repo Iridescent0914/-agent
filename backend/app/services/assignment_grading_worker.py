@@ -14,6 +14,10 @@ from app.services.assessment import AssessmentProblem, now
 def process_one(session_factory=SessionLocal):
     if not stage6_runtime_enabled():
         return False
+    # Reconcile committed photo fixes independently of browser polling. Commit
+    # these short locks before claiming a student job from any teacher's queue.
+    with session_factory.begin() as db:
+        resumed = service.resume_ready_photo_jobs(db)
     run_id = None
     with session_factory.begin() as db:
         job = db.scalar(select(AssignmentGradingJob).join(AssignmentGradingRun,
@@ -47,4 +51,4 @@ def process_one(session_factory=SessionLocal):
     if run_id:
         with session_factory.begin() as db:
             service.update_run(db, run_id)
-    return run_id is not None
+    return resumed or run_id is not None

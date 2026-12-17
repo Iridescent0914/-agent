@@ -14,7 +14,7 @@ from app.core.config import get_settings
 from app.models import (
     AnswerCardArtifact, AnswerIdentityCall, AnswerPageCollection, AnswerPageImage,
     AnswerUploadBatch, AnswerUploadImage, Assignment, PaperInstance, Student, Submission,
-    AssignmentGradingRun,
+    AssignmentGradingRun, Attempt,
 )
 from app.schemas.answer_pages import CreatePageCollection, SelectPageImage
 from app.services import answer_pages
@@ -91,8 +91,13 @@ def _event(image, action, **detail):
 
 
 def _summary(batch, images):
+    from app.services.teaching_retry import retrying
     counts = Counter(image.status for image in images)
+    retry_count = sum(retrying(image) for image in images)
     return {"id": str(batch.id), "status": batch.status, "expected_count": batch.expected_count,
+            "workflow_status": "retrying" if retry_count else "processing" if batch.status == "running" else (
+                "queued" if batch.status in {"uploading", "queued"} else batch.status),
+            "retrying_count": retry_count,
             "uploaded_count": len(images), "matched_count": counts["matched"],
             "duplicate_count": counts["duplicate"], "ignored_count": counts["ignored"],
             "attention_count": counts["failed"] + counts["needs_attention"],
@@ -112,8 +117,19 @@ def batch_view(db, assignment_id, batch_id):
     grading_run = db.scalar(select(AssignmentGradingRun).where(
         AssignmentGradingRun.operation_id == batch.operation_id,
         AssignmentGradingRun.assignment_id == assignment_id))
+    if grading_run is None:
+        # Recovery binds a legacy matching batch to an existing authorized run
+        # in its audit. Reading that association never starts grading.
+        grading_run = db.scalar(select(AssignmentGradingRun).where(
+            AssignmentGradingRun.assignment_id == assignment_id,
+            AssignmentGradingRun.action_history.contains([{"upload_batch_id": str(batch.id)}]))
+            .order_by(AssignmentGradingRun.created_at.desc(), AssignmentGradingRun.id.desc()).limit(1))
+    from app.services.assignment_grading import photo_recovery_pending
+    auto_resume_pending = not grading_run and batch.status in {"completed", "needs_attention"} and photo_recovery_pending(
+        db, assignment_id, [i.paper_instance_id for i in rows if i.status == "matched" and i.paper_instance_id])
     return {**_summary(batch, rows), "assignment_id": str(assignment_id),
             "grading_run_id": str(grading_run.id) if grading_run else None,
+            "auto_resume_pending": bool(auto_resume_pending),
             "paper_instance_id": grading_run.action_history[0].get("paper_instance_id") if grading_run and grading_run.action_history else None,
             "images": [{"id": str(i.id), "file_index": i.file_index, "filename": i.filename,
                         "status": i.status, "revision_no": i.revision_no, "attempt_count": i.attempt_count,
@@ -155,6 +171,12 @@ def overview(db, assignment_id):
                PaperInstance.invalidated_at.is_(None), Student.archived_at.is_(None))
         .order_by(Student.student_code, PaperInstance.id)))
     paper_ids = [p.id for p, _ in papers]
+    grades = {paper_id: (submission_id, pending) for paper_id, submission_id, pending in db.execute(
+        select(Submission.paper_instance_id, Submission.id,
+               func.count(Attempt.id).filter(Attempt.grade_status == "needs_review"))
+        .outerjoin(Attempt, Attempt.submission_id == Submission.id)
+        .where(Submission.paper_instance_id.in_(paper_ids))
+        .group_by(Submission.paper_instance_id, Submission.id))} if paper_ids else {}
     artifacts = defaultdict(list)
     if paper_ids:
         for artifact, collection in db.execute(select(AnswerCardArtifact, AnswerPageCollection).outerjoin(
@@ -177,10 +199,13 @@ def overview(db, assignment_id):
                              "total_pages": artifact.total_pages, "uploaded_count": artifact.total_pages - len(missing),
                              "missing_page_nos": missing,
                              "recognition_url": f"/paper-instances/{paper.id}/recognize?artifact_id={artifact.id}"})
+        submission_id, pending = grades.get(paper.id, (None, 0))
         students.append({"paper_instance_id": str(paper.id), "student_code": student.student_code,
                          "student_name": student.display_name, "instance_code": paper.instance_code,
                          "version_no": paper.version_no, "artifacts": variants,
-                         "collected": any(not v["missing_page_nos"] for v in variants)})
+                         "collected": any(not v["missing_page_nos"] for v in variants),
+                         "submission_id": str(submission_id) if submission_id else None,
+                         "grading_status": "needs_review" if pending else "completed" if submission_id else "unsubmitted"})
     run_scopes = {r.operation_id: r.action_history[0].get("paper_instance_id") if r.action_history else None
         for r in db.scalars(select(AssignmentGradingRun).where(AssignmentGradingRun.assignment_id == assignment_id,
             AssignmentGradingRun.operation_id.in_([batch.operation_id for batch in batches])))}
@@ -424,6 +449,8 @@ def finalize_batch(db, batch):
     db.flush()
     from app.services.answer_image_retention import release_upload_images
     release_upload_images(db, batch_id=batch.id)
+    from app.services.assignment_grading import resume_matching_jobs
+    resume_matching_jobs(db, batch)
     return True
 
 
@@ -470,6 +497,8 @@ def image_action(db, assignment_id, batch_id, image_id, action, request):
         batch.status = "running"
         finalize_batch(db, batch)
     db.flush()
+    from app.services.assignment_grading import resume_matching_jobs
+    resume_matching_jobs(db, batch)
     return batch_view(db, assignment_id, batch_id)
 
 

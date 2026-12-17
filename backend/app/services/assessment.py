@@ -102,6 +102,8 @@ def create_task(db: Session, request: CreateAssessmentTask, *, rerun_of=None, re
     ).execution_options(populate_existing=True))
     attempt = db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == item.id).with_for_update().execution_options(populate_existing=True))
     if attempt is not None:
+        if attempt.grading_details.get("recognition_issues") and attempt.grade_status != "teacher_confirmed":
+            raise AssessmentProblem("RECOGNITION_UNRESOLVED", "本题部分答案未提取成功，请直接人工判定对错")
         if request.expected_attempt_revision != attempt.revision_no:
             raise AssessmentProblem("REVISION_CONFLICT", "作答修订号已改变，请重新读取")
         if request.student_answer is not None:

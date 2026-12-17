@@ -137,7 +137,7 @@ def _check_input(report, request):
         _problem("INPUT_STALE", "作答、判分或标答依据已变化，请重新检查整卷")
 
 
-def schedule(db, paper_id, request):
+def schedule(db, paper_id, request, *, automatic_run_id=None):
     report = preview(db, paper_id)
     _check_input(report, request)
     created, reused = 0, 0
@@ -154,6 +154,10 @@ def schedule(db, paper_id, request):
         if not existed:
             task.action_history = [*task.action_history, {"action": "paper_schedule", "at": assessment.now().isoformat(),
                 "reviewer": request.reviewer, "reason": request.reason, "input_sha256": report["input_sha256"]}]
+        if automatic_run_id:
+            if not any(event.get("action") == "automatic_retry_authorized" for event in task.action_history):
+                task.action_history = [*task.action_history, {"action": "automatic_retry_authorized",
+                    "grading_run_id": str(automatic_run_id), "at": assessment.now().isoformat()}]
         created += not existed
         reused += existed
     db.flush()

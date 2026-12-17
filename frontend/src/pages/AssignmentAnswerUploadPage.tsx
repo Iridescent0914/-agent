@@ -1,11 +1,11 @@
-import { Alert, Button, Card, Checkbox, Image, Progress, Select, Space, Table, Tag, Typography } from 'antd'
-import type { ColumnsType } from 'antd/es/table'
+import { Alert, Button, Card, Checkbox, Progress, Space, Typography } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
-import { apiGet, apiPost, apiPostForm, apiUrl } from '../api/client'
-import type { AnswerUploadBatch, AnswerUploadImage, AnswerUploadOverview, AnswerUploadStudent } from '../types/answerUploads'
+import { apiGet, apiPost, apiPostForm } from '../api/client'
+import type { AnswerUploadBatch, AnswerUploadImage, AnswerUploadOverview } from '../types/answerUploads'
 import { AssignmentBatchGradingPanel } from '../components/AssignmentBatchGradingPanel'
 import { privateStorageKey } from '../utils/privateStorage'
+import { notifyGradingProgress, watchGradingProgress } from '../utils/gradingProgress'
 
 interface UploadSession {
   operation_id: string
@@ -14,11 +14,6 @@ interface UploadSession {
   external_images_reviewed: boolean
 }
 
-const labels: Record<string, string> = {
-  uploading: '待上传完成', uploaded: '已上传', queued: '等待识别', running: '正在匹配', identified: '已读取编号',
-  matched: '已归入试卷', completed: '匹配完成', needs_attention: '需要处理', failed: '识别失败',
-  duplicate: '相同照片已合并', ignored: '已忽略', cancelled: '已取消',
-}
 const fileKey = (file: File) => JSON.stringify([file.name, file.size, file.lastModified])
 
 function readSession(key: string): UploadSession | null {
@@ -41,13 +36,18 @@ export function AssignmentAnswerUploadPage() {
   const [session, setSession] = useState<UploadSession | null>(() => readSession(storageKey))
   const [externalReviewed, setExternalReviewed] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [processing, setProcessing] = useState(false)
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [pollError, setPollError] = useState<string | null>(null)
-  const [onlyExceptions, setOnlyExceptions] = useState(false)
   const abort = useRef(new AbortController())
   const input = useRef<HTMLInputElement>(null)
   const [refreshVersion, setRefreshVersion] = useState(0)
+
+  useEffect(() => {
+    if (!assignmentId) return
+    return watchGradingProgress(assignmentId, () => setRefreshVersion(value => value + 1))
+  }, [assignmentId, storageKey])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -66,19 +66,9 @@ export function AssignmentAnswerUploadPage() {
     return () => controller.abort()
   }, [base, storageKey])
 
-  const running = batch?.status === 'queued' || batch?.status === 'running'
   useEffect(() => {
-    setBatch(null); setPollError(null)
-    if (!batchId) return
-    const controller = new AbortController()
-    apiGet<AnswerUploadBatch>(`${base}/${batchId}`, controller.signal)
-      .then(value => { if (!controller.signal.aborted) setBatch(value) })
-      .catch(value => { if (!controller.signal.aborted) setPollError((value as Error).message) })
-    return () => controller.abort()
-  }, [base, batchId, refreshVersion])
-
-  useEffect(() => {
-    if (!batchId || !running) return
+    setBatch(value => value?.id === batchId ? value : null); setPollError(null)
+    if (!batchId || busy) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     let failures = 0
@@ -86,20 +76,20 @@ export function AssignmentAnswerUploadPage() {
       try {
         const value = await apiGet<AnswerUploadBatch>(`${base}/${batchId}`, controller.signal)
         if (controller.signal.aborted) return
-        setBatch(value); setPollError(null); failures = 0
+        setBatch(value)
         const summary = await apiGet<AnswerUploadOverview>(base, controller.signal)
         if (controller.signal.aborted) return
-        setOverview(summary)
-        if (value.status === 'queued' || value.status === 'running') timer = setTimeout(poll, 2000)
-      } catch (value) {
+        setOverview(summary); setPollError(null); failures = 0
+        if (['queued', 'running', 'needs_attention'].includes(value.status) || value.auto_resume_pending) timer = setTimeout(poll, 2000)
+      } catch {
         if (controller.signal.aborted) return
-        if (++failures >= 3) setPollError('进度暂时无法读取，请点击刷新；后台任务会继续处理。')
-        else timer = setTimeout(poll, 2000)
+        if (++failures >= 3) setPollError('\u5339\u914d\u8fdb\u5ea6\u6682\u65f6\u65e0\u6cd5\u8bfb\u53d6\uff0c\u540e\u53f0\u4efb\u52a1\u4f1a\u7ee7\u7eed\u5904\u7406\uff0c\u9875\u9762\u5c06\u81ea\u52a8\u91cd\u65b0\u8fde\u63a5\u3002')
+        timer = setTimeout(poll, failures >= 3 ? 30000 : 2000)
       }
     }
-    timer = setTimeout(poll, 1500)
+    void poll()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [base, batchId, running, refreshVersion])
+  }, [base, batchId, refreshVersion, busy])
 
   const refresh = async () => {
     setRefreshVersion(value => value + 1)
@@ -157,6 +147,7 @@ export function AssignmentAnswerUploadPage() {
       }, abort.current.signal)
       if (abort.current.signal.aborted) return
       setBatch(started); remember(null); setFiles([]); setExternalReviewed(false)
+      notifyGradingProgress(assignmentId!)
       setRefreshVersion(value => value + 1)
       if (input.current) input.current.value = ''
       setOverview(await apiGet<AnswerUploadOverview>(base, abort.current.signal))
@@ -187,44 +178,27 @@ export function AssignmentAnswerUploadPage() {
     try {
       setBatch(await apiPost<AnswerUploadBatch>(`${base}/${batchId}/images/${image.id}/${action}`,
         { expected_revision_no: image.revision_no }, abort.current.signal))
+      notifyGradingProgress(assignmentId!)
       setOverview(await apiGet<AnswerUploadOverview>(base, abort.current.signal))
     } catch (value) { if (!abort.current.signal.aborted) setError((value as Error).message) }
     finally { if (!abort.current.signal.aborted) setBusy(false) }
   }
 
-  const photoColumns: ColumnsType<AnswerUploadImage> = [
-    { title: '照片', width: 150, render: (_, row) => <Space direction="vertical">
-      {row.image_url && <Image src={apiUrl(row.image_url)} width={90} height={110} style={{ objectFit: 'contain' }} alt={row.filename} />}
-      <Typography.Text style={{ maxWidth: 130 }} ellipsis={{ tooltip: true }}>{row.filename}</Typography.Text>
-    </Space> },
-    { title: '状态', width: 150, render: (_, row) => <Tag color={row.status === 'matched' ? 'green' : row.can_retry || row.can_use ? 'orange' : undefined}>{labels[row.status] ?? row.status}</Tag> },
-    { title: '归属学生 / 短码 / 答题页', width: 220, render: (_, row) => <Space direction="vertical">
-      {row.student_code && <Typography.Text>{row.student_code} · {row.student_name}</Typography.Text>}
-      <Typography.Text>{row.observed_identity?.instance_code ?? '—'}</Typography.Text>
-      <Typography.Text>{row.observed_identity?.page_no ? `答题页 ${row.observed_identity.page_no} / ${row.observed_identity.total_pages ?? '?'}` : '页码未确定'}</Typography.Text>
-    </Space> },
-    { title: '处理', render: (_, row) => <Space direction="vertical">
-      {row.error_message && <Typography.Text type="warning">{row.error_message}</Typography.Text>}
-      <Space wrap>
-        {row.can_retry && <Button size="small" disabled={busy} onClick={() => act(row, 'retry')}>重试识别</Button>}
-        {row.can_use && <Button size="small" disabled={busy} title="使用本张照片作为本页答题卡，原照片保留在历史中"
-          onClick={() => act(row, 'use')}>使用这张照片</Button>}
-        {row.can_ignore && <Button size="small" disabled={busy} onClick={() => act(row, 'ignore')}>忽略照片</Button>}
-      </Space>
-    </Space> },
-  ]
-  const studentColumns: ColumnsType<AnswerUploadStudent> = [
-    { title: '学生', width: 170, render: (_, row) => `${row.student_code} · ${row.student_name}` },
-    { title: '试卷短码', width: 180, dataIndex: 'instance_code' },
-    { title: '答题卡', render: (_, row) => row.artifacts.length ? <Space direction="vertical">
-      {row.artifacts.filter(a => a.uploaded_count > 0 || row.artifacts.every(v => v.uploaded_count === 0)).map(a => <Space key={a.artifact_id} wrap>
-        {row.artifacts.length > 1 && <Typography.Text type="secondary">打印编号 {a.artifact_code}</Typography.Text>}
-        <Tag color={a.missing_page_nos.length ? 'orange' : 'green'}>{a.uploaded_count} / {a.total_pages} 页</Tag>
-        {a.missing_page_nos.length > 0 && <Typography.Text type="secondary">缺答题页 {a.missing_page_nos.join('、')}</Typography.Text>}
-        <Link to={a.recognition_url}>查看答题卡</Link>
-      </Space>)}
-    </Space> : '尚未生成打印答题卡' },
-  ]
+  const continueGrading = async () => {
+    if (!batchId || busy) return
+    setBusy(true); setError(null)
+    try {
+      // Legacy matching-only batches can use the same durable, idempotent
+      // handoff without reuploading or changing their operation identifier.
+      setBatch(await apiPost<AnswerUploadBatch>(`${base}/${batchId}/start-and-grade`, {
+        external_processing_authorized: true, paper_instance_id: paperInstanceId ?? null,
+      }, abort.current.signal))
+      notifyGradingProgress(assignmentId!)
+      setRefreshVersion(value => value + 1)
+    } catch (value) { if (!abort.current.signal.aborted) setError((value as Error).message) }
+    finally { if (!abort.current.signal.aborted) setBusy(false) }
+  }
+
   const realProvider = overview?.configuration.provider === 'bailian'
   const targetStudent = overview?.students.find(student => student.paper_instance_id === paperInstanceId)
   const students = paperInstanceId ? overview?.students.filter(student => student.paper_instance_id === paperInstanceId) : overview?.students
@@ -241,7 +215,7 @@ export function AssignmentAnswerUploadPage() {
     <Card title={paperInstanceId ? '上传学生答题卡照片' : '上传整批答题卡照片'}>
       <Space direction="vertical" className="full-width">
         <input ref={input} type="file" multiple accept="image/jpeg,image/png,image/webp" aria-label={paperInstanceId ? '选择学生答题卡照片' : '选择全班答题卡照片'}
-          style={{ maxWidth: '100%' }} disabled={busy || !overview} onChange={event => {
+          style={{ maxWidth: '100%' }} disabled={busy || (processing && !session) || !overview} onChange={event => {
             setFiles(Array.from(event.target.files ?? [])); setError(null)
             if (!session) setExternalReviewed(false)
           }} />
@@ -250,43 +224,22 @@ export function AssignmentAnswerUploadPage() {
         {realProvider && <Checkbox checked={externalReviewed} disabled={busy || !!session} onChange={event => setExternalReviewed(event.target.checked)}>
           已核对照片并遮挡姓名、学号等个人信息，保留试卷短码及页码；照片将发送至百炼识别
         </Checkbox>}
-        {session && <Alert type="info" message={`有一批 ${session.files.length} 张照片的上传尚未完成，可重新选择原照片继续。`} />}
+        {session && <Alert type="info" message={`有一批 ${session.files.length} 张照片的上传尚未完成，可重新选择原照片继续。`}
+          action={<Button disabled={busy} onClick={() => cancel()}>取消未完成上传</Button>} />}
         {busy && files.length > 0 && <Progress percent={Math.round(progress / files.length * 100)} format={() => `已上传 ${progress} / ${files.length}`} />}
         <Space wrap>
-          <Button type="primary" loading={busy} disabled={!files.length || !overview || !!overview.configuration.error_code
+          <Button type="primary" loading={busy} disabled={(processing && !session) || !files.length || !overview || !!overview.configuration.error_code
             || !realProvider || (paperInstanceId != null && !targetStudent)
             || (realProvider && !externalReviewed && !session?.external_images_reviewed)} onClick={upload}>
             {session ? '继续上传并批改' : '上传并批改'}
           </Button>
-          {session && <Button disabled={busy} onClick={() => cancel()}>取消未完成上传</Button>}
-          <Button disabled={busy} onClick={refresh}>刷新进度</Button>
         </Space>
       </Space>
     </Card>
-    <Card title="匹配结果" extra={<Select aria-label="选择上传批次" value={batchId} style={{ width: 250, maxWidth: '50vw' }} disabled={busy}
-      options={overview?.batches.filter(b => !paperInstanceId || b.paper_instance_id === paperInstanceId).map(b => ({ value: b.id, label: `${new Date(b.created_at).toLocaleString()} · ${labels[b.status] ?? b.status}` }))}
-      onChange={setBatchId} />}>
-      <Space direction="vertical" className="full-width" size="middle">
-        {pollError && <Alert type="warning" message={pollError} />}
-        {batch ? <>
-          <Space wrap><Tag>{labels[batch.status] ?? batch.status}</Tag><Typography.Text>本批共 {batch.expected_count} 张，已归入 {batch.matched_count} 张，相同照片 {batch.duplicate_count} 张，待处理 {batch.attention_count} 张</Typography.Text>
-            {running && <Typography.Text type="secondary">正在后台匹配，进度会自动更新</Typography.Text>}
-            {['uploading', 'queued', 'running'].includes(batch.status) && <Button size="small" disabled={busy} onClick={() => cancel(batch.id)}>取消本批</Button>}
-          </Space>
-          {batch.status !== 'uploading' && <Progress percent={batch.uploaded_count ? Math.round((batch.uploaded_count - batch.pending_count) / batch.uploaded_count * 100) : 0}
-            status={running ? 'active' : batch.attention_count ? 'normal' : 'success'} format={percent => `匹配处理 ${percent}%`} />}
-          <Checkbox checked={onlyExceptions} onChange={event => setOnlyExceptions(event.target.checked)}>只看需要处理的照片</Checkbox>
-          <Table rowKey="id" columns={photoColumns} dataSource={batch.images.filter(i => !onlyExceptions || ['failed', 'needs_attention'].includes(i.status))}
-            pagination={{ defaultPageSize: 10, showSizeChanger: true }} scroll={{ x: 750 }} />
-        </> : <Typography.Text type="secondary">尚无上传批次</Typography.Text>}
-      </Space>
-    </Card>
+    {pollError && <Alert type="warning" showIcon message={pollError} />}
     {assignmentId && <AssignmentBatchGradingPanel key={`${assignmentId}:${paperInstanceId ?? 'all'}`} assignmentId={assignmentId}
-      uploadDriven studentScoped={!!paperInstanceId} initialRunId={batch?.grading_run_id ?? undefined}
-      refreshKey={`${overview?.collected_student_count}:${batch?.status}:${refreshVersion}`} />}
-    <Card title={`${paperInstanceId ? '学生' : '全班'}答题卡收齐情况 · ${students?.filter(student => student.collected).length ?? 0} / ${students?.length ?? 0} 人`}>
-      <Table rowKey="paper_instance_id" columns={studentColumns} dataSource={students ?? []}
-        pagination={{ defaultPageSize: 20, showSizeChanger: true }} scroll={{ x: 650 }} />
-    </Card>
+      batch={batch} students={students ?? []} studentScoped={!!paperInstanceId} busy={busy} onPhotoAction={act}
+      onContinueGrading={continueGrading}
+      refreshKey={refreshVersion} onSettled={() => { void refresh() }} onRunningChange={setProcessing} />}
   </Space>
 }

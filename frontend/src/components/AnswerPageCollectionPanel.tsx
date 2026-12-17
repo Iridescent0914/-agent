@@ -6,6 +6,7 @@ import type { AnswerCardArtifact } from '../types/recognition'
 import type { AnswerPageCollection } from '../types/answerPages'
 import { VisionPageTasksPanel } from './VisionPageTasksPanel'
 import { AnswerTranscriptionPanel } from './AnswerTranscriptionPanel'
+import { notifyGradingProgress } from '../utils/gradingProgress'
 
 interface PaperIdentity {
   assignment_id?: string
@@ -110,11 +111,12 @@ export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
       current = await apiPostForm<AnswerPageCollection>(`${scope}/pages/${photo.pageNo}/images`, form, controller.current.signal)
       if (controller.current.signal.aborted) return
       setCollection(current)
+      if (paper?.assignment_id) notifyGradingProgress(paper.assignment_id)
       setPending(rows => rows.filter(p => p.id !== photo.id))
       if (current.notice) setNotice(current.notice)
     }
     setPhotosConfirmed(false)
-    if (!advanced) setNotice('照片已更新，请返回整班批改，点击“全部批改”继续。')
+    if (!advanced) setNotice('照片已更新，已启动过的批改将在照片异常解除后自动继续，可返回整班批改查看进度。')
   })
   const select = (pageNo: number, imageId: string | null) => perform(async () => {
     if (!collection) return
@@ -122,6 +124,7 @@ export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
       expected_revision_no: collection.revision_no, image_id: imageId,
       reviewer: reviewer.trim() || '当前教师', reason: reason.trim(),
     }, controller.current.signal))
+    if (paper?.assignment_id) notifyGradingProgress(paper.assignment_id)
   })
   const writable = Boolean(paper?.is_active && collection?.is_active && collection?.is_writable !== false && !paper?.submission_id)
   const auditReady = !advanced || reviewer.trim().length > 0 && reason.trim().length >= 2
@@ -130,7 +133,7 @@ export function AnswerPageCollectionPanel({ paperId }: { paperId: string }) {
     {paper?.assignment_id && <Button type="primary"><Link to={`/assignments/${paper.assignment_id}/answer-uploads`}>返回整班批改</Link></Button>}
     <div><Typography.Title level={2}>答题页照片管理</Typography.Title>
       <Typography.Paragraph>上传学生版试卷后面的答题区域，每页拍一张，保留页眉、页脚编号和四角标记。题目页无需上传。</Typography.Paragraph></div>
-    <Alert type="info" showIcon message="补传清晰答题页后，返回整班批改即可继续"
+    <Alert type="info" showIcon message="补传清晰答题页后，已启动过的批改将自动继续"
       description="选择需要替换的页码并上传，新照片会替换本页旧照片；未用于成绩的旧图片会自动清理。" />
     <Button type="link" onClick={() => setAdvanced(value => !value)}>{advanced ? '收起识别与核对工具' : '展开识别与核对工具'}</Button>
     {(paper?.submission_id || collection?.is_writable === false && collection.is_active) && <Alert type="info" showIcon

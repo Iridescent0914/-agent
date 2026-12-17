@@ -1,224 +1,272 @@
 import { expect, test, type Page } from '@playwright/test'
 
-const assignmentId = '00000000-0000-4000-8000-000000000251'
-const runId = '00000000-0000-4000-8000-000000000252'
-const prefix = `/api/v1/internal/stage6/assignments/${assignmentId}/grading`
-const uploadPrefix = `/api/v1/internal/stage6/assignments/${assignmentId}/answer-uploads`
-const uploadBatchId = '00000000-0000-4000-8000-000000000253'
+const assignmentId = '00000000-0000-4000-8000-000000001201'
+const batchId = '00000000-0000-4000-8000-000000001202'
+const runId = '00000000-0000-4000-8000-000000001203'
+const timestamp = '2026-12-17T00:00:00Z'
 
-async function workspace(page: Page, options: { matching?: boolean; loseReply?: boolean; pollFails?: boolean; students?: number;
-  pageFailure?: boolean; losePageReply?: boolean } = {}) {
-  let exists = false, status = 'running', operation = '', revision = 2
-  let posts = 0, polls = 0, retries = 0, cancels = 0
-  let failedReply = false
-  let pageRetries = 0, pageRetryOperation = '', pageFailedReply = false
-  const students = options.students ?? 3
+async function workspace(page: Page, options: { restore?: boolean; pollFailure?: boolean; mode?: string; conflict?: boolean; legacy?: boolean; autoResume?: boolean } = {}) {
+  let exists = !!options.restore, started = !!options.restore && !options.legacy, mode = options.mode ?? 'running', reads = 0, writes = 0, calls = 0, overviewReads = 0
+  let chosen = false
   const unexpected: string[] = []
-  let uploadCreated = false
-  const uploadBatch = () => ({ id: uploadBatchId, assignment_id: assignmentId,
-    status: exists ? 'completed' : 'uploading', expected_count: 1, uploaded_count: 1,
-    matched_count: exists ? 1 : 0, duplicate_count: 0, ignored_count: 0, attention_count: 0,
-    pending_count: 0, synthetic: false, created_at: '2026-12-17T04:00:00Z', images: [],
-    grading_run_id: exists ? runId : null })
-  const run = () => ({
-    id: runId, operation_id: operation, assignment_id: assignmentId, status, revision_no: revision,
-    total_count: students, completed_count: status === 'completed' ? students : status === 'needs_attention' ? students - 1 : 0,
-    graded_count: status === 'completed' ? students : status === 'needs_attention' ? students - 1 : 0,
-    attention_count: status === 'needs_attention' ? 1 : 0, skipped_count: 0,
-    cancelled_count: status === 'cancelled' ? students : 0,
-    pending_count: ['running', 'queued'].includes(status) ? students : 0,
-    jobs: Array.from({ length: students }, (_, index) => ({
-      id: `job-${index}`, paper_instance_id: `paper-${index}`, student_code: `S${String(index + 1).padStart(3, '0')}`,
-      student_name: `示例学生${index + 1}`, status: options.pageFailure && index === 0 && !pageRetries ? 'needs_attention' : status === 'completed' ? 'completed'
-        : status === 'needs_attention' ? index === 0 ? 'needs_attention' : 'completed' : status === 'cancelled' ? 'cancelled' : 'extracting',
-      submission_id: status === 'completed' || (status === 'needs_attention' && index > 0) ? `submission-${index}` : null,
-      error_message: status === 'needs_attention' && index === 0 ? '部分答案无法辨认，请处理异常答题页后重试' : null,
-      grading_url: `/paper-instances/paper-${index}/grading`, recognition_url: `/paper-instances/paper-${index}/recognize?artifact_id=fixture`,
-      summary: { correct_count: 3, incorrect_count: 1, needs_review_count: 0 },
-      pages: options.pageFailure ? [
-        { page_no: 1, status: 'extracted', task_id: `task-${index}-good`, task_revision_no: 3, can_retry: false, error_message: null },
-        { page_no: 2, status: index === 0 && !pageRetries ? 'failed' : status === 'completed' ? 'extracted' : 'extracting',
-          task_id: index === 0 && pageRetries ? 'task-retry' : `task-${index}-bad`, task_revision_no: 4,
-          can_retry: index === 0 && !pageRetries, error_code: index === 0 && !pageRetries ? 'ANSWERS_UNREADABLE' : null,
-          error_message: index === 0 && !pageRetries ? '第 2 页 · 第 4 题（7）第 1 空：涂改答案无法辨认。请将最终答案写清楚后重新上传本页，再重试批改。' : null },
-      ] : undefined,
+  const students = Array.from({ length: 10 }, (_, index) => ({
+    paper_instance_id: `paper-${index}`, student_code: `S${index + 1}`, student_name: `学生${index + 1}`,
+    instance_code: `TEST-${index}`, version_no: 1, collected: index < 8,
+    artifacts: [{ artifact_id: `artifact-${index}`, artifact_code: `ART-${index}`, total_pages: 2,
+      uploaded_count: index < 8 ? 2 : 1, missing_page_nos: index < 8 ? [] : [2], recognition_url: `/paper-instances/paper-${index}/recognize` }],
+  }))
+  const batch = () => ({ id: batchId, assignment_id: assignmentId, grading_run_id: started ? runId : null,
+    auto_resume_pending: !!options.autoResume && !started,
+    status: options.conflict && !chosen ? 'needs_attention' : started || options.legacy ? 'completed' : 'uploading',
+    expected_count: 18, uploaded_count: 18,
+    matched_count: options.conflict && !chosen ? 17 : 18, duplicate_count: 0, ignored_count: 0,
+    attention_count: options.conflict && !chosen ? 1 : 0, pending_count: 0,
+    synthetic: false, created_at: timestamp, images: options.conflict && !chosen ? [{
+      id: 'conflict-photo', filename: '重复的答题卡.png', status: 'needs_attention', revision_no: 3,
+      error_message: '同一答题页有多张不同照片，请选择使用哪一张', can_use: true,
+    }] : [],
+  })
+  const run = () => ({ id: runId, status: mode === 'retrying' ? 'running' : mode,
+    workflow_status: mode, total_count: 10, completed_count: mode === 'completed' ? 10 : 8,
+    pending_count: mode === 'needs_attention' || mode === 'completed' ? 0 : 2,
+    attention_count: mode === 'needs_attention' ? 2 : 0, skipped_count: 0, cancelled_count: 0,
+    retrying_count: mode === 'retrying' ? 1 : 0, graded_count: 9,
+    jobs: students.map((student, index) => ({ ...student, id: `job-${index}`,
+      status: mode === 'completed' || index < 8 ? 'completed' : 'needs_attention',
+      submission_id: index < 9 ? `submission-${index}` : null,
+      error_message: index === 9 ? '答题卡缺页，请补齐对应照片' : null,
+      grading_url: `/paper-instances/paper-${index}/grading`, recognition_url: `/paper-instances/paper-${index}/recognize`,
+      issues: index === 8 ? [{ page_no: 2, order_no: 4, subquestion_no: 2, blank_no: 1,
+        message: '涂改答案无法辨认', advice: '已保存其他题目的成绩，请直接人工判定本题对错。' }] : [],
+      pages: [],
     })),
   })
-  const overview = () => ({
-    ready_count: exists && status === 'completed' ? 0 : students, student_count: students,
-    matching_in_progress: !!options.matching, can_start: !options.matching && !exists,
-    configuration: { real_provider_available: true }, active_run_id: exists && status === 'running' ? runId : null,
-    runs: exists ? [{ id: runId, status, created_at: '2026-12-02T04:00:00Z' }] : [],
-  })
-  await page.route('**/api/v1/**', async route => {
-    const req = route.request()
-    const path = new URL(req.url()).pathname
-    if (path === '/api/v1/auth/me') return route.fulfill({ json: { id: 'fixture-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
-    if (path.endsWith('/answer-uploads') && req.method() === 'GET') return route.fulfill({ json: {
-      assignment_id: assignmentId, title: '整班自动批改检查', configuration: { provider: 'bailian', synthetic: false },
+  await page.context().route('**/api/v1/**', async route => {
+    const request = route.request(), path = new URL(request.url()).pathname.replace('/api/v1', '')
+    const prefix = `/internal/stage6/assignments/${assignmentId}/answer-uploads`
+    if (path === '/auth/me') return route.fulfill({ json: { id: 'offline-teacher', username: '测试教师', is_admin: false, auth_enabled: true } })
+    if (request.method() !== 'GET') writes++
+    if (path === prefix && request.method() === 'GET') {
+      overviewReads++
+      return route.fulfill({ json: {
+      assignment_id: assignmentId, title: '流程摘要测试', configuration: { provider: 'bailian', synthetic: false },
       max_images: 1000, max_file_bytes: 8388608, max_batch_bytes: 536870912,
-      collected_student_count: students, batches: uploadCreated ? [uploadBatch()] : [], students: [],
-    } })
-    if (path === uploadPrefix && req.method() === 'POST') {
-      const body = req.postDataJSON()
-      if (operation) expect(body.operation_id).toBe(operation)
-      operation = body.operation_id; uploadCreated = true
-      return route.fulfill({ status: 201, json: uploadBatch() })
+      collected_student_count: mode === 'completed' || options.legacy ? 10 : 8,
+      students: students.map((student, index) => ({ ...student,
+        collected: mode === 'completed' || options.legacy || student.collected,
+        submission_id: mode === 'completed' || index < 8 ? `submission-${index}` : null,
+        grading_status: mode === 'completed' || index < 8 ? 'completed' : 'unsubmitted',
+      })),
+      batches: exists ? [batch()] : [],
+    } }) }
+    if (path === prefix && request.method() === 'POST') { exists = true; return route.fulfill({ status: 201, json: { ...batch(), grading_run_id: null, status: 'uploading' } }) }
+    if (path === `${prefix}/${batchId}`) return route.fulfill({ json: batch() })
+    if (path === `${prefix}/${batchId}/images`) return route.fulfill({ json: { id: 'photo' } })
+    if (path === `${prefix}/${batchId}/start-and-grade`) { calls++; started = true; return route.fulfill({ json: batch() }) }
+    if (path === `${prefix}/${batchId}/images/conflict-photo/use`) {
+      expect(request.postDataJSON()).toEqual({ expected_revision_no: 3 })
+      chosen = true; mode = 'running'
+      return route.fulfill({ json: batch() })
     }
-    if (path === `${uploadPrefix}/${uploadBatchId}` && req.method() === 'GET') return route.fulfill({ json: uploadBatch() })
-    if (path === `${uploadPrefix}/${uploadBatchId}/images` && req.method() === 'POST') return route.fulfill({ json: { id: 'photo-1' } })
-    if (path === prefix && req.method() === 'GET') return route.fulfill({ json: overview() })
-    if (path === `${uploadPrefix}/${uploadBatchId}/start-and-grade` && req.method() === 'POST') {
-      posts++
-      const body = req.postDataJSON()
-      expect(Object.keys(body).sort()).toEqual(['external_processing_authorized', 'paper_instance_id'])
-      expect(body.external_processing_authorized).toBe(true)
-      expect(body.paper_instance_id).toBeNull()
-      exists = true
-      if (options.loseReply && !failedReply) {
-        failedReply = true
-        return route.fulfill({ status: 503, json: { message: '请求结果暂未知，请重试' } })
-      }
-      return route.fulfill({ status: 201, json: uploadBatch() })
+    if (path === '/attempts/manual-attempt/review') {
+      expect(request.postDataJSON().is_correct).toBe(true)
+      mode = 'completed'
+      return route.fulfill({ json: submission() })
     }
-    if (path === `${prefix}/runs/${runId}` && req.method() === 'GET') {
-      polls++
-      if (options.pollFails) return route.fulfill({ status: 503, json: { message: '进度暂不可用' } })
+    if (path === '/paper-instances/paper-8/submission') return route.fulfill({ json: submission() })
+    if (path === '/paper-instances/paper-8/accuracy-comparison') return route.fulfill({ status: 503, json: { message: '离线测试' } })
+    if (path === `/internal/stage6/assignments/${assignmentId}/grading/runs/${runId}`) {
+      reads++
+      if (options.pollFailure) return route.fulfill({ status: 503, json: { message: '暂不可用' } })
       return route.fulfill({ json: run() })
     }
-    if (path === `${prefix}/runs/${runId}/retry` && req.method() === 'POST') {
-      retries++; expect(req.postDataJSON().expected_revision_no).toBe(revision)
-      status = 'running'; revision++
-      return route.fulfill({ json: run() })
-    }
-    if (path === `${prefix}/runs/${runId}/jobs/job-0/pages/2/retry-extraction` && req.method() === 'POST') {
-      const body = req.postDataJSON()
-      expect(body.expected_task_id).toBe('task-0-bad')
-      expect(body.expected_task_revision_no).toBe(4)
-      if (pageRetryOperation) expect(body.operation_id).toBe(pageRetryOperation)
-      pageRetryOperation = body.operation_id
-      pageRetries = 1
-      if (options.losePageReply && !pageFailedReply) {
-        pageFailedReply = true
-        return route.fulfill({ status: 503, json: { message: '重新提取请求结果暂未知' } })
-      }
-      return route.fulfill({ json: run() })
-    }
-    if (path === `${prefix}/runs/${runId}/cancel` && req.method() === 'POST') {
-      cancels++; expect(req.postDataJSON().expected_revision_no).toBe(revision)
-      status = 'cancelled'; revision++
-      return route.fulfill({ json: run() })
-    }
-    unexpected.push(`${req.method()} ${path}`)
-    return route.fulfill({ status: 404, json: { message: 'unexpected' } })
+    unexpected.push(path)
+    return route.fulfill({ status: 500, json: { message: '未配置的离线请求' } })
   })
   await page.goto(`/assignments/${assignmentId}/answer-uploads`)
-  await expect(page.getByRole('heading', { name: '整班自动批改检查 · 上传并批改' })).toBeVisible()
-  await page.getByLabel('选择全班答题卡照片').setInputFiles({ name: 'answer.png', mimeType: 'image/png',
-    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHZkAAAAASUVORK5CYII=', 'base64') })
-  await page.getByRole('checkbox', { name: /已核对照片并遮挡/ }).check()
-  return {
-    counts: () => ({ posts, polls, retries, cancels, pageRetries }), unexpected,
-    complete: (needsAttention = false) => { status = needsAttention ? 'needs_attention' : 'completed'; revision++ },
+  await expect(page.getByRole('heading', { name: '流程摘要测试 · 上传并批改' })).toBeVisible()
+  function submission() {
+    const confirmed = mode === 'completed'
+    return { paper_instance_id: 'paper-8', assignment_id: assignmentId, assignment_title: '流程摘要测试',
+      student_name: '学生9', student_code: 'S9', student_id: 'student-8', instance_code: 'TEST-8', version_no: 1,
+      is_active: true, submission_id: 'submission-8', source: 'image', answer_key_update_count: 0,
+      summary: { total_count: 1, correct_count: confirmed ? 1 : 0, incorrect_count: 0, needs_review_count: confirmed ? 0 : 1 },
+      items: [{ id: 'item-8', question_id: 'question-8', order_no: 4,
+        question_snapshot: { question_text: '离线题目', question_type: 'fill_blank' },
+        knowledge_point_snapshot: { id: 'knowledge-8', name: '离线知识点' },
+        grading_answer_rule_snapshot: { answer_match_type: 'exact' }, grading_answer_snapshot: '1',
+        assets: [], attempt: { id: 'manual-attempt', student_answer: null, revision_no: 1,
+          grade_status: confirmed ? 'teacher_confirmed' : 'needs_review', is_correct: confirmed ? true : null,
+          grading_details: { recognition_issues: [{ page_no: 2, subquestion_no: 2, blank_no: 1, recognition_status: 'ambiguous' }] } } }],
+    }
   }
+  return { setMode: (value: string) => { mode = value }, resume: () => { started = true }, counts: () => ({ reads, writes, calls, overviewReads }), unexpected }
 }
 
-test('one click grades the entire class across table pages with no review dialogs', async ({ page }, testInfo) => {
-  const state = await workspace(page, { students: 51 })
-  const button = page.getByRole('button', { name: '上传并批改', exact: true })
-  await expect(button).toBeEnabled()
-  await button.click()
-  await expect(page.getByText('正在后台批改，进度会自动更新。可离开页面，稍后回来查看结果。')).toBeVisible()
-  await expect(button).toBeDisabled()
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  state.complete()
-  await expect(page.getByText('完成 51 人', { exact: true })).toBeVisible()
-  await expect(page.getByRole('link', { name: '查看成绩' }).first()).toHaveAttribute('href', '/paper-instances/paper-0/grading')
-  expect(state.counts().posts).toBe(1)
+test('one upload action shows three summaries and hides normal student/photo details', async ({ page }) => {
+  const state = await workspace(page)
+  await expect(page.locator('.page-stack button')).toHaveCount(1)
+  await page.getByLabel('选择全班答题卡照片').setInputFiles({ name: 'photo.png', mimeType: 'image/png', buffer: Buffer.from('fixture') })
+  await page.getByRole('checkbox', { name: /已核对照片并遮挡/ }).check()
+  await page.getByRole('button', { name: '上传并批改', exact: true }).click()
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 8 / 10 人')
+  await expect(page.getByRole('region', { name: '答题卡收齐情况', exact: true })).toContainText('8 / 10 人')
+  await expect(page.getByRole('region', { name: '匹配结果', exact: true })).toContainText('已归入 18 张')
+  await expect(page.locator('table, .ant-select')).toHaveCount(0)
+  await expect(page.getByText('需要人工处理', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('S1 · 学生1', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /刷新|全部批改|重试批改异常|停止后续/ })).toHaveCount(0)
+  await expect(page.getByLabel('选择全班答题卡照片')).toBeDisabled()
+  expect(state.counts().calls).toBe(1)
   expect(state.unexpected).toEqual([])
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy()
-  await page.locator('.ant-card').filter({ has: button }).screenshot({ path: testInfo.outputPath('batch-grading.png') })
 })
 
-test('reloading resumes progress with GET and does not repeat the grading action', async ({ page }) => {
-  const state = await workspace(page)
-  await page.getByRole('button', { name: '上传并批改', exact: true }).click()
-  await expect(page.getByText('正在后台批改，进度会自动更新。可离开页面，稍后回来查看结果。')).toBeVisible()
-  await page.reload()
-  await expect(page.getByText('正在后台批改，进度会自动更新。可离开页面，稍后回来查看结果。')).toBeVisible()
-  state.complete()
-  await expect(page.getByText('完成 3 人', { exact: true })).toBeVisible()
-  expect(state.counts().posts).toBe(1)
+test('automatic retry stays in progress and success leaves no exception list', async ({ page }) => {
+  const state = await workspace(page, { restore: true })
+  state.setMode('retrying')
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('自动重试中')
+  await expect(page.getByText('需要人工处理', { exact: true })).toHaveCount(0)
+  state.setMode('completed')
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 10 / 10 人')
+  await expect(page.getByText('需要人工处理', { exact: true })).toHaveCount(0)
+  expect(state.counts().writes).toBe(0)
 })
 
-test('a lost start response retries the same operation and only exceptions need attention', async ({ page }) => {
-  const state = await workspace(page, { loseReply: true })
-  const button = page.getByRole('button', { name: '上传并批改', exact: true })
-  await button.click()
-  await expect(page.getByText('请求结果暂未知，请重试')).toBeVisible()
-  await page.getByRole('button', { name: '继续上传并批改', exact: true }).click()
-  state.complete(true)
-  await expect(page.getByText('部分答案无法辨认，请处理异常答题页后重试')).toBeVisible()
-  await page.getByRole('button', { name: '重试批改异常', exact: true }).click()
-  await expect(page.getByText('正在后台批改，进度会自动更新。可离开页面，稍后回来查看结果。')).toBeVisible()
-  state.complete()
-  await expect(page.getByText('完成 3 人', { exact: true })).toBeVisible()
-  expect(state.counts().retries).toBe(1)
-  expect(state.unexpected).toEqual([])
-})
-
-test('matching must finish first and running grading can be stopped', async ({ page }) => {
-  await workspace(page, { matching: true })
-  await expect(page.getByRole('button', { name: '全部批改', exact: true })).toHaveCount(0)
-  await expect(page.getByText('照片正在上传或匹配，请完成后再批改。')).toBeVisible()
-  const state = await workspace(page)
-  await page.getByRole('button', { name: '上传并批改', exact: true }).click()
-  await page.getByRole('button', { name: '停止后续批改' }).click()
-  await expect(page.getByRole('button', { name: '停止后续批改' })).toHaveCount(0)
-  expect(state.counts().cancels).toBe(1)
-})
-
-test('progress errors stop polling without repeating paid actions', async ({ page }) => {
-  const state = await workspace(page, { pollFails: true })
-  await page.getByRole('button', { name: '上传并批改', exact: true }).click()
-  await expect(page.getByText('批改进度暂时无法读取，后台会继续处理，请稍后刷新。')).toBeVisible()
-  expect(state.counts().posts).toBe(1)
-  const polls = state.counts().polls
-  expect(polls).toBeGreaterThanOrEqual(3)
-  expect(polls).toBeLessThanOrEqual(4)
-  await page.waitForTimeout(2500)
-  expect(state.counts().polls).toBe(polls)
-})
-
-test('failed page can be reextracted while classmates run and successful pages have no review action', async ({ page }, testInfo) => {
-  const state = await workspace(page, { pageFailure: true })
-  await page.getByRole('button', { name: '上传并批改', exact: true }).click()
-  await expect(page.getByText('答题页 1 · 提取完成').first()).toBeVisible()
-  const retry = page.getByRole('button', { name: '重新提取 S001 第 2 页' })
-  await expect(retry).toBeEnabled()
-  await expect(page.getByRole('button', { name: /重新提取/ })).toHaveCount(1)
-  await expect(page.getByRole('link', { name: '查看答题卡' })).toHaveCount(0)
-  await expect(page.getByText('第 2 页 · 第 4 题（7）第 1 空：涂改答案无法辨认。请将最终答案写清楚后重新上传本页，再重试批改。', { exact: true })).toBeVisible()
-  await expect(page.getByRole('link', { name: '重新上传答题卡' })).toHaveAttribute('href', '/paper-instances/paper-0/recognize?artifact_id=fixture&page_no=2')
+test('final exceptions contain only affected students, coordinates and handling advice', async ({ page }, testInfo) => {
+  const state = await workspace(page, { restore: true })
+  state.setMode('needs_attention')
+  await expect(page.getByText('需要人工处理', { exact: true })).toBeVisible()
+  await expect(page.getByText('S9 · 学生9', { exact: true })).toBeVisible()
+  await expect(page.getByText('第 2 页 · 第 4 题（2）第 1 空：涂改答案无法辨认', { exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: '人工判对／错', exact: true })).toHaveAttribute('href', '/paper-instances/paper-8/grading')
+  await expect(page.getByText('缺答题页 2，请补齐对应照片后继续。', { exact: true })).toBeVisible()
+  await expect(page.getByText('S1 · 学生1', { exact: true })).toHaveCount(0)
+  await expect(page.locator('table')).toHaveCount(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy()
-  await page.locator('.ant-card').filter({ has: retry }).screenshot({ path: testInfo.outputPath('page-retry.png') })
-  await retry.click()
-  await expect(retry).toHaveCount(0)
-  await expect(page.getByRole('link', { name: '重新上传答题卡' })).toHaveCount(0)
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  state.complete()
-  await expect(page.getByText('完成 3 人', { exact: true })).toBeVisible()
-  expect(state.counts()).toMatchObject({ posts: 1, retries: 0, pageRetries: 1 })
+  await page.screenshot({ path: testInfo.outputPath('compact-workflow.png'), fullPage: true })
   expect(state.unexpected).toEqual([])
 })
 
-test('a lost page retry reply refreshes progress without repeating extraction', async ({ page }) => {
-  const state = await workspace(page, { pageFailure: true, losePageReply: true })
-  await page.getByRole('button', { name: '上传并批改', exact: true }).click()
-  await page.getByRole('button', { name: '重新提取 S001 第 2 页' }).click()
-  await expect(page.getByText('答题页 2 · 提取中').first()).toBeVisible()
-  await expect(page.getByRole('button', { name: /重新提取/ })).toHaveCount(0)
-  await page.reload()
-  expect(state.counts().pageRetries).toBe(1)
-  expect(state.counts().posts).toBe(1)
+test('manual resolution updates progress and collection automatically without reloading', async ({ page }) => {
+  const state = await workspace(page, { restore: true, mode: 'needs_attention' })
+  await expect(page.getByText('需要人工处理', { exact: true })).toBeVisible()
+  await expect.poll(() => state.counts().overviewReads).toBeGreaterThanOrEqual(3)
+  state.setMode('completed')
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 10 / 10 人')
+  await expect(page.getByRole('region', { name: '答题卡收齐情况', exact: true })).toContainText('10 / 10 人')
+  await expect(page.getByText('需要人工处理', { exact: true })).toHaveCount(0)
+  expect(state.counts().writes).toBe(0)
+  expect(state.unexpected).toEqual([])
+})
+
+test('choosing a conflicting photo resumes grading immediately without reloading', async ({ page }) => {
+  const state = await workspace(page, { restore: true, mode: 'needs_attention', conflict: true })
+  await expect(page.getByText('需要人工处理', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '使用这张照片', exact: true }).click()
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('处理中', { timeout: 3000 })
+  await expect(page.getByText('需要人工处理', { exact: true })).toHaveCount(0)
+  state.setMode('completed')
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 10 / 10 人')
+  expect(state.counts().writes).toBe(1)
+  expect(state.counts().calls).toBe(0)
+  expect(state.unexpected).toEqual([])
+})
+
+test('returning to a settled page rereads progress with no paid action', async ({ page }) => {
+  const state = await workspace(page, { restore: true, mode: 'completed' })
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 10 / 10 人')
+  await expect.poll(() => state.counts().overviewReads).toBeGreaterThanOrEqual(3)
+  state.setMode('needs_attention')
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(page.getByText('需要人工处理', { exact: true })).toBeVisible({ timeout: 3000 })
+  expect(state.counts().writes).toBe(0)
+  expect(state.unexpected).toEqual([])
+})
+
+test('cross-tab invalidations only refresh the current teacher and assignment', async ({ page }) => {
+  const state = await workspace(page, { restore: true, mode: 'completed' })
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 10 / 10 人')
+  await expect.poll(() => state.counts().overviewReads).toBeGreaterThanOrEqual(3)
+  await page.clock.install()
+  const send = (key: string) => page.evaluate(key => window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'changed' })), key)
+  const before = state.counts().reads
+  await send(`math-agent:private:another-teacher:grading-progress:${assignmentId}`)
+  await send('math-agent:private:offline-teacher:grading-progress:another-assignment')
+  await page.clock.runFor(200)
+  expect(state.counts().reads).toBe(before)
+  state.setMode('needs_attention')
+  await send(`math-agent:private:offline-teacher:grading-progress:${assignmentId}`)
+  await page.clock.runFor(200)
+  await expect(page.getByText('需要人工处理', { exact: true })).toBeVisible()
+  expect(state.counts().writes).toBe(0)
+  expect(state.unexpected).toEqual([])
+})
+
+test('a manual verdict in another tab synchronizes the assignment summary', async ({ page, context }) => {
+  const state = await workspace(page, { restore: true, mode: 'needs_attention' })
+  await expect(page.getByText('需要人工处理', { exact: true })).toBeVisible()
+  const manual = await context.newPage()
+  await manual.goto('/paper-instances/paper-8/grading')
+  await manual.getByRole('button', { name: '判为正确', exact: true }).click()
+  await expect(manual.getByText('教师已判分', { exact: true })).toBeVisible()
+  await page.bringToFront()
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 10 / 10 人', { timeout: 3000 })
+  await expect(page.getByRole('region', { name: '答题卡收齐情况', exact: true })).toContainText('10 / 10 人')
+  await expect(page.getByText('需要人工处理', { exact: true })).toHaveCount(0)
+  expect(state.counts().writes).toBe(1)
+  expect(state.counts().calls).toBe(0)
+  expect(state.unexpected).toEqual([])
+  await manual.close()
+})
+
+test('read failures show an automatic reconnection hint without starting paid work', async ({ page }) => {
+  const state = await workspace(page, { restore: true, pollFailure: true })
+  await expect(page.getByText('进度暂时无法读取，后台会继续处理，页面将自动重新连接。', { exact: true })).toBeVisible({ timeout: 15000 })
+  expect(state.counts().reads).toBeGreaterThanOrEqual(3)
+  expect(state.counts().writes).toBe(0)
+  expect(state.unexpected).toEqual([])
+})
+
+test('legacy matched photos never imply grading success and continue without reuploading', async ({ page }) => {
+  const state = await workspace(page, { restore: true, legacy: true })
+  await expect(page.getByRole('region', { name: '匹配结果', exact: true })).toContainText('已归入 18 张')
+  await expect(page.getByRole('region', { name: '答题卡收齐情况', exact: true })).toContainText('10 / 10 人')
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已有成绩 8 / 10 人 · 2 人未批改')
+  await expect(page.getByText('本轮处理完成，无需人工处理。完整成绩可返回本批学生列表查看。', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('照片已匹配，但仍有 2 份作业尚未批改', { exact: true })).toBeVisible()
+  expect(state.counts().writes).toBe(0)
+  await page.getByRole('button', { name: '继续批改未完成作业', exact: true }).click()
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('处理中')
+  expect(state.counts().calls).toBe(1)
+  expect(state.counts().writes).toBe(1) // Only the handoff; no upload/image requests.
+  state.setMode('completed')
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 10 / 10 人')
+  await expect(page.getByRole('button', { name: '继续批改未完成作业', exact: true })).toHaveCount(0)
+  expect(state.unexpected).toEqual([])
+})
+
+test('legacy batches with all grades saved show completion without restarting grading', async ({ page }) => {
+  const state = await workspace(page, { restore: true, legacy: true, mode: 'completed' })
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('完成 · 已有成绩 10 / 10 人')
+  await expect(page.getByText('本轮处理完成，无需人工处理。完整成绩可返回本批学生列表查看。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '继续批改未完成作业', exact: true })).toHaveCount(0)
+  expect(state.counts().writes).toBe(0)
+  expect(state.counts().reads).toBe(0)
+  expect(state.unexpected).toEqual([])
+})
+
+test('resolved legacy photos automatically continue the existing grading task without another click', async ({ page }) => {
+  const state = await workspace(page, { restore: true, legacy: true, autoResume: true })
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('正在自动继续批改 · 已有成绩 8 / 10 人')
+  await expect(page.getByRole('button', { name: '继续批改未完成作业', exact: true })).toHaveCount(0)
+  await expect(page.getByLabel('选择全班答题卡照片')).toBeDisabled()
+  state.resume() // The backend worker associates the old authorized run.
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('处理中')
+  state.setMode('completed')
+  await expect(page.getByRole('region', { name: '批改进度', exact: true })).toContainText('已完成 10 / 10 人')
+  await expect(page.getByText('需要人工处理', { exact: true })).toHaveCount(0)
+  expect(state.counts().writes).toBe(0)
+  expect(state.counts().calls).toBe(0)
+  expect(state.unexpected).toEqual([])
 })

@@ -32,6 +32,7 @@ class AssessmentTask(Base):
         CheckConstraint("status IN ('queued','running','succeeded','failed','stale','cancelled')", name="ck_assessment_task_status"),
         CheckConstraint("attempt_count >= 0 AND max_attempts > 0 AND attempt_count <= max_attempts", name="ck_assessment_task_attempts"),
         Index("ix_assessment_tasks_queue", "status", "created_at"),
+        Index("ix_assessment_tasks_retry", "status", "next_attempt_at"),
     )
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     input_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessment_inputs.id", ondelete="RESTRICT"))
@@ -46,6 +47,7 @@ class AssessmentTask(Base):
     policy_version: Mapped[str] = mapped_column(String(80))
     status: Mapped[str] = mapped_column(String(24), default="queued")
     attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     max_attempts: Mapped[int] = mapped_column(Integer)
     timeout_seconds: Mapped[int] = mapped_column(Integer)
     lease_seconds: Mapped[int] = mapped_column(Integer)

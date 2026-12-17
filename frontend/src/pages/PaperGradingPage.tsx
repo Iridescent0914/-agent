@@ -9,9 +9,10 @@ import { AdoptedEquivalenceReview } from '../components/AdoptedEquivalenceReview
 import { PaperAccuracyComparison } from '../components/PaperAccuracyComparison'
 import type { AttemptResult, AttemptRevision, SubmissionDetail } from '../types/submission'
 import { answerMatchTypeLabel } from '../utils/gradingLabels'
+import { notifyGradingProgress } from '../utils/gradingProgress'
 
 function automaticGrading(attempt: AttemptResult) {
-  return attempt.grading_details.recognition_accepted_automatically === true || !!attempt.grading_details.automatic_grading_pending
+  return !attempt.grading_details.recognition_issues && (attempt.grading_details.recognition_accepted_automatically === true || !!attempt.grading_details.automatic_grading_pending)
 }
 
 function gradeTag(attempt: AttemptResult) {
@@ -21,9 +22,16 @@ function gradeTag(attempt: AttemptResult) {
 
 function gradeSource(attempt: AttemptResult) {
   if (attempt.grade_status === 'teacher_confirmed') return '教师已判分'
+  if (attempt.grading_details.recognition_issues) return '提取未完成，请人工判定对错'
   if (attempt.grade_status === 'needs_review') return automaticGrading(attempt) ? '模型处理中，可直接人工判分' : '需人工判分'
   const review = attempt.grading_details.equivalence_review as { adoption_mode?: string } | undefined
   return review?.adoption_mode === 'automatic' ? '模型自动批改' : '规则自动确认'
+}
+
+function recognitionIssueText(attempt: AttemptResult) {
+  const units = attempt.grading_details.recognition_issues as Array<{ page_no?: number; subquestion_no?: number; blank_no?: number; recognition_status?: string }>
+  const reasons: Record<string, string> = { ambiguous: '涂改答案无法辨认', illegible: '字迹无法辨认', missing: '答题页或作答区域缺失' }
+  return units.map(unit => `第 ${unit.page_no ?? '?'} 页 · 第 ${unit.subquestion_no ?? '?'} 小题第 ${unit.blank_no ?? '?'} 空：${reasons[unit.recognition_status ?? ''] ?? '未能提取'}`).join('；')
 }
 
 export function PaperGradingPage() {
@@ -74,7 +82,8 @@ export function PaperGradingPage() {
         action: 'confirm', expected_revision_no: attempt.revision_no, is_correct: isCorrect,
         reason: `教师人工判为${isCorrect ? '正确' : '错误'}`, actor: 'demo_teacher',
       })
-      setData(value); message.success(value.unchanged ? '当前判定未变化' : '人工判定已保存，画像已重算')
+      setData(value); notifyGradingProgress(value.assignment_id)
+      message.success(value.unchanged ? '当前判定未变化' : '人工判定已保存，画像已重算')
     } catch (reason) { setError((reason as Error).message) }
     finally { reviewBusy.current = false; setSavingId(null) }
   }
@@ -87,9 +96,10 @@ export function PaperGradingPage() {
       onOk: async () => {
         setRegrading(true)
         try {
-          setData(await apiPost<SubmissionDetail>(`/submissions/${data.submission_id}/regrade`, {
+          const value = await apiPost<SubmissionDetail>(`/submissions/${data.submission_id}/regrade`, {
             reason: '题库标准答案重新发布后重新评分', actor: 'demo_teacher',
-          }))
+          })
+          setData(value); notifyGradingProgress(value.assignment_id)
         } catch (reason) { setError((reason as Error).message); throw reason }
         finally { setRegrading(false) }
       },
@@ -132,6 +142,9 @@ export function PaperGradingPage() {
         <Space wrap><Tag>{item.knowledge_point_snapshot.name}</Tag><Tag>规则：{answerMatchTypeLabel(item.grading_answer_rule_snapshot.answer_match_type)}</Tag></Space>
         <RichQuestionText text={item.question_snapshot.question_text ?? ''} assets={item.assets} />
         {item.attempt && <Space direction="vertical" className="attempt-result" size="middle">
+          {!!item.attempt.grading_details.recognition_issues && <Alert type={item.attempt.grade_status === 'teacher_confirmed' ? 'info' : 'warning'} showIcon
+            message={item.attempt.grade_status === 'teacher_confirmed' ? '本题已人工判分，原提取异常保留备查' : '本题提取未完成，请直接人工判定对错'}
+            description={recognitionIssueText(item.attempt)} />}
           <AdoptedEquivalenceReview item={item} />
           <Descriptions bordered size="small" column={{ xs: 1, md: 2 }}>
             <Descriptions.Item label="学生原始答案"><AnswerView answer={item.attempt.student_answer} referenceAnswer={item.grading_answer_snapshot} assets={item.assets} /></Descriptions.Item>

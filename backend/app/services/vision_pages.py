@@ -178,7 +178,7 @@ def create_tasks(db, paper_id, artifact_id, request, *, automatic_authorization=
     if (collection.revision_no != request.expected_collection_revision
             or view["effective_input_sha256"] != request.expected_input_sha256):
         raise AssessmentProblem("REVISION_CONFLICT", "照片集合已改变，请刷新后启动提取")
-    if not view["collection_ready"]:
+    if not view["collection_ready"] and not (automatic_authorization and view["is_active"]):
         raise AssessmentProblem("COLLECTION_INCOMPLETE", "答题页缺失、过期或试卷已失效，请先核对并补齐照片", 422)
     bindings = page_bindings(db, artifact, collection)
     # Validate every page before creating the first row.

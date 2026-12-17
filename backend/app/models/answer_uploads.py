@@ -44,6 +44,7 @@ class AnswerUploadImage(Base):
     status: Mapped[str] = mapped_column(String(24), default="uploaded")
     revision_no: Mapped[int] = mapped_column(Integer, default=1)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     request_payload: Mapped[dict] = mapped_column(JSONB)
@@ -62,6 +63,7 @@ class AnswerUploadImage(Base):
         CheckConstraint("page_no IS NULL OR page_no BETWEEN 1 AND 100", name="ck_answer_upload_page_no"),
         CheckConstraint("status IN ('uploaded','queued','running','identified','matched','needs_attention','failed','duplicate','ignored','cancelled')", name="ck_answer_upload_image_status"),
         Index("ix_answer_upload_identity_queue", "status", "created_at"),
+        Index("ix_answer_upload_images_retry", "status", "next_attempt_at"),
     )
 
 

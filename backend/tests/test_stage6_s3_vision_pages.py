@@ -31,7 +31,7 @@ def fake_provider(monkeypatch):
     monkeypatch.setattr(get_settings(), "stage6_vision_provider", "fake")
 
 
-def prepared(context, *, many=False, complete=True):
+def prepared(context, *, many=False, complete=True, grading_ready=False):
     db, factory, paper, item, question = context
     if many:
         # Build another paper while draft, then publish; never mutate an existing
@@ -47,9 +47,12 @@ def prepared(context, *, many=False, complete=True):
              "answer": "PRIVATE_REFERENCE", "answer_match_type": "latex_exact"} for n in range(1, 37)]}
         item = PaperInstanceItem(paper_instance_id=paper.id, question_id=question.id, order_no=3,
             question_snapshot=deepcopy(original.question_snapshot), answer_snapshot=reference,
-            answer_rule_snapshot=deepcopy(original.answer_rule_snapshot), knowledge_point_snapshot={},
+            answer_rule_snapshot=deepcopy(original.answer_rule_snapshot),
+            knowledge_point_snapshot=deepcopy(original.knowledge_point_snapshot) if grading_ready else {},
             selection_audit={"source_module": "required"})
         db.add(item); db.flush()
+        if grading_ready:
+            question.correct_answer = deepcopy(reference)
         paper.status, paper.published_at = "published", now()
     artifact, _ = create_artifact(db, paper.id, 1)
     view = answer_pages.create_collection(db, paper.id, artifact.id, CreatePageCollection(

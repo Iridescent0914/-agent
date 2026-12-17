@@ -4,6 +4,7 @@ This service only schedules existing paid workers. It never performs HTTP in a
 transaction, treats uncertain readings as errors, or overwrites teacher edits.
 """
 from collections import Counter, defaultdict
+from datetime import timedelta
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -12,7 +13,7 @@ from sqlalchemy import select
 from app.models import (
     AnswerCardArtifact, AnswerPageCollection, AnswerUploadBatch, AnswerUploadImage, AssessmentTask,
     Assignment, AssignmentGradingJob, AssignmentGradingRun, Attempt, AttemptRevision,
-    PaperInstance, Student, Submission, VisionPageTask,
+    PaperInstance, PaperInstanceItem, Student, Submission, VisionPageCall, VisionPageTask,
 )
 from app.schemas.assessment import AdoptPaperEquivalence, PaperEquivalenceRequest
 from app.schemas.vision_pages import CreatePageVisionTasks, PageVisionAction
@@ -20,16 +21,22 @@ from app.services import answer_pages, answer_transcription, assessment, paper_e
 from app.services.assessment import AssessmentProblem, enabled, now
 from app.services.equivalence_bailian import configuration as equivalence_configuration
 from app.services.page_extraction import automatic_result, recover_routed_result
+from app.services.teaching_retry import retrying
 
 ACTIVE = {"queued", "extracting", "equivalence"}
+PHOTO_RETAKE_BLOCKERS = {"PAGE_INPUT_CHANGED", "PAGE_IDENTITY_MISMATCH", "PAGE_RESULT_UNVERIFIED",
+    "PAGE_RESULT_INCOMPLETE", "MODEL_SCHEMA_INVALID", "MODEL_TIMEOUT", "MODEL_RATE_LIMITED",
+    "MODEL_PROVIDER_FAILED", "MODEL_RESPONSE_TOO_LARGE", "IMAGE_INTEGRITY_ERROR", "IMAGE_EXPIRED",
+    "MAX_ATTEMPTS_REACHED"}
+PHOTO_BLOCKERS = {"PHOTO_CONFLICT", "COLLECTION_INCOMPLETE"} | PHOTO_RETAKE_BLOCKERS
 REVIEWER = "system:assignment-grading"
 REASON = "教师点击全部批改，系统按有效照片自动提取、判分并保存结果"
 
 
 def _extraction_failure_message(code):
     return {
-        "VISION_BUDGET_EXHAUSTED": "上次提取因视觉识别次数或费用额度不足被暂停；请联系维护人员调整额度后点击“全部批改”重试，无需重新上传照片",
-        "MODEL_USAGE_UNKNOWN": "上次识别用量未知，已暂停提取；核对模型用量后可点击“全部批改”重试",
+        "VISION_BUDGET_EXHAUSTED": "视觉识别次数或费用额度不足，已暂停提取；请联系维护人员调整额度后，在对应异常项重试，无需重新上传照片",
+        "MODEL_USAGE_UNKNOWN": "上次模型调用用量未知，自动重试已暂停；请联系维护人员核对用量后再处理，可直接人工判分",
         "MODEL_TIMEOUT": "视觉模型识别超时，可重新提取本页，无需重新上传照片",
         "MODEL_RATE_LIMITED": "视觉模型请求过于频繁，请稍后重新提取本页",
         "MODEL_AUTH_FAILED": "视觉模型认证失败，请联系维护人员检查识别服务密钥后重试",
@@ -92,13 +99,17 @@ def _plan(db, paper):
     if _photo_conflict(db, paper.id):
         return {"status": "needs_attention", "error_code": "PHOTO_CONFLICT",
                 "error_message": "该学生有重复或冲突照片，请先明确使用哪张答题页"}
-    complete = []
+    complete, partial = [], []
     for artifact in db.scalars(select(AnswerCardArtifact).join(AnswerPageCollection,
             AnswerPageCollection.artifact_id == AnswerCardArtifact.id)
             .where(AnswerCardArtifact.paper_instance_id == paper.id).order_by(AnswerCardArtifact.id)):
         view = answer_pages.collection_view(db, paper.id, artifact.id)
         if view["collection_ready"]:
             complete.append((artifact, view))
+        elif view["is_active"] and any(page["status"] == "uploaded" for page in view["pages"]):
+            partial.append((artifact, view))
+    if not complete and len(partial) == 1:
+        complete = partial
     if len(complete) != 1:
         return {"status": "needs_attention", "error_code": "MULTIPLE_COMPLETE_ARTIFACTS" if complete else "COLLECTION_INCOMPLETE",
                 "error_message": "有多套完整答题卡，请先明确本次批改使用哪套照片" if complete else "答题卡尚未收齐或照片已过期，请补齐后重试"}
@@ -144,21 +155,66 @@ def run_view(db, assignment_id, run_id):
     enabled()
     run = _run(db, assignment_id, run_id)
     jobs = _jobs(db, run.id)
+    attempts_by_submission = defaultdict(list)
+    for attempt in db.scalars(select(Attempt).where(Attempt.submission_id.in_(
+            [job.submission_id for job in jobs if job.submission_id]))):
+        attempts_by_submission[attempt.submission_id].append(attempt)
+    item_map = {item.id: item for item in db.scalars(select(PaperInstanceItem).where(
+        PaperInstanceItem.paper_instance_id.in_([job.paper_instance_id for job in jobs])))}
+    rendered, retry_count = [], 0
+    for job in jobs:
+        attempts = attempts_by_submission[job.submission_id]
+        issues = []
+        for attempt in attempts:
+            if attempt.grade_status != "needs_review":
+                continue
+            item = item_map[attempt.paper_instance_item_id]
+            raw = attempt.grading_details.get("recognition_issues", [])
+            for unit in raw or [{}]:
+                reason = {"ambiguous": "涂改答案无法辨认", "illegible": "字迹无法辨认",
+                          "missing": "答题页或作答区域缺失"}.get(unit.get("recognition_status"), "该题未能自动判定")
+                code = unit.get("issue_code")
+                issues.append({"order_no": item.order_no, "subquestion_no": unit.get("subquestion_no"),
+                    "blank_no": unit.get("blank_no"), "page_no": unit.get("page_no"),
+                    "message": _extraction_failure_message(code) if code else reason,
+                    "advice": "请对照答题卡原图或纸卷，直接人工判定本题正确或错误；已完成题目的成绩保留。"})
+        pages = extraction_pages(db, job)
+        retry_count += sum(page.get("workflow_status") == "retrying" for page in pages)
+        for task in db.scalars(select(AssessmentTask).where(AssessmentTask.id.in_(
+                [UUID(value) for value in job.snapshot.get("assessment_task_ids", [])]))):
+            retry_count += retrying(task)
+        effective_status = job.status
+        if job.status == "skipped" and issues:
+            effective_status = "needs_attention"
+        if job.status == "needs_attention" and attempts and not issues:
+            effective_status = "completed"
+        summary = {"total_count": len(attempts), "correct_count": sum(a.is_correct is True for a in attempts),
+            "incorrect_count": sum(a.is_correct is False for a in attempts),
+            "needs_review_count": sum(a.grade_status == "needs_review" for a in attempts)} if attempts else job.summary
+        rendered.append({"status": effective_status, "issues": issues, "pages": pages, "summary": summary})
+    display_jobs = [SimpleNamespace(status=row["status"], submission_id=job.submission_id) for row, job in zip(rendered, jobs)]
+    counts = _counts(display_jobs)
+    status = run.status if run.status in {"queued", "running", "cancelled"} else (
+        "needs_attention" if counts["attention_count"] else "completed")
     labels = {paper.id: student for paper, student in db.execute(select(PaperInstance, Student)
         .join(Student, Student.id == PaperInstance.student_id).where(PaperInstance.id.in_([j.paper_instance_id for j in jobs])))}
     return {"id": str(run.id), "assignment_id": str(run.assignment_id), "operation_id": str(run.operation_id),
-        "status": run.status, "revision_no": run.revision_no, **_counts(jobs),
+        "status": status, "revision_no": run.revision_no, **counts,
+        "workflow_status": "retrying" if retry_count else "processing" if status == "running" else status,
+        "retrying_count": retry_count,
         "created_at": run.created_at, "completed_at": run.completed_at,
-        "jobs": [{"id": str(j.id), "paper_instance_id": str(j.paper_instance_id), "status": j.status,
+        "jobs": [{"id": str(j.id), "paper_instance_id": str(j.paper_instance_id), "status": rendered[index]["status"],
             "student_code": labels[j.paper_instance_id].student_code,
             "student_name": labels[j.paper_instance_id].display_name,
             "artifact_id": str(j.artifact_id) if j.artifact_id else None,
             "submission_id": str(j.submission_id) if j.submission_id else None,
-            "error_code": j.error_code, "error_message": j.error_message, "summary": j.summary,
-            "pages": extraction_pages(db, j),
+            "error_code": j.error_code if rendered[index]["status"] != "completed" else None,
+            "error_message": j.error_message if rendered[index]["status"] != "completed" else None,
+            "summary": rendered[index]["summary"],
+            "pages": rendered[index]["pages"], "issues": rendered[index]["issues"],
             "grading_url": f"/paper-instances/{j.paper_instance_id}/grading",
             "recognition_url": f"/paper-instances/{j.paper_instance_id}/recognize" + (f"?artifact_id={j.artifact_id}" if j.artifact_id else "")}
-            for j in jobs]}
+            for index, j in enumerate(jobs)]}
 
 
 def extraction_pages(db, job):
@@ -189,6 +245,7 @@ def extraction_pages(db, job):
                 status, code = "failed", task.error_code
                 message = "本页提取已停止，可重新提取" if task.status == "cancelled" else _extraction_failure_message(code)
         result.append({"page_no": number, "status": status, "error_code": code, "error_message": message,
+            "workflow_status": "retrying" if task and retrying(task) else status,
             "task_id": str(task.id) if task else None, "task_revision_no": task.revision_no if task else None,
             "can_retry": bool(task and status == "failed" and not job.submission_id
                 and not vision_pages.binding_error(db, task, paper, artifact, collection, bindings)
@@ -258,6 +315,8 @@ def start_after_upload(db, assignment_id, batch_id, request):
     enabled()
     _assignment(db, assignment_id, lock=True)
     batch = answer_uploads.batch_row(db, assignment_id, batch_id, lock=True)
+    if batch.status == "cancelled":
+        raise AssessmentProblem("UPLOAD_CANCELLED", "本批上传已取消，请选择有效的上传批次", 422)
     previous = db.scalar(select(AssignmentGradingRun).where(AssignmentGradingRun.operation_id == batch.operation_id))
     scope = str(request.paper_instance_id) if request.paper_instance_id else None
     if previous:
@@ -284,6 +343,8 @@ def start_after_upload(db, assignment_id, batch_id, request):
     _event(run, "upload_and_grade", upload_batch_id=str(batch.id), paper_instance_id=scope,
         external_processing_authorized=True, automatic_grading_authorized=True)
     db.add(run); db.flush()
+    for image in db.scalars(select(AnswerUploadImage).where(AnswerUploadImage.batch_id == batch.id)):
+        answer_uploads._event(image, "automatic_retry_authorized", grading_run_id=str(run.id))
     for paper in papers:
         db.add(AssignmentGradingJob(run_id=run.id, paper_instance_id=paper.id, status="queued",
             snapshot={"upload_batch_id": str(batch.id)}))
@@ -302,7 +363,7 @@ def _bound_context(db, job):
     if _photo_conflict(db, paper.id):
         raise AssessmentProblem("PHOTO_CONFLICT", "该学生有重复或冲突照片，请先明确使用哪张答题页")
     view = answer_pages.collection_view(db, paper.id, artifact.id)
-    if (not view["collection_ready"] or collection.revision_no != job.snapshot["collection_revision"]
+    if (not view["is_active"] or collection.revision_no != job.snapshot["collection_revision"]
             or view["effective_input_sha256"] != job.snapshot["collection_input_sha256"]
             or artifact.manifest_sha256 != job.snapshot["manifest_sha256"]):
         raise AssessmentProblem("PAGE_INPUT_CHANGED", "照片已改变、缺页或过期，请核对后重试")
@@ -330,7 +391,7 @@ def advance(db, job, run):
         if batch is None or batch.status == "cancelled":
             _terminal(job, "cancelled", "UPLOAD_CANCELLED", "本批上传已取消")
             return
-        if batch.status in {"uploading", "queued", "running"} or _matching(db, run.assignment_id):
+        if batch.status in {"uploading", "queued", "running"}:
             return
         plan = _plan(db, db.get(PaperInstance, job.paper_instance_id))
         for key, value in plan.items():
@@ -351,16 +412,12 @@ def advance(db, job, run):
     if job.status == "extracting":
         tasks = list(db.scalars(select(VisionPageTask).where(VisionPageTask.id.in_(
             [UUID(value) for value in job.snapshot["vision_task_ids"]]))))
-        if len(tasks) != artifact.total_pages:
-            raise AssessmentProblem("PAGE_RESULT_INCOMPLETE", "提取任务未完整覆盖所有答题页")
         for task in tasks:
             recover_routed_result(db, task)
-        if any(task.status in {"failed", "stale", "cancelled"} for task in tasks):
-            error = next(task.error_code for task in tasks if task.status in {"failed", "stale", "cancelled"})
-            message = _extraction_failure_message(error)
-            raise AssessmentProblem(error or "PAGE_EXTRACTION_FAILED", message)
         if any(task.status in {"queued", "running"} for task in tasks):
             return
+        # Validate all available pages in the transcription service. Final failed
+        # pages become unresolved items while valid classmates/items proceed.
         output = answer_transcription.submit_automatic(db, paper.id, artifact.id, SimpleNamespace(
             expected_collection_revision=collection.revision_no, expected_input_sha256=view["effective_input_sha256"],
             reviewer=REVIEWER, reason=REASON), grading_run_id=run.id)
@@ -379,7 +436,7 @@ def advance(db, job, run):
     if config["equivalence"].get("provider") != "bailian" or config["equivalence"] != run.provider_config["equivalence"]:
         raise AssessmentProblem("EQUIVALENCE_CONFIG_INCOMPLETE", "规则成绩已保存，文本判断配置不可用或已改变，请处理后重试")
     paper_equivalence.schedule(db, paper.id, PaperEquivalenceRequest(expected_input_sha256=report["input_sha256"],
-        reviewer=REVIEWER, reason=REASON))
+        reviewer=REVIEWER, reason=REASON), automatic_run_id=run.id)
     report = paper_equivalence.preview(db, paper.id)
     candidates = [unit for unit in report["units"] if unit["eligible"]]
     job.snapshot = {**job.snapshot, "assessment_task_ids": [unit["task"]["id"] for unit in candidates if unit["task"]]}
@@ -435,7 +492,153 @@ def _finish_job(db, job, *, attention=False):
     job.summary = result.summary.model_dump()
     needs_review = result.summary.needs_review_count > 0
     _terminal(job, "needs_attention" if attention or needs_review else "completed",
-              "UNRESOLVED_ANSWERS" if needs_review else None, "等价模型尚未完成判分，点击全部批改可继续" if needs_review else None)
+              "UNRESOLVED_ANSWERS" if needs_review else None, "已保存可确定题目的成绩，剩余题目请直接人工判定对错" if needs_review else None)
+
+
+def resume_matching_jobs(db, batch):
+    return resume_photo_jobs(db, batch.assignment_id, batch=batch)
+
+
+def _resumable_photo_plan(db, job, assignment_id):
+    if job.submission_id or job.status != "needs_attention" or job.error_code not in PHOTO_BLOCKERS:
+        return None
+    latest = db.scalar(select(AssignmentGradingJob.id).join(AssignmentGradingRun).where(
+        AssignmentGradingJob.paper_instance_id == job.paper_instance_id)
+        .order_by(AssignmentGradingRun.created_at.desc(),
+                  AssignmentGradingRun.action_history[0]["at"].astext.desc().nulls_last(),
+                  AssignmentGradingRun.id.desc()).limit(1))
+    if latest != job.id:
+        return None
+    run = db.get(AssignmentGradingRun, job.run_id)
+    origin_id = job.snapshot.get("upload_batch_id") or (run.action_history[0].get("upload_batch_id") if run.action_history else None)
+    origin = db.get(AnswerUploadBatch, UUID(origin_id)) if origin_id else None
+    if origin is not None and origin.status == "cancelled":
+        return None
+    if db.scalar(select(VisionPageCall.id).where(VisionPageCall.task_id.in_(
+            [UUID(value) for value in job.snapshot.get("vision_task_ids", [])]),
+            VisionPageCall.usage["usage_status"].astext == "unknown").limit(1)):
+        return None
+    paper = db.get(PaperInstance, job.paper_instance_id)
+    student = db.get(Student, paper.student_id)
+    if (paper.assignment_id != assignment_id or paper.status != "published" or paper.invalidated_at
+            or student is None or student.archived_at):
+        return None
+    try:
+        plan = _plan(db, paper)
+    except AssessmentProblem:
+        return None
+    if plan["status"] != "queued":
+        return None
+    if (job.error_code in PHOTO_RETAKE_BLOCKERS and plan["artifact_id"] == job.artifact_id
+            and plan["snapshot"]["collection_revision"] == job.snapshot.get("collection_revision")):
+        return None
+    return plan
+
+
+def _authorized_photo_run(run, config):
+    return run.provider_config == config and any(event.get("automatic_grading_authorized") is True
+        and event.get("external_processing_authorized") is True for event in run.action_history)
+
+
+def photo_recovery_pending(db, assignment_id, paper_ids):
+    """Read-only hint; actual scheduling belongs to the worker/mutation."""
+    if not paper_ids:
+        return False
+    from app.services.account_tasks import active_owner
+    candidates = list(db.scalars(select(AssignmentGradingJob).join(AssignmentGradingRun)
+        .join(Assignment, Assignment.id == AssignmentGradingRun.assignment_id).where(
+        AssignmentGradingRun.assignment_id == assignment_id, AssignmentGradingRun.status == "needs_attention",
+        AssignmentGradingJob.paper_instance_id.in_(paper_ids), AssignmentGradingJob.submission_id.is_(None),
+        AssignmentGradingJob.status == "needs_attention", AssignmentGradingJob.error_code.in_(PHOTO_BLOCKERS),
+        active_owner(Assignment.teacher_id))))
+    config = _configs() if candidates else None
+    return any(_authorized_photo_run(db.get(AssignmentGradingRun, job.run_id), config)
+        and _resumable_photo_plan(db, job, assignment_id) is not None for job in candidates)
+
+
+def resume_photo_jobs(db, assignment_id, *, batch=None):
+    """Continue existing authorized work when its photo blocker is resolved.
+
+    Mutations/worker transactions call this, never a progress GET. A nonblocking
+    assignment lock avoids reversing the paper/collection/batch lock order in
+    photo callbacks; the worker reconciles a skipped callback after commit.
+    """
+    from app.services.account_tasks import active_owner
+    assignment = db.scalar(select(Assignment).where(Assignment.id == assignment_id,
+        active_owner(Assignment.teacher_id)).with_for_update(skip_locked=True))
+    if assignment is None or _matching(db, assignment_id):
+        return False
+    if db.scalar(select(AssignmentGradingRun.id).where(AssignmentGradingRun.assignment_id == assignment_id,
+            AssignmentGradingRun.status.in_(["queued", "running"]))):
+        return False
+    config = _configs()
+    runs = list(db.scalars(select(AssignmentGradingRun).where(
+        AssignmentGradingRun.assignment_id == assignment_id, AssignmentGradingRun.status == "needs_attention")
+        .order_by(AssignmentGradingRun.created_at.desc(), AssignmentGradingRun.id.desc())
+        .with_for_update(skip_locked=True)))
+    for run in runs:
+        if not _authorized_photo_run(run, config):
+            continue
+        resumed, sources = False, set()
+        for job in _jobs(db, run.id, lock=True):
+            plan = _resumable_photo_plan(db, job, assignment_id)
+            if plan is None:
+                continue
+            paper = db.get(PaperInstance, job.paper_instance_id)
+            source = batch
+            if source is None:
+                source = db.scalar(select(AnswerUploadBatch).join(AnswerUploadImage).where(
+                    AnswerUploadBatch.assignment_id == assignment_id, AnswerUploadBatch.status != "cancelled",
+                    AnswerUploadImage.paper_instance_id == paper.id, AnswerUploadImage.artifact_id == plan["artifact_id"],
+                    AnswerUploadImage.status == "matched")
+                    .order_by(AnswerUploadBatch.created_at.desc(), AnswerUploadBatch.id.desc()).limit(1))
+            for key, value in plan.items():
+                setattr(job, key, value)
+            if source:
+                job.snapshot = {**job.snapshot, "upload_batch_id": str(source.id)}
+                sources.add(str(source.id))
+            job.completed_at, job.next_poll_at = None, now()
+            job.error_code, job.error_message = None, None
+            _event(job, "matching_resumed", collection_revision=job.snapshot["collection_revision"])
+            resumed = True
+        if resumed:
+            run.status, run.completed_at, run.revision_no = "running", None, run.revision_no + 1
+            for source_id in sources:
+                _event(run, "matching_resumed", upload_batch_id=source_id,
+                       automatic_grading_authorized=True, external_processing_authorized=True)
+            if not sources:
+                _event(run, "matching_resumed", automatic_grading_authorized=True, external_processing_authorized=True)
+            db.flush()
+            return True
+    return False
+
+
+def resume_ready_photo_jobs(db):
+    """Bounded reconciliation also covers retakes and pre-handoff legacy runs."""
+    from app.services.account_tasks import active_owner
+    candidates = list(db.execute(select(AssignmentGradingJob.id, AssignmentGradingRun.assignment_id)
+        .join(AssignmentGradingRun).join(Assignment, Assignment.id == AssignmentGradingRun.assignment_id)
+        .where(AssignmentGradingRun.status == "needs_attention", AssignmentGradingJob.status == "needs_attention",
+            AssignmentGradingJob.submission_id.is_(None), AssignmentGradingJob.error_code.in_(PHOTO_BLOCKERS),
+            AssignmentGradingJob.next_poll_at <= now(), active_owner(Assignment.teacher_id))
+        .order_by(AssignmentGradingJob.next_poll_at, AssignmentGradingJob.id).limit(20)))
+    checked = set()
+    for job_id, assignment_id in candidates:
+        if assignment_id in checked:
+            continue
+        checked.add(assignment_id)
+        # No lock waits on a busy class; another worker will revisit it.
+        assignment = db.scalar(select(Assignment).where(Assignment.id == assignment_id).with_for_update(skip_locked=True))
+        if assignment is None:
+            continue
+        due = list(db.scalars(select(AssignmentGradingJob).join(AssignmentGradingRun).where(
+            AssignmentGradingRun.assignment_id == assignment_id, AssignmentGradingJob.status == "needs_attention",
+            AssignmentGradingJob.error_code.in_(PHOTO_BLOCKERS)).with_for_update(skip_locked=True)))
+        for job in due:
+            job.next_poll_at = now() + timedelta(seconds=10)
+        if resume_photo_jobs(db, assignment_id):
+            return True
+    return False
 
 
 def update_run(db, run_id):

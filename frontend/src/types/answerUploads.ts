@@ -20,6 +20,8 @@ export interface AnswerUploadImage {
 }
 
 export interface AnswerUploadSummary {
+  workflow_status?: string
+  retrying_count?: number
   paper_instance_id?: string | null
   id: string
   status: string
@@ -35,12 +37,15 @@ export interface AnswerUploadSummary {
 }
 
 export interface AnswerUploadBatch extends AnswerUploadSummary {
+  auto_resume_pending?: boolean
   grading_run_id?: string | null
   assignment_id: string
   images: AnswerUploadImage[]
 }
 
 export interface AnswerUploadStudent {
+  submission_id?: string | null
+  grading_status?: 'unsubmitted' | 'needs_review' | 'completed'
   paper_instance_id: string
   student_code: string
   student_name: string

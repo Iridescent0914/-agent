@@ -457,7 +457,7 @@ test('retake needs no review fields and targets the failed page', async ({ page 
   await page.getByLabel('选择多页照片', { exact: true }).setInputFiles({ name: 'retake.png', mimeType: 'image/png', buffer: png })
   await expect(page.locator('.ant-select').filter({ has: page.getByRole('combobox', { name: '照片 retake.png 的答题页编号' }) })).toContainText('答题页 2')
   await page.getByRole('button', { name: '上传所选照片（1 张）', exact: true }).click()
-  await expect(page.getByText('照片已更新，请返回整班批改，点击“全部批改”继续。', { exact: true })).toBeVisible()
+  await expect(page.getByText('照片已更新，已启动过的批改将在照片异常解除后自动继续，可返回整班批改查看进度。', { exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: '返回整班批改' })).toHaveAttribute('href', '/assignments/assignment-test/answer-uploads')
   expect(mock.uploads()).toBe(1)
   expect(mock.unexpected).toEqual([])

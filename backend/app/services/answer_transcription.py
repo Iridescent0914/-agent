@@ -33,51 +33,68 @@ def _head(db, collection, *, lock=False):
 
 def _capture(db, paper, artifact, collection, *, lock=False, automatic=False):
     view = answer_pages.collection_view(db, paper.id, artifact.id)
-    if not view["collection_ready"]:
+    if not view["collection_ready"] and not (automatic and view["is_active"]):
         _problem("COLLECTION_INCOMPLETE", "照片缺页、过期或试卷失效，请先补齐有效答题页")
     inventory = build_inventory(db, paper.id)
     specs = {s.slot_key: s.model_dump() for s in inventory.slots}
     bindings = vision_pages.page_bindings(db, artifact, collection)
-    pages, originals, seen = [], [], set()
+    pages, originals, seen, verified_pages = [], [], set(), 0
     for number in range(1, artifact.total_pages + 1):
-        binding = bindings[number]
-        task = vision_pages._latest(db, collection.id, binding["sha256"])
-        if task is None or task.status != "needs_review" or not task.result:
-            _problem("PAGE_RESULT_INCOMPLETE", f"答题页 {number} 尚无可用提取结果，请先完成逐页任务")
-        error = vision_pages.binding_error(db, task, paper, artifact, collection, bindings)
-        if error:
-            _problem(error, "提取结果已过期，请刷新照片及逐页任务")
+        binding = bindings.get(number)
+        task = vision_pages._latest(db, collection.id, binding["sha256"]) if binding else None
+        page_error, parsed, identity = None, None, {"status": "unknown"}
         try:
+            if task is None or task.status != "needs_review" or not task.result:
+                _problem(task.error_code if task and task.error_code else "PAGE_RESULT_INCOMPLETE",
+                         f"答题页 {number} 尚无可用提取结果")
+            error = vision_pages.binding_error(db, task, paper, artifact, collection, bindings)
+            if error:
+                _problem(error, "提取结果已过期，请刷新照片及逐页任务")
             parsed = parse_page_response(canonical_json({k: task.result[k] for k in (
                 "schema_version", "request_id", "page_token", "observed_identity", "answers")}), task.request_payload)
-        except (ValueError, KeyError, TypeError):
-            _problem("MODEL_SCHEMA_INVALID", "提取结果结构无效，请重新提取")
-        if automatic:
-            from app.services.page_extraction import automatic_result
-            parsed, identity = automatic_result(db, task)
-        else:
-            identity = identity_check(parsed, task.snapshot["expected_identity"])
-        if identity["status"] == "mismatch":
-            _problem("PAGE_IDENTITY_MISMATCH", f"答题页 {number} 的纸面编号不一致，请检查照片归属")
-        by_token = {a["slot_token"]: a for a in parsed["answers"]}
-        for slot in task.snapshot["slots"]:
+            if automatic:
+                from app.services.page_extraction import automatic_result
+                parsed, identity = automatic_result(db, task, allow_unreadable=True)
+            else:
+                identity = identity_check(parsed, task.snapshot["expected_identity"])
+            if identity["status"] == "mismatch":
+                _problem("PAGE_IDENTITY_MISMATCH", f"答题页 {number} 的纸面编号不一致，请检查照片归属")
+            verified_pages += 1
+        except (AssessmentProblem, ValueError, KeyError, TypeError) as exc:
+            if not automatic:
+                if isinstance(exc, AssessmentProblem):
+                    raise
+                _problem("MODEL_SCHEMA_INVALID", "提取结果结构无效，请重新提取")
+            if task and task.status in {"queued", "running"}:
+                _problem("PAGE_RESULT_INCOMPLETE", "答题页仍在处理或自动重试中")
+            page_error = exc.code if isinstance(exc, AssessmentProblem) else "MODEL_SCHEMA_INVALID"
+            parsed = None
+        by_token = {a["slot_token"]: a for a in parsed["answers"]} if parsed else {}
+        for slot in artifact.manifest["pages"][number - 1]["slots"]:
             key = slot["slot_key"]
             if key in seen or key not in specs or any(slot.get(k) != v for k, v in specs.get(key, {}).items()):
                 _problem("SLOT_SET_MISMATCH", "冻结页空位与当前试卷不一致，不能录入")
             seen.add(key)
-            raw = by_token[slot["slot_token"]]
+            raw = by_token.get(slot["slot_token"], {"recognition_status": "missing", "answer": None, "confidence": None})
             originals.append({**specs[key], "page_no": number,
                 "original_status": raw["recognition_status"], "original_answer": raw["answer"],
                 "confidence": raw["confidence"], "recognition_status": raw["recognition_status"],
-                "answer": raw["answer"]})
-        pages.append({"page_no": number, "task_id": str(task.id), "task_revision": task.revision_no,
-            "generation": task.generation, "binding_sha256": task.binding_sha256,
-            "image_id": str(task.image_id), "image_sha256": task.snapshot["image_sha256"],
-            "result_sha256": input_hash(task.result), "identity_check": identity,
-            "synthetic": task.provider == "fake" or task.result.get("synthetic") is not False,
-            "provider": task.provider, "model": task.model})
+                "answer": raw["answer"], **({"issue_code": page_error} if page_error else {})})
+        pages.append({"page_no": number, "task_id": str(task.id) if task else None,
+            "task_revision": task.revision_no if task else None, "generation": task.generation if task else None,
+            "binding_sha256": binding["sha256"] if binding else None,
+            "image_id": str(binding["image"].id) if binding else None,
+            "image_sha256": binding["image"].image_sha256 if binding else None,
+            "result_sha256": input_hash(task.result) if task and task.result else None, "identity_check": identity,
+            "synthetic": task is None or task.provider == "fake" or not task.result or task.result.get("synthetic") is not False,
+            "provider": task.provider if task else None, "model": task.model if task else None,
+            **({"error_code": page_error} if page_error else {})})
     if seen != set(specs) or not seen:
         _problem("SLOT_SET_MISMATCH", "整卷逐空结果不完整，不能将缺失空位当作留白")
+    if automatic and not verified_pages:
+        code = next((p.get("error_code") for p in pages if p.get("error_code")), "PAGE_RESULT_UNVERIFIED")
+        from app.services.assignment_grading import _extraction_failure_message
+        _problem(code, _extraction_failure_message(code))
     items = submission_workflow._items(db, paper.id)
     query = select(Question).where(Question.id.in_({i.question_id for i in items})).order_by(Question.id)
     if lock:
@@ -251,8 +268,6 @@ def submit_automatic(db, paper_id, artifact_id, request, *, grading_run_id):
     if (request.expected_collection_revision != collection.revision_no
             or request.expected_input_sha256 != evidence["collection_input_sha256"]):
         _problem("INPUT_STALE", "照片已变化，请重新发起批改")
-    if any(unit["recognition_status"] not in {"readable", "blank"} for unit in units):
-        _problem("ANSWERS_UNREADABLE", "部分答案无法辨认或有歧义，请处理异常答题页后重试")
     head = _head(db, collection, lock=True)
     if head:
         from app.services.paper_recognition_review import _snapshot
@@ -280,9 +295,12 @@ def _submit_head(db, paper, artifact, collection, head, request, *, grading_run_
     grouped = {}
     for unit in head.units:
         grouped.setdefault(unit["paper_instance_item_id"], []).append(unit)
-    answers = []
+    answers, unresolved = [], {}
     for item in submission_workflow._items(db, paper.id):
         units = grouped[str(item.id)]
+        issues = [u for u in units if u["recognition_status"] not in {"readable", "blank"}]
+        if grading_run_id and issues:
+            unresolved[str(item.id)] = issues
         blank = all(u["recognition_status"] == "blank" for u in units)
         if blank:
             answer = None
@@ -294,7 +312,7 @@ def _submit_head(db, paper, artifact, collection, head, request, *, grading_run_
                 _problem("ANSWER_STRUCTURE_CHANGED", "当前题目结构不能自动组装，请检查标准答案")
             answer = units[0]["answer"]
         answers.append(ManualAnswerIn(paper_instance_item_id=item.id, order_no=item.order_no,
-            response_status="blank" if blank else "answered", answer=answer))
+            response_status="blank" if answer is None else "answered", answer=answer))
     provenance = {"kind": "stage6_auto_grading" if grading_run_id else "stage6_transcription",
         **({"grading_run_id": str(grading_run_id), "acceptance_mode": "automatic"} if grading_run_id else {}),
         "transcription_id": str(head.id),
@@ -303,7 +321,8 @@ def _submit_head(db, paper, artifact, collection, head, request, *, grading_run_
         "reviewer": request.reviewer, "reason": request.reason}
     try:
         output = submission_workflow.create_confirmed_image_submission(db, paper.id, ManualSubmissionRequest(
-            student_id=paper.student_id, idempotency_key=f"s3e-{head.id}-{head.revision_no}", answers=answers), provenance)
+            student_id=paper.student_id, idempotency_key=f"s3e-{head.id}-{head.revision_no}", answers=answers), provenance,
+            unresolved=unresolved)
     except (submission_workflow.GradingValidation, submission_workflow.GradingConflict) as exc:
         _problem("GRADING_CONFLICT", str(exc), 422)
     head.submission_id = output.submission_id
@@ -323,7 +342,7 @@ def submission_provenance(db, submission):
     from app.services.assessment import now
     pages = []
     for page in head.evidence["pages"]:
-        image = db.get(AnswerPageImage, UUID(page["image_id"]))
+        image = db.get(AnswerPageImage, UUID(page["image_id"])) if page.get("image_id") else None
         base = f"/internal/stage6/paper-instances/{submission.paper_instance_id}/answer-card-artifacts/{head.evidence['artifact_id']}/page-collection"
         pages.append({"page_no": page["page_no"], "provider": page["provider"], "model": page["model"],
             "image_url": f"{base}/images/{image.id}" if image and answer_pages._available(image, now()) else None})

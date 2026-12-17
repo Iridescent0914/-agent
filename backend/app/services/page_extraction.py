@@ -95,7 +95,7 @@ def _unreadable_message(task, parsed):
     return f"第 {task.page_no} 页 · {'；'.join(details)}。{advice}"
 
 
-def automatic_result(db, task):
+def automatic_result(db, task, *, allow_unreadable=False):
     if task.provider == "fake" or not task.result or task.result.get("synthetic") is not False:
         raise AssessmentProblem("PAGE_RESULT_UNVERIFIED", "本页没有真实提取结果，请重新提取")
     try:
@@ -109,7 +109,7 @@ def automatic_result(db, task):
     if not real_result_call(db, task, parsed, routed=identity.get("source") == "matched_upload"):
         raise AssessmentProblem("PAGE_RESULT_UNVERIFIED", "本页缺少有效提取记录，请重新提取")
     message = _unreadable_message(task, parsed)
-    if message:
+    if message and not allow_unreadable:
         raise AssessmentProblem("ANSWERS_UNREADABLE", message)
     return parsed, identity
 
