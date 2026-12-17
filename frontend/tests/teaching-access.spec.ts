@@ -74,7 +74,7 @@ async function teaching(page: Page) {
       pending_review_count: 0, total_attempt_count: 0, latest_answered_at: null,
     }], total: 1, page: 1, page_size: 20 } })
     if (path === '/assignments') return route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 20 } })
-    if (path === '/grading/queue') return route.fulfill({ json: { items: [], total: 0 } })
+    if (path === '/grading/queue' || path === '/grading/assignments') return route.fulfill({ json: { items: [], total: 0 } })
     state.unexpected.push(`${method} ${path}`)
     return route.fulfill({ status: 500, json: { message: '未配置的离线测试请求' } })
   })

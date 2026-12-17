@@ -78,7 +78,8 @@ def next_candidate(db, lane, current):
     query = select(task.c.id.label("task_id"), Assignment.__table__.c.teacher_id.label("owner_id"),
         task.c.created_at.label("created_at"),
         (task.c.file_index if lane == "identity" else literal(0)).label("sequence")).select_from(parents).where(
-            eligible, active_owner(Assignment.__table__.c.teacher_id))
+            eligible, or_(task.c.next_attempt_at.is_(None), task.c.next_attempt_at <= current),
+            active_owner(Assignment.__table__.c.teacher_id))
     if lane == "identity":
         query = query.where(AnswerUploadBatch.__table__.c.status.in_(["queued", "running"]))
     candidates = query.subquery()

@@ -27,6 +27,7 @@ class VisionPageTask(Base):
     status: Mapped[str] = mapped_column(String(24), default="queued")
     revision_no: Mapped[int] = mapped_column(Integer, default=1)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     max_attempts: Mapped[int] = mapped_column(Integer)
     timeout_seconds: Mapped[int] = mapped_column(Integer)
     lease_seconds: Mapped[int] = mapped_column(Integer)
@@ -42,6 +43,7 @@ class VisionPageTask(Base):
         CheckConstraint("status IN ('queued','running','needs_review','failed','stale','cancelled')", name="ck_vision_page_task_status"),
         CheckConstraint("page_no BETWEEN 1 AND 100 AND generation > 0 AND revision_no > 0 AND attempt_count >= 0 AND max_attempts > 0 AND attempt_count <= max_attempts AND lease_seconds > timeout_seconds AND timeout_seconds > 0", name="ck_vision_page_task_counts"),
         Index("ix_vision_page_tasks_queue", "status", "created_at"),
+        Index("ix_vision_page_tasks_retry", "status", "next_attempt_at"),
         Index("ix_vision_page_tasks_collection", "collection_id", "page_no"),
     )
 

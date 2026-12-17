@@ -8,7 +8,7 @@ import json
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -18,11 +18,12 @@ from app.models import (
 )
 from app.schemas.submissions import (
     AttemptOut, AttemptReviewRequest, AttemptRevisionOut, GradingQueueItem,
-    GradingQueueOut, ManualAnswerIn, ManualSubmissionRequest, SubmissionCounts,
+    GradingQueueOut, GradingAssignmentItem, GradingAssignmentQueueOut,
+    ManualAnswerIn, ManualSubmissionRequest, SubmissionCounts,
     SubmissionDetailOut, SubmissionPaperItemOut, SubmissionRegradeRequest,
 )
 from app.services.assets import resolve_assets
-from app.services.grading import grade_answer
+from app.services.grading import GradeResult, grade_answer
 from app.services.paper_snapshots import published_knowledge_point_snapshot
 from app.services.profile_refresh import refresh_student_profiles
 from app.services.profile_evidence import attempt_problem
@@ -143,7 +144,7 @@ def _reference_details(
 def _recognition_details(details):
     # Confirmation/provenance survives later answer corrections and regrading.
     return {key: deepcopy(details[key]) for key in (
-        "recognition_reviewed", "recognition_accepted_automatically", "recognition_review_source", "answer_transcription",
+        "recognition_reviewed", "recognition_accepted_automatically", "recognition_review_source", "answer_transcription", "recognition_issues",
     ) if key in details}
 
 
@@ -330,13 +331,16 @@ def create_manual_submission(db: Session, paper_id: UUID,
     return _create_graded_submission(db, paper_id, request)
 
 
-def create_confirmed_image_submission(db, paper_id, request, provenance):
+def create_confirmed_image_submission(db, paper_id, request, provenance, *, unresolved=None):
     """Internal bridge only, called after S3-E validates and locks all evidence."""
-    return _create_graded_submission(db, paper_id, request, transcription=provenance)
+    return _create_graded_submission(db, paper_id, request, transcription=provenance, unresolved=unresolved)
 
 
-def _create_graded_submission(db, paper_id, request, *, transcription=None):
+def _create_graded_submission(db, paper_id, request, *, transcription=None, unresolved=None):
     automatic = bool(transcription and transcription.get("kind") == "stage6_auto_grading")
+    if unresolved and not automatic:
+        raise GradingValidation("unresolved answers require authorized automatic grading")
+    unresolved = unresolved or {}
     initial_paper = db.get(PaperInstance, paper_id)
     if initial_paper is None:
         raise LookupError("paper instance not found")
@@ -406,8 +410,12 @@ def _create_graded_submission(db, paper_id, request, *, transcription=None):
         result = grade_answer(
             answer.answer, reference_answer, reference_rule,
             response_status=answer.response_status,
-        )
+        ) if str(item.id) not in unresolved else GradeResult(
+            normalized_answer=None, grade_status="needs_review", is_correct=None,
+            reason_code="recognition_unresolved", match_type=reference_rule.get("answer_match_type", "exact"))
         grading_details = result.details()
+        if str(item.id) in unresolved:
+            grading_details["recognition_issues"] = deepcopy(unresolved[str(item.id)])
         if transcription:
             grading_details = {**grading_details, "recognition_reviewed": not automatic,
                 "recognition_accepted_automatically": automatic,
@@ -424,7 +432,8 @@ def _create_graded_submission(db, paper_id, request, *, transcription=None):
             student_answer=answer.answer, normalized_answer=result.normalized_answer,
             grading_details=grading_details, grade_status=result.grade_status,
             is_correct=result.is_correct, ocr_confidence=None,
-            recognition_status=("blank" if answer.response_status == "blank" else "readable") if transcription else None,
+            recognition_status="illegible" if str(item.id) in unresolved else (
+                ("blank" if answer.response_status == "blank" else "readable") if transcription else None),
             manual_override=False, revision_no=1, answered_at=answered_at,
             reviewed_at=answered_at if transcription and not automatic else None,
         )
@@ -600,6 +609,8 @@ def regrade_submission(
         question = questions.get(attempt.question_id)
         if item is None or question is None:
             raise GradingValidation("attempt grading ownership is incomplete")
+        if attempt.grade_status == "needs_review" and attempt.grading_details.get("recognition_issues"):
+            continue
         if question.archived_at is not None or question.grading_readiness != "machine_ready":
             continue
         answer_rule = _question_answer_rule(question)
@@ -664,7 +675,8 @@ def revision_history(db: Session, attempt_id: UUID) -> list[AttemptRevisionOut]:
 
 def grading_queue(db: Session, *, offset: int = 0, limit: int = 100,
                   status: str | None = None,
-                  class_id: UUID | None = None) -> GradingQueueOut:
+                  class_id: UUID | None = None,
+                  assignment_id: UUID | None = None) -> GradingQueueOut:
     item_counts = (
         select(
             PaperInstanceItem.paper_instance_id.label("paper_id"),
@@ -704,6 +716,8 @@ def grading_queue(db: Session, *, offset: int = 0, limit: int = 100,
     )
     if class_id is not None:
         query = query.where(Assignment.class_id == class_id)
+    if assignment_id is not None:
+        query = query.where(Assignment.id == assignment_id)
     if status == "unsubmitted":
         query = query.where(Submission.id.is_(None))
     elif status == "needs_review":
@@ -737,3 +751,58 @@ def grading_queue(db: Session, *, offset: int = 0, limit: int = 100,
             submitted_at=submission.submitted_at if submission else None,
         ))
     return GradingQueueOut(items=output, total=total)
+
+
+def grading_assignment_queue(db: Session, *, offset: int = 0, limit: int = 50,
+                             status: str | None = None,
+                             class_id: UUID | None = None) -> GradingAssignmentQueueOut:
+    """Paginate published assignments, never individual students before grouping.
+
+    Counts use the same visible versions as grading_queue, including submitted
+    historical papers. Historical versions are explicitly counted separately.
+    """
+    pending_counts = (
+        select(Attempt.submission_id.label("submission_id"),
+               func.count(Attempt.id).label("pending_count"))
+        .where(Attempt.grade_status == "needs_review")
+        .group_by(Attempt.submission_id).subquery()
+    )
+    pending = func.coalesce(pending_counts.c.pending_count, 0)
+    unsubmitted = func.sum(case((Submission.id.is_(None), 1), else_=0))
+    needs_review = func.sum(case((Submission.id.is_not(None) & (pending > 0), 1), else_=0))
+    completed = func.sum(case((Submission.id.is_not(None) & (pending == 0), 1), else_=0))
+    query = (
+        select(
+            Assignment.id.label("assignment_id"), Assignment.title.label("assignment_title"),
+            Assignment.class_id, SchoolClass.name.label("class_name"),
+            func.count(func.distinct(Student.id)).label("student_count"),
+            func.count(PaperInstance.id).label("paper_count"),
+            unsubmitted.label("unsubmitted_count"), needs_review.label("needs_review_count"),
+            completed.label("completed_count"),
+            func.sum(case((PaperInstance.invalidated_at.is_not(None), 1), else_=0)).label("history_count"),
+            func.max(PaperInstance.published_at).label("latest_published_at"),
+        )
+        .select_from(PaperInstance)
+        .join(Assignment, Assignment.id == PaperInstance.assignment_id)
+        .outerjoin(SchoolClass, SchoolClass.id == Assignment.class_id)
+        .join(Student, Student.id == PaperInstance.student_id)
+        .outerjoin(Submission, Submission.paper_instance_id == PaperInstance.id)
+        .outerjoin(pending_counts, pending_counts.c.submission_id == Submission.id)
+        .where(PaperInstance.status == "published",
+               or_(PaperInstance.invalidated_at.is_(None), Submission.id.is_not(None)))
+        .group_by(Assignment.id, SchoolClass.id)
+    )
+    if class_id is not None:
+        query = query.where(Assignment.class_id == class_id)
+    if status == "unsubmitted":
+        query = query.having(unsubmitted > 0)
+    elif status == "needs_review":
+        query = query.having(needs_review > 0)
+    elif status == "completed":
+        query = query.having(completed == func.count(PaperInstance.id))
+    total = int(db.scalar(select(func.count()).select_from(query.subquery())) or 0)
+    rows = db.execute(query.order_by(func.max(PaperInstance.published_at).desc(), Assignment.id)
+                      .offset(offset).limit(limit)).mappings().all()
+    return GradingAssignmentQueueOut(
+        items=[GradingAssignmentItem(**row) for row in rows], total=total,
+    )

@@ -146,6 +146,8 @@ def finish(claim, raw, parsed, error, session_factory=SessionLocal, *, truncated
             task.status, task.error_code = "stale", stale
         elif error:
             task.status, task.error_code = "failed", error
+            from app.services.teaching_retry import schedule_retry
+            schedule_retry(task, error, call.usage, authorized=bool(task.snapshot.get("external_processing_authorization")))
         else:
             # Even a synthetic test adapter that returns readable values and all
             # correct IDs cannot authorize transcription confirmation or grading.

@@ -172,6 +172,10 @@ def finish(claim, raw, parsed, error, session_factory=SessionLocal, *, usage=Non
         image.revision_no += 1
         image.error_code = error
         image.status = "failed" if error else "identified"
+        if error:
+            from app.services.teaching_retry import schedule_retry
+            schedule_retry(image, error, call.usage, authorized=any(
+                event.get("action") == "automatic_retry_authorized" for event in image.action_history))
         if not error:
             image.observed_identity = parsed["observed_identity"]
         # Attachment runs in another transaction. A routing failure must never

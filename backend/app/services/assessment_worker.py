@@ -157,6 +157,9 @@ def finish(claim: Claim, raw: str | None, parsed: dict | None, error: str | None
             task.status, task.error_code = "stale", stale
         elif error:
             task.status, task.error_code = "failed", error
+            from app.services.teaching_retry import schedule_retry
+            schedule_retry(task, error, call.usage, authorized=any(
+                event.get("action") == "automatic_retry_authorized" for event in task.action_history))
         else:
             task.status, task.result, task.error_code = "succeeded", parsed, None
 

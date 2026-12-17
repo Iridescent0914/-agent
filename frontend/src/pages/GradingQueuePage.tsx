@@ -4,100 +4,95 @@ import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { apiGet, queryString } from '../api/client'
 import type { ClassSummary } from '../types'
-import type { GradingQueue, GradingQueueItem, GradingStatus } from '../types/submission'
+import type { GradingAssignmentItem, GradingAssignmentQueue } from '../types/submission'
 
-const statusLabels: Record<GradingStatus, string> = {
-  unsubmitted: '未录入', needs_review: '待复核', completed: '已完成',
-}
+const statusOptions = [
+  { value: 'unsubmitted', label: '含未批改' },
+  { value: 'needs_review', label: '含需人工处理' },
+  { value: 'completed', label: '全部完成' },
+]
 
 export function GradingQueuePage() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const requestedStatus = searchParams.get('status')
   const [classes, setClasses] = useState<ClassSummary[]>([])
-  const [classId, setClassId] = useState<string>()
   const [classesLoading, setClassesLoading] = useState(true)
-  const [data, setData] = useState<GradingQueue>({ items: [], total: 0 })
-  const [status, setStatus] = useState<GradingStatus | undefined>(
-    requestedStatus === 'unsubmitted' || requestedStatus === 'needs_review' || requestedStatus === 'completed' ? requestedStatus : undefined,
-  )
-  const [loading, setLoading] = useState(true)
+  const [classesError, setClassesError] = useState<string | null>(null)
+  const [data, setData] = useState<GradingAssignmentQueue>({ items: [], total: 0 })
+  const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(50)
-  const load = () => {
-    if (!classId) {
-      setData({ items: [], total: 0 })
-      setLoading(classesLoading)
-      return
-    }
-    setLoading(true); setError(null)
-    apiGet<GradingQueue>(`/grading/queue${queryString({
-      class_id: classId, status, offset: (page - 1) * pageSize, limit: pageSize,
-    })}`)
-      .then(setData).catch((reason) => setError((reason as Error).message)).finally(() => setLoading(false))
-  }
-  const updateSearchParams = (nextClassId: string | undefined, nextStatus: GradingStatus | undefined) => {
-    const next: Record<string, string> = {}
-    if (nextClassId) next.class_id = nextClassId
-    if (nextStatus) next.status = nextStatus
-    setSearchParams(next, { replace: true })
-  }
+  const [pageSize, setPageSize] = useState(20)
+  const [reload, setReload] = useState(0)
+  const requestedStatus = searchParams.get('status')
+  const status = statusOptions.some(item => item.value === requestedStatus) ? requestedStatus! : undefined
+  const selectedClass = classes.find(item => item.id === searchParams.get('class_id'))
+    ?? classes.find(item => item.student_count > 0) ?? classes[0]
+  const classId = selectedClass?.id
+
   useEffect(() => {
-    apiGet<ClassSummary[]>('/classes')
-      .then((items) => {
-        setClasses(items)
-        const requested = searchParams.get('class_id')
-        const selected = items.find((item) => item.id === requested)
-          ?? items.find((item) => item.student_count > 0)
-          ?? items[0]
-        if (selected) {
-          setClassId(selected.id)
-          updateSearchParams(selected.id, status)
-        }
-      })
-      .catch((reason) => setError((reason as Error).message))
-      .finally(() => setClassesLoading(false))
-  }, [])
-  useEffect(load, [classId, classesLoading, status, page, pageSize])
-  const columns: ColumnsType<GradingQueueItem> = [
-    { title: '作业', dataIndex: 'assignment_title' },
-    { title: '班级', dataIndex: 'class_name', width: 150, render: (value) => value || '未设置' },
-    { title: '学生', render: (_, row) => `${row.student_code} · ${row.student_name}` },
-    { title: '版本', width: 80, render: (_, row) => `v${row.version_no}` },
-    { title: '实例码', dataIndex: 'instance_code', width: 150 },
-    { title: '题量', dataIndex: 'item_count', width: 70 },
-    { title: '批改状态', width: 110, render: (_, row) => <Tag color={row.grading_status === 'completed' ? 'green' : row.grading_status === 'needs_review' ? 'orange' : 'blue'}>{statusLabels[row.grading_status]}{row.needs_review_count ? ` ${row.needs_review_count}` : ''}</Tag> },
-    { title: '试卷状态', width: 100, render: (_, row) => <Tag color={row.is_active ? 'green' : 'default'}>{row.is_active ? '有效' : '历史版本'}</Tag> },
-    { title: '操作', width: 100, render: (_, row) => <Link to={`/paper-instances/${row.paper_instance_id}/grading`}>{row.grading_status === 'unsubmitted' ? '录入答案' : '查看批改'}</Link> },
+    const controller = new AbortController()
+    setClassesLoading(true); setClassesError(null)
+    apiGet<ClassSummary[]>('/classes', controller.signal)
+      .then(items => { if (!controller.signal.aborted) setClasses(items) })
+      .catch(reason => { if (!controller.signal.aborted) setClassesError((reason as Error).message) })
+      .finally(() => { if (!controller.signal.aborted) setClassesLoading(false) })
+    return () => controller.abort()
+  }, [reload])
+
+  useEffect(() => {
+    if (!classId || searchParams.get('class_id') === classId) return
+    const next = new URLSearchParams(searchParams)
+    next.set('class_id', classId)
+    setSearchParams(next, { replace: true })
+  }, [classId, searchParams, setSearchParams])
+
+  useEffect(() => {
+    if (!classId || classesLoading || classesError) { setData({ items: [], total: 0 }); setLoading(false); return }
+    const controller = new AbortController()
+    setLoading(true); setError(null); setData({ items: [], total: 0 })
+    apiGet<GradingAssignmentQueue>(`/grading/assignments${queryString({
+      class_id: classId, status, offset: (page - 1) * pageSize, limit: pageSize,
+    })}`, controller.signal)
+      .then(value => { if (!controller.signal.aborted) setData(value) })
+      .catch(reason => { if (!controller.signal.aborted) setError((reason as Error).message) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [classId, classesLoading, classesError, status, page, pageSize, reload])
+
+  const columns: ColumnsType<GradingAssignmentItem> = [
+    { title: '本批作业', render: (_, row) => <Link to={`/grading/assignments/${row.assignment_id}${queryString({ class_id: classId })}`}>{row.assignment_title}</Link> },
+    { title: '班级', dataIndex: 'class_name', width: 150, render: value => value || '未设置' },
+    { title: '学生人数', dataIndex: 'student_count', width: 90 },
+    { title: '试卷份数', width: 130, render: (_, row) => <Space direction="vertical" size={0}>
+      <span>{row.paper_count} 份</span>{row.history_count > 0 && <Typography.Text type="secondary">含历史版本 {row.history_count} 份</Typography.Text>}
+    </Space> },
+    { title: '批改情况', width: 260, render: (_, row) => <Space wrap size="small">
+      <Tag color="green">已完成 {row.completed_count}</Tag>
+      {row.unsubmitted_count > 0 && <Tag color="blue">未批改 {row.unsubmitted_count}</Tag>}
+      {row.needs_review_count > 0 && <Tag color="orange">需人工处理 {row.needs_review_count}</Tag>}
+    </Space> },
+    { title: '操作', width: 220, render: (_, row) => <Space wrap>
+      <Link to={`/grading/assignments/${row.assignment_id}${queryString({ class_id: classId })}`}>查看批改</Link>
+      <Link to={`/assignments/${row.assignment_id}/answer-uploads`}>批量录入答案</Link>
+    </Space> },
   ]
   return <Space direction="vertical" size="large" className="page-stack grading-workspace">
-    {error && <Alert type="error" showIcon message="加载失败" description={error} action={<Button onClick={load}>重试</Button>} />}
+    {(classesError || error) && <Alert type="error" showIcon message="加载失败" description={classesError || error} action={<Button onClick={() => setReload(value => value + 1)}>重试</Button>} />}
     <div className="student-heading">
-      <div><Typography.Title level={2}>作业批改</Typography.Title><Typography.Text type="secondary">手动录入、确定性判分与人工复核</Typography.Text></div>
+      <div><Typography.Title level={2}>作业批改</Typography.Title><Typography.Text type="secondary">每批作业一个入口，进入后查看本批学生的批改情况；批量录入答案可上传全班答题卡并自动批改。</Typography.Text></div>
       <Space wrap>
-        <Select
-          aria-label="班级"
-          loading={classesLoading}
-          placeholder="请选择班级"
-          value={classId}
-          onChange={(value) => {
-            setClassId(value); setPage(1); updateSearchParams(value, status)
-          }}
-          options={classes.map((item) => ({
-            value: item.id, label: `${item.name}（${item.student_count}人）`,
-          }))}
-          style={{ width: 220 }}
-        />
-        <Select allowClear placeholder="全部状态" value={status} onChange={(value) => {
-          setStatus(value); setPage(1); updateSearchParams(classId, value)
-        }} options={Object.entries(statusLabels).map(([value, label]) => ({ value, label }))} style={{ width: 150 }} />
+        <Select aria-label="班级" loading={classesLoading} placeholder="请选择班级" value={classId}
+          onChange={value => { setPage(1); setSearchParams({ class_id: value, ...(status ? { status } : {}) }, { replace: true }) }}
+          options={classes.map(item => ({ value: item.id, label: `${item.name}（${item.student_count}人）` }))} style={{ width: 220 }} />
+        <Select aria-label="批次状态" allowClear placeholder="全部状态" value={status}
+          onChange={value => { setPage(1); setSearchParams({ ...(classId ? { class_id: classId } : {}), ...(value ? { status: value } : {}) }, { replace: true }) }}
+          options={statusOptions} style={{ width: 170 }} />
       </Space>
     </div>
-    <Card className="table-card"><Table rowKey="paper_instance_id" loading={loading} columns={columns} dataSource={data.items} pagination={{
-      current: page, pageSize, total: data.total, showSizeChanger: true,
-      pageSizeOptions: [20, 50, 100, 200], showTotal: (total) => `共 ${total} 份试卷`,
-    }} onChange={(pagination) => {
-      setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 50)
-    }} scroll={{ x: 900 }} /></Card>
+    <Card className="table-card"><Table rowKey="assignment_id" loading={loading || classesLoading} columns={columns} dataSource={data.items}
+      locale={{ emptyText: '当前班级暂无符合条件的已发布作业' }} pagination={{
+        current: page, pageSize, total: data.total, showSizeChanger: true,
+        pageSizeOptions: [20, 50, 100, 200], showTotal: total => `共 ${total} 批作业`,
+      }} onChange={pagination => { setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 20) }} scroll={{ x: 1050 }} /></Card>
   </Space>
 }

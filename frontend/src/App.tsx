@@ -18,6 +18,7 @@ const PaperInstancePage = lazy(() => import('./pages/PaperInstancePage').then((m
 const PaperPrintPage = lazy(() => import('./pages/PaperPrintPage').then((module) => ({ default: module.PaperPrintPage })))
 const RecognitionPage = lazy(() => import('./pages/RecognitionPage').then((module) => ({ default: module.RecognitionPage })))
 const GradingQueuePage = lazy(() => import('./pages/GradingQueuePage').then((module) => ({ default: module.GradingQueuePage })))
+const AssignmentGradingPage = lazy(() => import('./pages/AssignmentGradingPage').then((module) => ({ default: module.AssignmentGradingPage })))
 const PaperGradingPage = lazy(() => import('./pages/PaperGradingPage').then((module) => ({ default: module.PaperGradingPage })))
 const QuestionDetailPage = lazy(() => import('./pages/QuestionDetailPage').then((module) => ({ default: module.QuestionDetailPage })))
 const QuestionListPage = lazy(() => import('./pages/QuestionListPage').then((module) => ({ default: module.QuestionListPage })))
@@ -64,6 +65,7 @@ export default function App() {
           <Route path="/paper-instances/:paperInstanceId/recognize" element={<RecognitionPage />} />
           <Route path="/paper-instances/:paperInstanceId" element={<PaperInstancePage />} />
           <Route path="/grading" element={<GradingQueuePage />} />
+          <Route path="/grading/assignments/:assignmentId" element={<AssignmentGradingPage />} />
           <Route path="/paper-instances/:paperInstanceId/grading" element={<PaperGradingPage />} />
           <Route path="*" element={<AccountHome />} />
           </Route>
