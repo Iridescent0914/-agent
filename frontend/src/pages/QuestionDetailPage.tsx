@@ -1,8 +1,8 @@
 import { ArrowLeftOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Descriptions, Divider, Empty, Select, Skeleton, Space, Tag, Typography, message } from 'antd'
+import { Alert, Button, Card, Descriptions, Divider, Empty, Skeleton, Space, Tag, Typography } from 'antd'
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { apiGet, apiPut } from '../api/client'
+import { apiGet } from '../api/client'
 import { AnswerView } from '../components/AnswerView'
 import { QuestionReviewEditor } from '../components/QuestionReviewEditor'
 import { RichQuestionText } from '../components/RichQuestionText'
@@ -51,42 +51,6 @@ function describeImportIssue(issue: string) {
   return importIssueLabel[issue] || `其他导入问题：${issue}`
 }
 
-interface ExamPointOption { id: string; name: string; is_default: boolean }
-
-function ExamPointSelector({ question, onUpdated }: { question: QuestionDetail; onUpdated: (value: QuestionDetail) => void }) {
-  const [options, setOptions] = useState<ExamPointOption[]>([])
-  const [selected, setSelected] = useState(question.exam_point_id)
-  const [saving, setSaving] = useState(false)
-  const [messageApi, contextHolder] = message.useMessage()
-  useEffect(() => {
-    const controller = new AbortController()
-    apiGet<ExamPointOption[]>(`/exam-points/knowledge/${encodeURIComponent(question.main_knowledge_point.code)}`, controller.signal)
-      .then(setOptions)
-      .catch((reason: Error) => { if (reason.name !== 'AbortError') messageApi.error(reason.message) })
-    return () => controller.abort()
-  }, [question.main_knowledge_point.code, messageApi])
-  useEffect(() => setSelected(question.exam_point_id), [question.exam_point_id])
-  const save = async () => {
-    setSaving(true)
-    try {
-      const updated = await apiPut<QuestionDetail>(`/questions/${question.id}/exam-point`,
-        { exam_point_id: selected, expected_review_revision: question.review_revision })
-      onUpdated(updated)
-      messageApi.success('题目考点已更新')
-    } catch (reason) {
-      messageApi.error((reason as Error).message)
-    } finally {
-      setSaving(false)
-    }
-  }
-  return <Space wrap>{contextHolder}
-    <Select value={selected} onChange={setSelected} style={{ minWidth: 200 }}
-      options={options.map(point => ({ value: point.id, label: `${point.name}${point.is_default ? '（默认）' : ''}` }))} />
-    <Button type="primary" disabled={selected === question.exam_point_id} loading={saving} onClick={() => void save()}>保存考点</Button>
-    <Link to="/knowledge-exam-tree">管理考点树</Link>
-  </Space>
-}
-
 export function QuestionDetailPage() {
   const { teacher } = useTeachingAccess()
   const isAdmin = teacher?.is_admin === true
@@ -130,20 +94,22 @@ export function QuestionDetailPage() {
               showIcon
               message="这道题不会进入自动组卷"
               description={
-                question.question_type === 'choice' || question.question_type === 'fill_blank'
-                  ? '老师可以编辑或确认结构化答案；保存审核草稿并通过校验后，可确认进入自动组卷池。'
-                  : '选择题、填空题和判断题可审核入池；计算题、解答题的参考解答由教师人工评分。'
+                question.question_type === 'choice' || question.question_type === 'fill_blank' || question.question_type === 'true_false'
+                  ? '请在“编辑题目内容”中填写参考答案和判分项，再确认进入自动组卷池。'
+                  : '计算题、解答题的参考解答由教师人工评分，暂不进入日常自动组卷池。'
               }
             />
           )}
           {question.answer_normalization_rule.final_answer_only === true && <Alert type="info" showIcon message="保留最终答案匹配能力，供后续视觉识别专项验证；本题不进入日常自动组卷池，不参与当前画像评分。含 n 的表达式按 n 为正整数核对等价性，不评计算过程分。" />}
-          {isAdmin && (question.question_type === 'choice' || question.question_type === 'fill_blank' || question.question_type === 'true_false') && (
+          {isAdmin && (question.question_type === 'choice' || question.question_type === 'fill_blank' || question.question_type === 'true_false'
+            || (question.question_type === 'calculation' && question.grading_readiness === 'machine_ready'
+              && question.answer_normalization_rule.final_answer_only === true)) && (
               <div className={'question-review-action' + (question.grading_readiness === 'machine_ready' ? ' is-ready' : '')}>
                 <QuestionReviewEditor question={question} onUpdated={setQuestion} />
                 <Typography.Text type="secondary">
                   {question.grading_readiness === 'machine_ready'
-                    ? '撤回后可修改答案，重新校验通过后再次入池'
-                    : '可先保存草稿，校验无误后再确认入池'}
+                    ? '撤回只改变新作业的选题资格；修改题目和答案请使用“编辑题目内容”。'
+                    : '确认时只校验已经在“编辑题目内容”中保存的答案。'}
                 </Typography.Text>
               </div>
           )}
@@ -167,7 +133,7 @@ export function QuestionDetailPage() {
             <Descriptions.Item label="章">{question.chapter.name}</Descriptions.Item>
             <Descriptions.Item label="主属节">{question.section}</Descriptions.Item>
             <Descriptions.Item label="节内主属 KP">{question.main_knowledge_point.name}</Descriptions.Item>
-            <Descriptions.Item label="考点">{isAdmin ? <ExamPointSelector question={question} onUpdated={setQuestion} /> : question.exam_point_name}</Descriptions.Item>
+            <Descriptions.Item label="考点">{question.exam_point_name}</Descriptions.Item>
             <Descriptions.Item label="核心素养">{question.core_literacy}</Descriptions.Item>
             <Descriptions.Item label="是否为必做题">{question.is_required ? '是' : '否'}</Descriptions.Item>
             <Descriptions.Item label={sourceNumberLabel[question.source_number_kind]}>{question.source_question_number}</Descriptions.Item>
@@ -183,7 +149,9 @@ export function QuestionDetailPage() {
             </>
           )}
           <Typography.Title level={5}>参考答案原文</Typography.Title>
-          <RichQuestionText text={question.reference_answer_raw} assets={question.assets} />
+          {question.reference_answer_raw
+            ? <RichQuestionText text={question.reference_answer_raw} assets={question.assets} />
+            : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="尚未填写参考答案" />}
           <Typography.Title level={5}>解析</Typography.Title>
           {question.solution ? <RichQuestionText text={question.solution} assets={question.assets} /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无解析" />}
           <Typography.Title level={5}>易错分析</Typography.Title>

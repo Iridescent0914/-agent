@@ -37,7 +37,7 @@ export function MathTextEditor({
     const token = `\\(${clean}\\)`
     const next = `${value.slice(0, start)}${token}${value.slice(end)}`
     if (next.length > maxLength) {
-      message.error(`题干不能超过 ${maxLength} 个字符`)
+      message.error(`内容不能超过 ${maxLength} 个字符`)
       return
     }
     onChange?.(next)
@@ -63,7 +63,7 @@ export function MathTextEditor({
         <Typography.Text type='secondary'>公式将以可编辑的 LaTeX 形式保存，不再转成图片。</Typography.Text>
       </Space>
       <Modal
-        title='插入题干公式'
+        title='插入公式'
         open={formulaOpen}
         okText='插入公式'
         cancelText='取消'
@@ -75,8 +75,8 @@ export function MathTextEditor({
           value={formula}
           onChange={setFormula}
           outputFormat='latex'
-          ariaLabel='题干公式'
-          sourceLabel='将插入题干的 LaTeX'
+          ariaLabel='待插入公式'
+          sourceLabel='将插入文本的 LaTeX'
         />
       </Modal>
     </Space>

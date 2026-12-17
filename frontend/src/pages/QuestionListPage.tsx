@@ -165,9 +165,9 @@ export function QuestionListPage() {
       width: 210,
       fixed: 'right',
       render: (_, record) => {
-        const canEdit = isAdmin && (record.question_type === 'choice' || record.question_type === 'fill_blank' || record.question_type === 'true_false')
+        const canEdit = isAdmin
         const isPending = record.grading_readiness === 'raw_answer_only'
-        const label = canEdit ? (isPending ? '去审核' : '撤回/编辑') : '查看'
+        const label = canEdit ? '查看/编辑' : '查看'
         return <Space>
           <Link to={`/questions/${record.id}`}>
             <Button

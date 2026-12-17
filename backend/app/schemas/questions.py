@@ -85,8 +85,11 @@ class QuestionUpdateRequest(BaseModel):
     section: str | None = Field(default=None, min_length=1, max_length=255)
     question_text: str = Field(min_length=1, max_length=10000)
     options: list[str] | None = Field(default=None, min_length=2, max_length=8)
-    reference_answer_raw: str = Field(min_length=1, max_length=5000)
+    reference_answer_raw: str = Field(default='', max_length=5000)
     main_knowledge_point_code: str = Field(min_length=1, max_length=160)
+    exam_point_id: uuid.UUID | None = None
+    answer_items: list[QuestionAnswerItemInput] | None = Field(default=None, min_length=1, max_length=50)
+    answer_items_draft: list[QuestionAnswerItemDraftInput] | None = Field(default=None, min_length=1, max_length=50)
     solution: str | None = Field(default=None, max_length=10000)
     wrong_analysis: str | None = Field(default=None, max_length=10000)
     estimated_score_rate: str | None = Field(default=None, max_length=64)
@@ -97,7 +100,7 @@ class QuestionUpdateRequest(BaseModel):
     assets: list[QuestionAssetInput] = Field(default_factory=list, max_length=64)
 
     @field_validator(
-        'question_text', 'reference_answer_raw',
+        'question_text',
         'main_knowledge_point_code', 'operator_name',
     )
     @classmethod
@@ -112,17 +115,25 @@ class QuestionUpdateRequest(BaseModel):
     def strip_optional_text(cls, value: str | None) -> str | None:
         return value.strip() or None if value is not None else None
 
+    @field_validator('reference_answer_raw')
+    @classmethod
+    def strip_reference_answer(cls, value: str) -> str:
+        return value.strip()
+
     @model_validator(mode='after')
     def validate_options(self):
+        if self.answer_items and self.answer_items_draft:
+            raise ValueError('完整判分项与未完成判分项草稿不能同时提交')
+        if not self.reference_answer_raw and self.answer_items:
+            raise ValueError('填写判分项前请先填写参考答案')
         if self.question_type == 'choice':
-            if not self.options:
-                raise ValueError('选择题至少需要两个选项')
-            cleaned = [option.strip() for option in self.options]
-            if any(not option for option in cleaned):
-                raise ValueError('选项不能为空')
-            if len(set(cleaned)) != len(cleaned):
-                raise ValueError('选项不能重复')
-            self.options = cleaned
+            if self.options is not None:
+                cleaned = [option.strip() for option in self.options]
+                if any(not option for option in cleaned):
+                    raise ValueError('选项不能为空')
+                if len(set(cleaned)) != len(cleaned):
+                    raise ValueError('选项不能重复')
+                self.options = cleaned
         else:
             self.options = None
         asset_paths = [asset.path for asset in self.assets]
@@ -172,6 +183,35 @@ class QuestionAnswerItemInput(BaseModel):
         if any(not value for value in cleaned):
             raise ValueError("可接受答案不能为空")
         return list(dict.fromkeys(cleaned))
+
+
+class QuestionAnswerItemDraftInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    item_id: str = Field(min_length=1, max_length=64)
+    subquestion_no: int | None = Field(default=None, ge=1, le=99)
+    blank_no: int | None = Field(default=None, ge=1, le=99)
+    answer: str = Field(default='', max_length=2000)
+    accepted_answers: list[str] = Field(default_factory=list, max_length=20)
+    answer_match_type: Literal['choice', 'numeric', 'exact', 'latex_exact', 'manual']
+
+    @field_validator('item_id')
+    @classmethod
+    def strip_item_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError('答案项编号不能为空')
+        return value
+
+    @field_validator('answer')
+    @classmethod
+    def strip_draft_answer(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator('accepted_answers')
+    @classmethod
+    def clean_draft_accepted_answers(cls, values: list[str]) -> list[str]:
+        return list(dict.fromkeys(value.strip() for value in values if value.strip()))
 
 
 class QuestionReviewRequest(BaseModel):

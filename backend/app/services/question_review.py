@@ -10,7 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Question
-from app.schemas.questions import QuestionAnswerItemInput, QuestionReviewRequest, QuestionWithdrawRequest
+from app.schemas.questions import (
+    QuestionAnswerItemDraftInput, QuestionAnswerItemInput, QuestionReviewRequest, QuestionWithdrawRequest,
+)
 from app.services.grading.engine import grade_answer
 from app.services.grading.normalize import EXACT_ANSWER_MAX_LENGTH
 from app.services.grading.numeric import NumericComplexityError, NumericParseError, parse_numeric
@@ -78,7 +80,10 @@ def _self_grade_failure_messages(answer: dict[str, Any], rules: dict[str, Any]) 
     return messages
 
 
-def validate_review_items(question_type: str, items: list[dict[str, Any]], *, final_answer_only: bool = False) -> None:
+def validate_review_items(
+    question_type: str, items: list[dict[str, Any]], *,
+    final_answer_only: bool = False, allow_incomplete: bool = False,
+) -> None:
     if question_type not in {
         "choice", "fill_blank", "true_false", "calculation", "solution"
     }:
@@ -95,6 +100,8 @@ def validate_review_items(question_type: str, items: list[dict[str, Any]], *, fi
 
     for item in items:
         answer = item["answer"].strip()
+        if allow_incomplete and not answer:
+            continue
         candidate_answers = [answer, *item.get("accepted_answers", [])]
         match_type = item["answer_match_type"]
         if match_type in {"exact", "latex_exact"} and any(
@@ -157,7 +164,7 @@ def _locked_question(db: Session, question_id: UUID) -> Question:
     return question
 
 
-def _answer_payload(items: list[QuestionAnswerItemInput]) -> dict[str, Any]:
+def _answer_payload(items: list[QuestionAnswerItemInput | QuestionAnswerItemDraftInput]) -> dict[str, Any]:
     next_blank_by_subquestion: dict[int, int] = {}
     payload_items = []
     for index, item in enumerate(items, start=1):
@@ -201,7 +208,7 @@ def _answer_payload(items: list[QuestionAnswerItemInput]) -> dict[str, Any]:
     }
 
 
-def _normalization_rules(items: list[QuestionAnswerItemInput]) -> dict[str, Any]:
+def _normalization_rules(items: list[QuestionAnswerItemInput | QuestionAnswerItemDraftInput]) -> dict[str, Any]:
     types = {item.answer_match_type for item in items}
     return {
         "trim_whitespace": True,
@@ -211,7 +218,10 @@ def _normalization_rules(items: list[QuestionAnswerItemInput]) -> dict[str, Any]
     }
 
 
-def prepare_pool_review(question_type: str, items: list[QuestionAnswerItemInput]) -> tuple[dict[str, Any], dict[str, Any]]:
+def prepare_pool_review(
+    question_type: str, items: list[QuestionAnswerItemInput], *,
+    previous_rules: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate a draft with the same pure rules used for pool promotion."""
     if question_type not in PROFILE_QUESTION_TYPES:
         raise QuestionReviewValidation(
@@ -219,7 +229,7 @@ def prepare_pool_review(question_type: str, items: list[QuestionAnswerItemInput]
         )
     validate_review_items(question_type, [item.model_dump() for item in items])
     answer = _answer_payload(items)
-    rules = _normalization_rules(items)
+    rules = {**(previous_rules or {}), **_normalization_rules(items)}
     issues = pool_answer_issues(answer, "group", rules)
     if issues:
         messages = [
@@ -230,6 +240,82 @@ def prepare_pool_review(question_type: str, items: list[QuestionAnswerItemInput]
             messages.extend(_self_grade_failure_messages(answer, rules))
         raise QuestionReviewValidation("答案审核未通过：" + "；".join(messages))
     return answer, rules
+
+
+def prepare_review_draft(
+    question_type: str, items: list[QuestionAnswerItemInput], *, final_answer_only: bool = False,
+    previous_rules: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    validate_review_items(question_type, [item.model_dump() for item in items], final_answer_only=final_answer_only)
+    rules = {**(previous_rules or {}), **_normalization_rules(items)}
+    if final_answer_only and question_type == 'calculation':
+        rules.update({'final_answer_only': True, 'normalize_fullwidth_symbols': True,
+                      'allow_fraction_decimal_equivalence': True, 'allow_equivalent_fraction': True})
+        if previous_rules and previous_rules.get('symbolic_variable'):
+            rules.update({key: previous_rules[key] for key in ('symbolic_variable', 'symbolic_domain')
+                          if key in previous_rules})
+    return _answer_payload(items), rules
+
+
+def prepare_incomplete_review_draft(
+    question_type: str, items: list[QuestionAnswerItemDraftInput], *,
+    final_answer_only: bool = False, previous_rules: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    validate_review_items(
+        question_type, [item.model_dump() for item in items],
+        final_answer_only=final_answer_only, allow_incomplete=True,
+    )
+    rules = {**(previous_rules or {}), **_normalization_rules(items)}
+    if final_answer_only and question_type == 'calculation':
+        rules.update({'final_answer_only': True, 'normalize_fullwidth_symbols': True,
+                      'allow_fraction_decimal_equivalence': True, 'allow_equivalent_fraction': True})
+    return _answer_payload(items), rules
+
+
+def confirm_stored_question(
+    db: Session, question_id: UUID, request: QuestionWithdrawRequest,
+) -> Question:
+    question = _locked_question(db, question_id)
+    if question.grading_readiness != 'raw_answer_only':
+        raise QuestionReviewConflict('该题已经在自动组卷池中')
+    if question.review_revision != request.expected_review_revision:
+        raise QuestionReviewConflict('题目已被其他人修改，请刷新后再操作')
+    raw_items = question.correct_answer.get('items') if isinstance(question.correct_answer, dict) else None
+    if not question.reference_answer_raw or not isinstance(raw_items, list) or not raw_items:
+        raise QuestionReviewValidation('请先在“编辑题目内容”中填写参考答案及判分项')
+    try:
+        question.core_literacy = normalize_literacy_label(question.core_literacy)
+    except ValueError as exc:
+        raise QuestionReviewValidation('题目进入自动组卷池前必须标注正式核心素养：' + str(exc)) from exc
+    try:
+        allowed_fields = QuestionAnswerItemInput.model_fields.keys()
+        items = [QuestionAnswerItemInput.model_validate({key: item[key] for key in allowed_fields if key in item})
+                 for item in raw_items]
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise QuestionReviewValidation('已保存的答案项不完整，请在“编辑题目内容”中重新核对') from exc
+    answer, rules = prepare_pool_review(
+        question.question_type, items, previous_rules=question.answer_normalization_rule,
+    )
+    before_revision = question.review_revision
+    question.correct_answer = answer
+    question.answer_match_type = 'group'
+    question.answer_normalization_rule = rules
+    question.grading_readiness = 'machine_ready'
+    question.import_issues = [
+        issue for issue in (question.import_issues or [])
+        if issue not in {'answer_items_not_structured', 'answer_units_need_review', 'missing_reference_answer'}
+    ]
+    question.review_revision += 1
+    question.reviewed_by = request.reviewer_name
+    question.reviewed_at = datetime.now(timezone.utc)
+    question.review_history = [*(question.review_history or []), {
+        'event_id': str(uuid4()), 'type': 'promoted', 'at': question.reviewed_at.isoformat(),
+        'reviewer': request.reviewer_name, 'note': (request.review_note or '').strip() or None,
+        'before_revision': before_revision, 'after_revision': question.review_revision,
+        'before_answer': answer, 'after_answer': answer,
+    }]
+    db.flush()
+    return question
 
 
 def _mutate(

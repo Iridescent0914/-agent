@@ -58,9 +58,12 @@ export interface QuestionUpdateRequest {
   grade?: string
   section?: string
   question_text: string
-  options?: string[]
+  options?: string[] | null
   reference_answer_raw: string
   main_knowledge_point_code: string
+  exam_point_id?: string
+  answer_items?: QuestionAnswerItemInput[]
+  answer_items_draft?: QuestionAnswerItemInput[]
   solution?: string
   wrong_analysis?: string
   estimated_score_rate?: string

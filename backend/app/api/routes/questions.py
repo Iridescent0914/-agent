@@ -42,6 +42,9 @@ from app.services.question_review import (
     QuestionReviewConflict,
     QuestionReviewValidation,
     promote_question,
+    confirm_stored_question,
+    prepare_incomplete_review_draft,
+    prepare_review_draft,
     save_review_draft,
     withdraw_question,
 )
@@ -75,6 +78,20 @@ def _question_text_with_assets(
     ):
         clean = f"{clean.rstrip()}\n[ASSET:{path}]"
     return clean.strip()
+
+
+def _edited_options(original: object, values: list[str] | None) -> object:
+    if values is None:
+        return None
+    if isinstance(original, dict):
+        return {chr(ord('A') + index): value for index, value in enumerate(values)}
+    if isinstance(original, list) and original and all(
+        isinstance(item, dict) and isinstance(item.get('key'), str)
+        and isinstance(item.get('text'), str) for item in original
+    ):
+        return [{'key': chr(ord('A') + index), 'text': value}
+                for index, value in enumerate(values)]
+    return values
 
 
 def _summary(question: Question, exam_point_name: str) -> QuestionListItem:
@@ -244,6 +261,30 @@ def update_question(
         or knowledge_point.chapter_name != canonical_kp['chapter_name']
     ):
         raise HTTPException(status_code=409, detail='数据库 KP 与正式知识图谱不一致，请先修复目录')
+    selected_exam_point = db.get(ExamPoint, request.exam_point_id) if request.exam_point_id else None
+    if request.exam_point_id and (
+        selected_exam_point is None or selected_exam_point.knowledge_point_key != knowledge_point.code
+    ):
+        raise HTTPException(status_code=422, detail='所选主属考点不属于该题的知识点')
+    same_type_rules = (question.answer_normalization_rule
+                       if request.question_type == question.question_type else None)
+    final_answer_only = (request.question_type == question.question_type == 'calculation'
+                         and question.answer_normalization_rule.get('final_answer_only') is True)
+    try:
+        if request.answer_items:
+            answer, answer_rules = prepare_review_draft(
+                request.question_type, request.answer_items,
+                final_answer_only=final_answer_only, previous_rules=same_type_rules,
+            )
+        elif request.answer_items_draft:
+            answer, answer_rules = prepare_incomplete_review_draft(
+                request.question_type, request.answer_items_draft,
+                final_answer_only=final_answer_only, previous_rules=same_type_rules,
+            )
+        else:
+            answer, answer_rules = None, {}
+    except QuestionReviewValidation as exc:
+        raise _review_error(exc) from exc
     original_qid = request.original_qid or question.original_qid
     duplicate = db.scalar(
         select(Question.id).where(
@@ -273,13 +314,15 @@ def update_question(
         raise HTTPException(status_code=422, detail='该 KP 的核心素养尚未映射到正式题目标签') from exc
     question.question_type = request.question_type
     question.difficulty = request.difficulty
-    if question.main_knowledge_point_id != knowledge_point.id:
+    if request.exam_point_id:
+        question.exam_point_id = None if selected_exam_point.is_default else selected_exam_point.id
+    elif question.main_knowledge_point_id != knowledge_point.id:
         question.exam_point_id = None
     question.main_knowledge_point_id = knowledge_point.id
     question.question_text = _question_text_with_assets(
         request.question_text, asset_records
     )
-    question.options = request.options
+    question.options = _edited_options(question.options, request.options)
     question.reference_answer_raw = request.reference_answer_raw
     question.solution = request.solution
     question.wrong_analysis = request.wrong_analysis
@@ -297,14 +340,25 @@ def update_question(
     question.exact_fingerprint_v2 = fingerprint(catalog_content_key(
         question.question_text, question.options, asset_records, has_image=question.has_image
     ))
-    # Content changes invalidate the previously structured answer. Published
-    # papers keep their immutable snapshots and are not affected.
-    question.correct_answer = None
-    question.answer_match_type = None
-    question.answer_normalization_rule = {}
+    # Content changes require a new pool confirmation. Published papers keep
+    # their immutable snapshots and are not affected.
+    question.correct_answer = answer
+    question.answer_match_type = 'group' if answer else None
+    question.answer_normalization_rule = answer_rules
     question.grading_readiness = 'raw_answer_only'
     question.source_review_status = 'reviewed'
-    question.import_issues = ['answer_items_not_structured']
+    question.import_issues = [
+        issue for issue in (question.import_issues or [])
+        if issue not in {'answer_items_not_structured', 'missing_reference_answer', 'answer_units_need_review'}
+    ]
+    if request.answer_items_draft:
+        question.import_issues.append('answer_units_need_review')
+        if not request.reference_answer_raw:
+            question.import_issues.append('missing_reference_answer')
+    elif not answer:
+        question.import_issues.append(
+            'missing_reference_answer' if not request.reference_answer_raw else 'answer_items_not_structured'
+        )
     question.review_revision += 1
     question.reviewed_by = request.operator_name
     question.reviewed_at = now
@@ -315,13 +369,13 @@ def update_question(
             'type': 'content_updated',
             'at': now.isoformat(),
             'reviewer': request.operator_name,
-            'note': '教师编辑题目内容，结构化答案已重置',
+            'note': '教师编辑题目内容及答案设置，题目转入待入库验证',
             'before_revision': before_revision,
             'after_revision': question.review_revision,
         },
     ]
     db.flush()
-    db.expire(question, ['main_knowledge_point'])
+    db.expire(question, ['main_knowledge_point', 'exam_point'])
     return _detail(db, question.id)
 
 
@@ -591,6 +645,19 @@ def confirm_question_for_pool(
 ) -> QuestionDetail:
     try:
         promote_question(db, question_id, request)
+        return _detail(db, question_id)
+    except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
+        raise _review_error(exc) from exc
+
+
+@router.post("/{question_id}/confirm-pool", response_model=QuestionDetail, dependencies=[Depends(require_admin)])
+def confirm_saved_answer_for_pool(
+    question_id: uuid.UUID,
+    request: QuestionWithdrawRequest,
+    db: Session = Depends(get_db),
+) -> QuestionDetail:
+    try:
+        confirm_stored_question(db, question_id, request)
         return _detail(db, question_id)
     except (LookupError, QuestionReviewConflict, QuestionReviewValidation) as exc:
         raise _review_error(exc) from exc
