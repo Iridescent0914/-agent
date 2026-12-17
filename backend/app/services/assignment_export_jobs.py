@@ -17,15 +17,23 @@ RUNNING = ACTIVE[1:]
 LOCK = 612152026
 
 
-def current_input(db, assignment_id):
+def current_input(db, assignment_id, export_kind='full'):
+    renderer.export_format(export_kind)
     assignment, papers = renderer.export_papers(db, assignment_id)
     students = {row.id: row for row in db.scalars(select(Student).where(Student.id.in_([p.student_id for p in papers])))}
     if any(p.student_id not in students or students[p.student_id].archived_at for p in papers):
         raise renderer.PaperConflict("作业中存在已停用学生，请先核对学生和试卷状态")
-    return {"title": assignment.title, "assignment_type": assignment.assignment_type,
+    signature = {"title": assignment.title, "assignment_type": assignment.assignment_type,
         "answer_cards": get_settings().stage6_enabled,
         "layout": LAYOUT_VERSION, "renderer": RENDERER_VERSION,
         "papers": sorted([[str(p.id), p.version_no, students[p.student_id].student_code] for p in papers])}
+    if export_kind != 'full':
+        signature.update(export_kind=export_kind, export_format_version='split-v1')
+    return signature
+
+
+def job_kind(job):
+    return job.input_signature.get('export_kind', 'full')
 
 
 def fingerprint(value):
@@ -55,7 +63,7 @@ def result_path(key):
 
 def is_current(db, job):
     try:
-        return fingerprint(current_input(db, job.assignment_id)) == job.fingerprint
+        return fingerprint(current_input(db, job.assignment_id, job_kind(job))) == job.fingerprint
     except (LookupError, ValueError, RuntimeError):
         return False
 
@@ -74,17 +82,17 @@ def view(db, job):
         position = 1 + db.scalar(select(func.count()).select_from(table).where(table.c.status == "queued",
             active_owner(table.c.teacher_id), (table.c.created_at < job.created_at) |
             ((table.c.created_at == job.created_at) & (table.c.id < job.id))))
-    return {"id": str(job.id), "status": status, "total_count": job.total_count,
+    return {"id": str(job.id), "status": status, "export_kind": job_kind(job), "total_count": job.total_count,
         "completed_count": job.completed_count, "queue_position": position, "attempt_count": job.attempt_count,
         "created_at": job.created_at, "expires_at": job.expires_at, "filename": job.filename,
         "error_code": job.error_code, "error_message": job.error_message,
         "can_download": status == "completed"}
 
 
-def create(db, assignment_id):
+def create(db, assignment_id, export_kind='full'):
     # Serialize deduplication and per-teacher admission across processes.
     db.execute(select(func.pg_advisory_xact_lock(LOCK)))
-    signature = current_input(db, assignment_id)
+    signature = current_input(db, assignment_id, export_kind)
     digest, teacher = fingerprint(signature), owner_id(db)
     existing = db.scalar(select(AssignmentExportJob).where(AssignmentExportJob.assignment_id == assignment_id,
         AssignmentExportJob.teacher_id == teacher, AssignmentExportJob.fingerprint == digest,
@@ -97,6 +105,8 @@ def create(db, assignment_id):
     # Cancel superseded queued work so a replacement does not consume quota.
     for row in db.scalars(select(AssignmentExportJob).where(AssignmentExportJob.assignment_id == assignment_id,
             AssignmentExportJob.teacher_id == teacher, AssignmentExportJob.status == "queued")):
+        if job_kind(row) != export_kind:
+            continue
         row.status, row.completed_at = "stale", now()
         row.error_message = "试卷已更新，请重新导出"
     db.flush()
@@ -104,8 +114,11 @@ def create(db, assignment_id):
         AssignmentExportJob.teacher_id == teacher, AssignmentExportJob.status.in_(ACTIVE)))
     if count >= get_settings().assignment_export_teacher_pending_limit:
         raise HTTPException(409, f"您已有 {count} 份作业正在排队或生成，请完成或取消后再提交")
+    if export_kind != 'full':
+        _, papers = renderer.export_papers(db, assignment_id)
+        renderer.split_views(db, papers, export_kind)
     row = AssignmentExportJob(assignment_id=assignment_id, teacher_id=teacher, fingerprint=digest,
-        input_signature=signature, total_count=len(signature["papers"]), status="queued")
+        input_signature=signature, total_count=1 if export_kind == 'required' else len(signature["papers"]), status="queued")
     db.add(row); db.flush()
     return view(db, row)
 

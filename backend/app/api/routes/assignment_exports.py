@@ -1,7 +1,7 @@
 from uuid import UUID
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 from sqlalchemy import select
@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models import AssignmentExportJob as Job
+from app.schemas.assignment_exports import AssignmentExportRequest, ExportKind
 from app.services import assignment_export_jobs as service
 from app.api.routes.assignments import _error
 
@@ -16,9 +17,9 @@ router = APIRouter(prefix='/assignments/{assignment_id}/export-jobs', tags=['ass
 
 
 @router.post('', status_code=202)
-def create(assignment_id: UUID, db: Session = Depends(get_db)):
+def create(assignment_id: UUID, request: AssignmentExportRequest = AssignmentExportRequest(), db: Session = Depends(get_db)):
     try:
-        result = service.create(db, assignment_id)
+        result = service.create(db, assignment_id, request.export_kind)
         db.commit()
         return result
     except (LookupError, ValueError, RuntimeError) as exc:
@@ -26,9 +27,13 @@ def create(assignment_id: UUID, db: Session = Depends(get_db)):
 
 
 @router.get('')
-def recent(assignment_id: UUID, db: Session = Depends(get_db)):
-    jobs = db.scalars(select(Job).where(Job.assignment_id == assignment_id, Job.teacher_id == service.owner_id(db))
-        .order_by(Job.requested_at.desc(), Job.created_at.desc(), Job.id.desc()).limit(5))
+def recent(assignment_id: UUID, export_kind: ExportKind | None = Query(default=None), db: Session = Depends(get_db)):
+    query = select(Job).where(Job.assignment_id == assignment_id, Job.teacher_id == service.owner_id(db))
+    if export_kind == 'full':
+        query = query.where(Job.input_signature['export_kind'].astext.is_(None))
+    elif export_kind is not None:
+        query = query.where(Job.input_signature['export_kind'].astext == export_kind)
+    jobs = db.scalars(query.order_by(Job.requested_at.desc(), Job.created_at.desc(), Job.id.desc()).limit(5))
     return {'items': [service.view(db, job) for job in jobs]}
 
 
@@ -67,7 +72,8 @@ def download(assignment_id: UUID, job_id: UUID, db: Session = Depends(get_db)):
                 yield chunk
         finally:
             stream.close()
-    return StreamingResponse(chunks(), media_type='application/zip', headers={
+    _, media_type = service.renderer.export_format(service.job_kind(job))
+    return StreamingResponse(chunks(), media_type=media_type, headers={
         'Cache-Control': 'no-store', 'Content-Disposition': f"attachment; filename*=utf-8''{quote(filename)}",
         'X-Content-Type-Options': 'nosniff',
     }, background=BackgroundTask(stream.close))
