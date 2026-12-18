@@ -2,6 +2,7 @@ from app.models.auth_security import AuthRateLimit, AuthSecurityEvent, Registrat
 from app.models.answer_card import AnswerCardArtifact
 from app.models.maintenance import MaintenanceJob
 from app.models.assignment_export import AssignmentExportJob
+from app.models.question_relabel import QuestionRelabelJob
 from app.models.assignment_grading import AssignmentGradingJob, AssignmentGradingRun
 from app.models.answer_uploads import AnswerIdentityCall, AnswerUploadBatch, AnswerUploadImage
 from app.models.paper_recognition_review import PaperRecognitionReview, PaperRecognitionReviewRevision
@@ -42,6 +43,7 @@ __all__ = [
     "AuthRateLimit", "AuthSecurityEvent", "RegistrationInvite", "PasswordResetGrant", "BusinessAuditEvent",
     "MaintenanceJob",
     "AssignmentExportJob",
+    "QuestionRelabelJob",
     "AnswerIdentityCall", "AnswerUploadBatch", "AnswerUploadImage",
     "PaperRecognitionReview", "PaperRecognitionReviewRevision",
     "AnswerTranscription", "AnswerTranscriptionRevision",

@@ -157,6 +157,36 @@ def question_asset_exists(source_path: str) -> bool:
     )
 
 
+def question_asset_png(source_path: str) -> bytes | None:
+    """Read an existing question image for a model request, never a client URL."""
+    settings = get_settings()
+    filename = _teacher_asset_filename(source_path)
+    if filename is not None:
+        target = settings.teacher_asset_dir / filename
+    else:
+        entry, _ = _manifest_entry(source_path)
+        web_path = entry.get("web_path") if entry and entry.get("status") == "converted" else None
+        if not isinstance(web_path, str):
+            return None
+        root = settings.web_asset_dir.resolve()
+        target = (root / web_path).resolve()
+        if not target.is_relative_to(root):
+            return None
+    try:
+        if not target.is_file() or target.stat().st_size > 8 * 1024 * 1024:
+            return None
+        with Image.open(target) as image:
+            if image.width * image.height > settings.question_asset_max_pixels:
+                return None
+            image.load()
+            output = BytesIO()
+            image.convert("RGBA" if "A" in image.getbands() else "RGB").save(output, format="PNG")
+            data = output.getvalue()
+            return data if len(data) <= 8 * 1024 * 1024 else None
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError, ValueError):
+        return None
+
+
 def _asset_paths(value: Any) -> set[str]:
     if not isinstance(value, list):
         return set()

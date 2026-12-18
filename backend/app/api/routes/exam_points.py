@@ -11,12 +11,40 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models import ExamPoint, KnowledgePoint, Question
+from app.services import question_relabel
 from app.services.exam_point_catalog import catalog_points, chapter_key, knowledge_point_key
 from app.services.knowledge_catalog import load_catalog
-from app.services.teaching_access import authorize, require_admin
+from app.services.teaching_access import TeachingPrincipal, authorize
 
 
 router = APIRouter(prefix="/exam-points", tags=["exam-points"], dependencies=[Depends(authorize)])
+
+
+@router.get("/relabel-jobs/latest")
+def latest_relabel_job(db: Session = Depends(get_db)) -> dict:
+    job = question_relabel.latest(db)
+    return {"configured": question_relabel.configured(),
+            "job": question_relabel.serialize(job) if job else None}
+
+
+@router.post("/relabel-jobs", status_code=202)
+def start_relabel_job(db: Session = Depends(get_db),
+                      principal: TeachingPrincipal | None = Depends(authorize)) -> dict:
+    job = question_relabel.start(db, principal.username if principal else "本地开发")
+    return question_relabel.serialize(job)
+
+
+@router.get("/relabel-jobs/{job_id}")
+def get_relabel_job(job_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
+    job = db.get(question_relabel.QuestionRelabelJob, job_id)
+    if job is None:
+        raise HTTPException(404, "任务不存在")
+    return question_relabel.serialize(job)
+
+
+@router.post("/relabel-jobs/{job_id}/resume", status_code=202)
+def resume_relabel_job(job_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
+    return question_relabel.serialize(question_relabel.resume(db, job_id))
 
 
 class ExamPointInput(BaseModel):
@@ -137,7 +165,7 @@ def create_exam_point(request: ExamPointInput, db: Session = Depends(get_db)) ->
     return _serialize(point)
 
 
-@router.put("/{point_id}", dependencies=[Depends(require_admin)])
+@router.put("/{point_id}")
 def rename_exam_point(point_id: uuid.UUID, request: ExamPointRename, db: Session = Depends(get_db)) -> dict:
     _lock_names(db)
     point = _get_point(db, point_id)
@@ -149,7 +177,7 @@ def rename_exam_point(point_id: uuid.UUID, request: ExamPointRename, db: Session
     return _serialize(point, counts.get(point.id, 0))
 
 
-@router.delete("/{point_id}", status_code=204, dependencies=[Depends(require_admin)])
+@router.delete("/{point_id}", status_code=204)
 def delete_exam_point(point_id: uuid.UUID, db: Session = Depends(get_db)) -> Response:
     _lock_names(db)
     point = _get_point(db, point_id)

@@ -1,10 +1,9 @@
 import { DeleteOutlined, EditOutlined, PlusOutlined, SearchOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Input, Modal, Space, Tag, Tree, Typography, message } from 'antd'
+import { Alert, Button, Card, Input, Modal, Progress, Space, Tag, Tree, Typography, message } from 'antd'
 import type { DataNode } from 'antd/es/tree'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { apiDelete, apiGet, apiPost, apiPut } from '../api/client'
-import { useTeachingAccess } from '../components/TeachingAccess'
 
 interface ExamPoint {
   id: string
@@ -19,13 +18,28 @@ interface SectionNode { name: string; knowledge_points: KnowledgePointNode[] }
 interface ChapterNode { name: string; sections: SectionNode[] }
 interface GradeNode { name: string; chapters: ChapterNode[] }
 interface ExamTree { grades: GradeNode[] }
+interface RelabelJob {
+  id: string
+  status: 'queued' | 'processing' | 'completed' | 'failed' | 'paused'
+  can_resume: boolean
+  model: string
+  total_count: number
+  processed_count: number
+  updated_count: number
+  unchanged_count: number
+  uncertain_count: number
+  skipped_count: number
+  calls: number
+  budget_cny: number
+  estimated_cny: number
+  error_message: string | null
+}
+interface RelabelState { configured: boolean; job: RelabelJob | null }
 
 type Editor = { kind: 'add'; knowledgeKey: string; knowledgeName: string } |
   { kind: 'rename'; point: ExamPoint }
 
 export function KnowledgeExamTreePage() {
-  const { teacher } = useTeachingAccess()
-  const isAdmin = teacher?.is_admin === true
   const [tree, setTree] = useState<ExamTree | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
@@ -34,6 +48,8 @@ export function KnowledgeExamTreePage() {
   const [name, setName] = useState('')
   const [saving, setSaving] = useState(false)
   const [messageApi, contextHolder] = message.useMessage()
+  const [relabel, setRelabel] = useState<RelabelState | null>(null)
+  const [startingRelabel, setStartingRelabel] = useState(false)
 
   const reload = useCallback(async () => {
     try {
@@ -45,6 +61,48 @@ export function KnowledgeExamTreePage() {
   }, [])
   useEffect(() => { void reload() }, [reload])
 
+  const loadRelabel = useCallback(async () => {
+    try {
+      setRelabel(await apiGet<RelabelState>('/exam-points/relabel-jobs/latest'))
+    } catch (reason) {
+      message.error((reason as Error).message)
+    }
+  }, [])
+  useEffect(() => { void loadRelabel() }, [loadRelabel])
+  useEffect(() => {
+    if (!relabel?.job || !['queued', 'processing'].includes(relabel.job.status)) return
+    const timer = window.setInterval(() => { void loadRelabel() }, 3000)
+    return () => window.clearInterval(timer)
+  }, [relabel?.job?.id, relabel?.job?.status, loadRelabel])
+  useEffect(() => {
+    if (relabel?.job?.status === 'completed') void reload()
+  }, [relabel?.job?.id, relabel?.job?.status, reload])
+
+  const requestRelabel = (resume = false) => {
+    const job = relabel?.job
+    Modal.confirm({
+      title: resume ? '继续全题库标签任务？' : '对整个题库重新打标签？',
+      content: resume
+        ? '任务会从尚未完成的分组继续。中断时的当前分组可能重复产生一次模型费用。'
+        : '系统会使用此刻的知识点—考点树调用模型，调整全部未归档题目的主属知识点和考点。题型、难度、答案及已发布试卷快照保持不变；无法确定或期间被人工修改的题目会跳过。',
+      okText: resume ? '继续任务' : '开始重新打标签',
+      cancelText: '取消',
+      onOk: async () => {
+        setStartingRelabel(true)
+        try {
+          if (resume && job) await apiPost(`/exam-points/relabel-jobs/${job.id}/resume`, {})
+          else await apiPost('/exam-points/relabel-jobs', {})
+          await loadRelabel()
+        } catch (reason) {
+          messageApi.error((reason as Error).message)
+          throw reason
+        } finally {
+          setStartingRelabel(false)
+        }
+      },
+    })
+  }
+
   const openAdd = (knowledge: KnowledgePointNode) => {
     setName('')
     setEditor({ kind: 'add', knowledgeKey: knowledge.key, knowledgeName: knowledge.name })
@@ -54,7 +112,7 @@ export function KnowledgeExamTreePage() {
     setEditor({ kind: 'rename', point })
   }
   const save = async () => {
-    if (!editor || !name.trim() || (editor.kind === 'rename' && !isAdmin)) return
+    if (!editor || !name.trim()) return
     setSaving(true)
     try {
       if (editor.kind === 'add') {
@@ -72,7 +130,6 @@ export function KnowledgeExamTreePage() {
     }
   }
   const remove = (point: ExamPoint) => {
-    if (!isAdmin) return
     Modal.confirm({
       title: `删除考点「${point.name}」？`,
       content: '删除后，该知识点仍须至少保留一个考点。',
@@ -118,8 +175,8 @@ export function KnowledgeExamTreePage() {
                   {point.is_default && <Tag color="blue">默认</Tag>}
                   {point.question_count > 0 && <Tag color="orange">{point.question_count} 道题</Tag>}
                   {point.question_count > 0 && <Link to={`/questions?exam_point_id=${point.id}`} onClick={event => event.stopPropagation()}>查看题目</Link>}
-                  {isAdmin && <><Button size="small" icon={<EditOutlined />} onClick={event => { event.stopPropagation(); openRename(point) }}>改名</Button>
-                  <Button size="small" danger icon={<DeleteOutlined />} onClick={event => { event.stopPropagation(); remove(point) }}>删除</Button></>}
+                  <Button size="small" icon={<EditOutlined />} onClick={event => { event.stopPropagation(); openRename(point) }}>改名</Button>
+                  <Button size="small" danger icon={<DeleteOutlined />} onClick={event => { event.stopPropagation(); remove(point) }}>删除</Button>
                 </Space>,
                 isLeaf: true,
               })),
@@ -133,13 +190,27 @@ export function KnowledgeExamTreePage() {
       if (chapters.length) nodes.push({ key: gradeKey, title: grade.name, children: chapters })
     }
     return { nodes, searchExpanded }
-  }, [tree, search, isAdmin])
+  }, [tree, search])
 
   return <Space direction="vertical" size="large" className="page-stack">
     {contextHolder}
     <div><Typography.Title level={2}>知识点-考点树</Typography.Title>
       <Typography.Paragraph type="secondary">按年级、章、节、知识点查看考点。改名会同步更新关联题目的考点名称；删除前需先调整关联题目。</Typography.Paragraph></div>
-    {!isAdmin && <Alert type="info" showIcon message="可以新增考点；改名和删除由管理员操作" />}
+    <Card title="全题库 AI 重新打标签" extra={<Space>
+      <Button type="primary" loading={startingRelabel} disabled={!relabel?.configured || relabel?.job?.status === 'queued' || relabel?.job?.status === 'processing'}
+        onClick={() => requestRelabel()}>重新打标签</Button>
+      {relabel?.job?.can_resume &&
+        <Button disabled={!relabel.configured} onClick={() => requestRelabel(true)}>继续上次任务</Button>}
+    </Space>}>
+      {!relabel?.configured && <Alert type="warning" showIcon message="标签模型尚未配置" description="请先配置批量导入使用的 Flash 模型。" />}
+      {relabel?.job ? <Space direction="vertical" className="full-width">
+        <Typography.Text>状态：{{ queued: '排队中', processing: '处理中', completed: '已完成', failed: '失败', paused: '已暂停' }[relabel.job.status]} · 模型：{relabel.job.model}</Typography.Text>
+        <Progress percent={Math.round(relabel.job.processed_count / relabel.job.total_count * 100)}
+          status={relabel.job.status === 'failed' ? 'exception' : relabel.job.status === 'completed' ? 'success' : 'active'} />
+        <Typography.Text type="secondary">已处理 {relabel.job.processed_count}/{relabel.job.total_count} 道；更新 {relabel.job.updated_count}，原标签不变 {relabel.job.unchanged_count}，无法确定 {relabel.job.uncertain_count}，跳过 {relabel.job.skipped_count}。模型调用 {relabel.job.calls} 次，估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / ¥{relabel.job.budget_cny.toFixed(2)}。</Typography.Text>
+        {relabel.job.error_message && <Alert type="error" showIcon message={relabel.job.error_message} />}
+      </Space> : <Typography.Text type="secondary">按当前目录给全部未归档题目重新归属知识点和考点。模型建议会直接写入题库，请在运行前确认目录。</Typography.Text>}
+    </Card>
     {error && <Alert type="error" showIcon message="目录加载失败" description={error} action={<Button onClick={() => void reload()}>重试</Button>} />}
     <Card title="教材目录" extra={<Input allowClear prefix={<SearchOutlined />} placeholder="搜索年级、章节、知识点或考点" value={search} onChange={event => setSearch(event.target.value)} style={{ width: 320 }} />}>
       {tree && (nodes.length ? <Tree showLine blockNode treeData={nodes}

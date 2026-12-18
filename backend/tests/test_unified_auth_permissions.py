@@ -1,4 +1,4 @@
-"""Shared authentication and administrator-only catalog changes."""
+"""Shared authentication and catalog permissions."""
 
 from contextlib import ExitStack
 from copy import deepcopy
@@ -21,6 +21,9 @@ from app.models import (
     Question, SchoolClass, Student,
 )
 from app.services import import_teacher_auth
+from app.services import question_relabel
+from app.services.question_import_s2 import FLASH_MODEL
+from app.models import QuestionRelabelJob
 from app.services.assets import (
     cleanup_orphan_teacher_assets, delete_teacher_asset_if_unreferenced,
     referenced_teacher_assets,
@@ -131,8 +134,6 @@ def test_shared_catalog_reads_require_login(scope, path):
 CATALOG_WRITES = [
     ("POST", "/questions"),
     ("DELETE", "/questions/{question_id}"),
-    ("PUT", "/exam-points/{default_id}"),
-    ("DELETE", "/exam-points/{default_id}"),
 ]
 
 TEACHER_WRITES = [
@@ -145,6 +146,8 @@ TEACHER_WRITES = [
     ("POST", "/questions/{question_id}/withdraw"),
     ("PUT", "/questions/{question_id}/exam-point"),
     ("POST", "/exam-points"),
+    ("PUT", "/exam-points/{default_id}"),
+    ("DELETE", "/exam-points/{default_id}"),
 ]
 
 
@@ -225,7 +228,7 @@ def test_ordinary_teacher_can_edit_and_withdraw_shared_question(scope):
     assert withdrawn.json()["review_history"][-1]["reviewer"] == actor
 
 
-def test_ordinary_teacher_can_add_exam_point_but_cannot_rename_or_delete(scope):
+def test_ordinary_teacher_can_add_rename_and_delete_exam_point(scope):
     client = login(scope)
     created = client.post("/api/v1/exam-points", json={
         "knowledge_point_key": scope["knowledge_code"],
@@ -233,10 +236,81 @@ def test_ordinary_teacher_can_add_exam_point_but_cannot_rename_or_delete(scope):
     })
     assert created.status_code == 201, created.text
     point_id = created.json()["id"]
-    assert client.put(f"/api/v1/exam-points/{point_id}", json={
-        "name": "教师尝试改名-" + uuid4().hex,
-    }).status_code == 403
-    assert client.delete(f"/api/v1/exam-points/{point_id}").status_code == 403
+    renamed_name = "教师改名考点-" + uuid4().hex
+    renamed = client.put(f"/api/v1/exam-points/{point_id}", json={"name": renamed_name})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["name"] == renamed_name
+    assert client.delete(f"/api/v1/exam-points/{point_id}").status_code == 204
+
+
+def test_ordinary_teacher_can_run_whole_bank_relabel_without_changing_answers(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    monkeypatch.setattr(question_relabel, "SessionLocal", scope["factory"])
+    client = login(scope)
+    point = client.post("/api/v1/exam-points", json={
+        "knowledge_point_key": scope["knowledge_code"],
+        "name": "relabel-target-" + uuid4().hex,
+    })
+    assert point.status_code == 201, point.text
+    point_id = point.json()["id"]
+    before = client.get(f"/api/v1/questions/{scope['question_id']}").json()
+    started = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert started.status_code == 202, started.text
+    job_id = UUID(started.json()["id"])
+    assert started.json()["total_count"] >= 1
+    assert client.post("/api/v1/exam-points/relabel-jobs", json={}).status_code == 409
+
+    # Keep the worker test small; the start endpoint above still snapshots the
+    # actual full bank and current tree.
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        job.questions = [entry for entry in job.questions
+                         if entry["item_id"] == str(scope["question_id"])]
+        job.total_count = 1
+        db.commit()
+
+    class FakeProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            assert point_id in allowed
+            assert images[group[0]["item_id"]] == []
+            return ([{"item_id": group[0]["item_id"], "question_type": "fill_blank",
+                      "difficulty": 3, "main_exam_point_id": point_id,
+                      "uncertainty": None}], {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "QwenLabelProvider", FakeProvider)
+    assert question_relabel.process_one() is True
+    result = client.get(f"/api/v1/exam-points/relabel-jobs/{job_id}")
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "completed"
+    assert result.json()["updated_count"] == 1
+    after = client.get(f"/api/v1/questions/{scope['question_id']}").json()
+    assert after["exam_point_id"] == point_id
+    assert after["correct_answer"] == before["correct_answer"]
+    assert after["grading_readiness"] == before["grading_readiness"]
+    assert after["review_history"][-1]["type"] == "ai_relabel"
+    assert after["review_history"][-1]["operator"] == scope["accounts"][0]["username"]
+
+    restarted = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert restarted.status_code == 202, restarted.text
+    with scope["factory"]() as db:
+        second = db.get(QuestionRelabelJob, UUID(restarted.json()["id"]))
+        second.questions = [entry for entry in second.questions
+                            if entry["item_id"] == str(scope["question_id"])]
+        second.total_count = 1
+        changed = db.get(Question, scope["question_id"])
+        changed.review_revision += 1  # Simulate a teacher edit after the snapshot.
+        db.commit()
+    assert question_relabel.process_one() is True
+    skipped = client.get(f"/api/v1/exam-points/relabel-jobs/{second.id}").json()
+    assert skipped["status"] == "completed"
+    assert skipped["skipped_count"] == 1
+    assert client.get(f"/api/v1/questions/{scope['question_id']}").json()["review_revision"] == after["review_revision"] + 1
 
 
 def test_ordinary_teacher_can_upload_and_remove_unused_question_image(scope, tmp_path, monkeypatch):

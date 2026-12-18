@@ -171,6 +171,8 @@ class Settings(BaseSettings):
     question_import_s2_pdf_page_price_cny: float = 0.02
     question_import_s2_input_million_price_cny: float = 0.8
     question_import_s2_output_million_price_cny: float = 2.7
+    question_relabel_max_calls: int = Field(default=200, ge=1, le=10000)
+    question_relabel_max_budget_cny: float = Field(default=20.0, gt=0, le=1000, allow_inf_nan=False)
 
     model_config = SettingsConfigDict(
         env_file=".env",

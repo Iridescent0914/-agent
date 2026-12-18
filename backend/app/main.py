@@ -29,6 +29,7 @@ from app.services.question_import_s3_separate import process_separate_answers_on
 from app.services.question_import_s3_answer_match import process_answer_matching_one
 from app.services.question_import_s3_answer_generation import process_answer_generation_one
 from app.services.question_import_s3_labels import process_labels_one
+from app.services.question_relabel import process_one as process_question_relabel
 from app.services.assessment import AssessmentProblem
 from app.services.assessment_worker import process_one as process_assessment
 from app.services.vision_page_worker import process_one as process_vision_page
@@ -209,6 +210,7 @@ async def lifespan(_: FastAPI):
         ("S3/generation", process_answer_generation_one, settings.question_import_s3_generation_workers, True, 1),
         ("S3/labels", process_labels_one, settings.question_import_s3_label_workers, True,
          settings.question_import_s3_label_parallel_groups),
+        ("question-relabel", process_question_relabel, 1, True, 1),
     )
     import_tasks = [
         asyncio.create_task(_question_import_loop(stop, process, f"{lane}-{index + 1}",
