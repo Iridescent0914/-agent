@@ -173,6 +173,7 @@ class Settings(BaseSettings):
     question_import_s2_output_million_price_cny: float = 2.7
     question_relabel_max_calls: int = Field(default=200, ge=1, le=10000)
     question_relabel_max_budget_cny: float = Field(default=20.0, gt=0, le=1000, allow_inf_nan=False)
+    question_relabel_parallel_groups: int = Field(default=3, ge=1, le=3)
 
     model_config = SettingsConfigDict(
         env_file=".env",

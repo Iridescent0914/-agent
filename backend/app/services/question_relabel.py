@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
@@ -196,6 +197,14 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
             "assets": resolve_assets(question.assets or []) if question else [],
             "grading_readiness": question.grading_readiness if question else None,
             "current_core_literacy": question.core_literacy if question else None,
+            "current_labels": ({
+                "grade": question.grade,
+                "chapter": question.chapter_name,
+                "section": question.section,
+                "knowledge_point": question.main_knowledge_point.name,
+                "exam_point": current_point.name if current_point else None,
+                "core_literacy": question.core_literacy,
+            } if question else None),
             "current_exam_point_id": current_point.id if current_point else None,
             "current_exam_point_name": current_point.name if current_point else None,
             "current_knowledge_point_name": question.main_knowledge_point.name if question else None,
@@ -204,6 +213,14 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
                              if question and current_point else None),
             "suggested_exam_point_id": row.suggested_exam_point_id,
             "suggested_core_literacy": frozen["core_literacy"] if frozen else None,
+            "suggested_labels": ({
+                "grade": frozen["grade"],
+                "chapter": frozen["chapter_name"],
+                "section": frozen["section"],
+                "knowledge_point": frozen["name"],
+                "exam_point": frozen["exam_point_name"],
+                "core_literacy": frozen["core_literacy"],
+            } if frozen else None),
             "suggested_exam_point_name": frozen["exam_point_name"] if frozen else None,
             "suggested_path": (" / ".join(frozen[key] for key in
                                ("grade", "chapter_name", "section", "name", "exam_point_name")) if frozen else None),
@@ -432,8 +449,62 @@ def _record_suggestions(db: Session, job: QuestionRelabelJob, group: list[dict],
     job.processed_count += len(group)
 
 
+def _group_completed(db: Session, job: QuestionRelabelJob, group: list[dict]) -> bool:
+    ids = [uuid.UUID(entry["item_id"]) for entry in group]
+    statuses = list(db.scalars(select(QuestionRelabelResult.status).where(
+        QuestionRelabelResult.job_id == job.id,
+        QuestionRelabelResult.question_id.in_(ids))))
+    return len(statuses) == len(ids) and all(status != "pending" for status in statuses)
+
+
+def _advance_completed_groups(db: Session, job: QuestionRelabelJob) -> None:
+    """Skip successful groups persisted after an earlier parallel group failed."""
+    while job.cursor < job.total_count:
+        try:
+            group, end = _next_group(job.questions, job.cursor)
+        except ValueError:
+            break
+        if not _group_completed(db, job, group):
+            break
+        job.cursor = end
+
+
+def _parallel_group_count(job: QuestionRelabelJob) -> int:
+    settings = get_settings()
+    budget_room = max(0, int((job.budget_cny - job.estimated_cny + 1e-9) / MIN_CALL_RESERVE_CNY))
+    return max(0, min(settings.question_relabel_parallel_groups,
+                      settings.question_relabel_max_calls - job.calls, budget_room))
+
+
+def _run_group(group: list[dict], allowed: dict) -> dict:
+    """Run one independent model request without sharing a DB session or provider."""
+    provider = None
+    try:
+        provider = QwenExamPointProvider()
+        images, missing = _images(group)
+        suggestions, meta = provider.suggest(group, allowed, images)
+        suggestions = validate_exam_suggestions({"suggestions": suggestions}, group, allowed)
+        cost = meta.get("estimated_cny")
+        if cost is None:
+            raise ValueError("模型未返回可核算的费用，任务已停止")
+    except (ImportProblem, ValueError) as exc:
+        error = str(exc)
+        suggestions, cost, missing = [], None, set()
+    except Exception:
+        logger.exception("question relabel group failed")
+        error = "标签任务处理失败，请检查服务端日志"
+        suggestions, cost, missing = [], None, set()
+    else:
+        error = None
+    raw = provider.last_response if provider is not None else None
+    usage = raw.get("usage") if isinstance(raw, dict) else None
+    return {"suggestions": suggestions, "missing": missing, "cost": cost,
+            "error": error, "had_response": raw is not None,
+            "failed_call_cost": _text_cost(usage or {}) if error and usage else None}
+
+
 def process_one() -> bool:
-    """Process one bounded model group; never hold a database lock over the call."""
+    """Process up to three bounded groups concurrently without holding DB locks over model calls."""
     with SessionLocal() as db:
         stale = db.scalar(select(QuestionRelabelJob).where(
             QuestionRelabelJob.status == "processing",
@@ -441,7 +512,7 @@ def process_one() -> bool:
         ).with_for_update(skip_locked=True).limit(1))
         if stale is not None:
             stale.status = "failed"
-            stale.error_message = "任务中断，请点击继续；当前分组可能产生一次重复模型费用"
+            stale.error_message = "任务中断，请点击继续；最多三个在途分组可能重复产生模型费用"
             stale.lease_until = None
             db.commit()
             return True
@@ -455,106 +526,106 @@ def process_one() -> bool:
             job.error_message = "任务所用模型已不可用，请检查配置"
             db.commit()
             return True
+        _advance_completed_groups(db, job)
         if job.cursor >= job.total_count:
             job.status = "completed"
             job.completed_at = datetime.now(timezone.utc)
             db.commit()
             return True
-        if (job.calls >= get_settings().question_relabel_max_calls
-                or job.estimated_cny + MIN_CALL_RESERVE_CNY > job.budget_cny):
+        parallel_count = _parallel_group_count(job)
+        if parallel_count == 0:
             job.status = "paused"
             job.error_message = "模型调用次数或费用预算已达到上限"
             db.commit()
             return True
-        try:
-            group, end = _next_group(job.questions, job.cursor)
-        except ValueError:
-            # A malformed oversized question must not prevent the remaining
-            # bank from being processed.
-            entry = job.questions[job.cursor]
-            result = db.get(QuestionRelabelResult, (job.id, uuid.UUID(entry["item_id"])))
-            question = db.get(Question, uuid.UUID(entry["item_id"]))
-            stale = _question_changed(question, entry)
-            if result is not None:
-                result.status = "stale" if stale else "needs_manual"
-                result.uncertainty = ("题目在任务期间被修改或归档，请重新打标签" if stale
-                                      else "题目内容或图片超出模型上限，请人工选择考点")
-            if not stale:
-                job.uncertain_count += 1
-            job.skipped_count += 1
-            job.processed_count += 1
-            job.cursor += 1
-            if job.cursor == job.total_count:
-                job.status = "completed"
-                job.completed_at = datetime.now(timezone.utc)
-            db.commit()
-            return True
+        planned: list[tuple[list[dict], int]] = []
+        cursor = job.cursor
+        for _ in range(parallel_count):
+            if cursor >= job.total_count:
+                break
+            try:
+                group, end = _next_group(job.questions, cursor)
+            except ValueError:
+                if planned:
+                    break
+                # Oversized questions need manual review but must not block later groups.
+                entry = job.questions[cursor]
+                result = db.get(QuestionRelabelResult, (job.id, uuid.UUID(entry["item_id"])))
+                question = db.get(Question, uuid.UUID(entry["item_id"]))
+                changed = _question_changed(question, entry)
+                if result is not None:
+                    result.status = "stale" if changed else "needs_manual"
+                    result.uncertainty = ("题目在任务期间被修改或归档，请重新打标签" if changed
+                                          else "题目内容或图片超出模型上限，请人工选择考点")
+                if not changed:
+                    job.uncertain_count += 1
+                job.skipped_count += 1
+                job.processed_count += 1
+                job.cursor += 1
+                if job.cursor == job.total_count:
+                    job.status = "completed"
+                    job.completed_at = datetime.now(timezone.utc)
+                db.commit()
+                return True
+            if _group_completed(db, job, group):
+                break
+            planned.append((group, end))
+            cursor = end
         job_id = job.id
+        start_cursor = job.cursor
         allowed = job.catalog
         job.status = "processing"
         job.lease_until = datetime.now(timezone.utc) + timedelta(
             seconds=get_settings().question_import_s2_timeout_seconds + 120)
         db.commit()
 
-    provider = QwenExamPointProvider()
-    try:
-        images, missing = _images(group)
-        suggestions, meta = provider.suggest(group, allowed, images)
-        suggestions = validate_exam_suggestions({"suggestions": suggestions}, group, allowed)
-        cost = meta.get("estimated_cny")
-        if cost is None:
-            raise ValueError("模型未返回可核算的费用，任务已停止")
-    except (ImportProblem, ValueError) as exc:
-        error = str(exc)
-        suggestions = []
-        cost = None
-        missing = set()
-    except Exception:
-        logger.exception("question relabel group failed for job %s", job_id)
-        error = "标签任务处理失败，请检查服务端日志"
-        suggestions = []
-        cost = None
-        missing = set()
-    else:
-        error = None
-
-    raw = provider.last_response
-    usage = raw.get("usage") if isinstance(raw, dict) else None
-    failed_call_cost = _text_cost(usage or {}) if error and usage else None
+    with ThreadPoolExecutor(max_workers=len(planned)) as pool:
+        futures = [pool.submit(_run_group, group, allowed) for group, _ in planned]
+        outcomes = [future.result() for future in futures]
 
     with SessionLocal() as db:
         job = db.scalar(select(QuestionRelabelJob).where(
             QuestionRelabelJob.id == job_id).with_for_update())
-        if job is None or job.status != "processing" or job.cursor != end - len(group):
+        if job is None or job.status != "processing" or job.cursor != start_cursor:
             return True
-        if error:
-            job.status = "failed"
-            job.error_message = error
-            if raw is not None:
+        first_error = None
+        try:
+            for (group, _), outcome in zip(planned, outcomes):
+                if outcome["error"]:
+                    first_error = first_error or outcome["error"]
+                    if outcome["had_response"]:
+                        job.calls += 1
+                        if outcome["failed_call_cost"] is not None:
+                            job.estimated_cny = round(job.estimated_cny + outcome["failed_call_cost"], 6)
+                    continue
+                _record_suggestions(db, job, group, outcome["suggestions"], outcome["missing"])
                 job.calls += 1
-                if failed_call_cost is not None:
-                    job.estimated_cny = round(job.estimated_cny + failed_call_cost, 6)
-        else:
-            try:
-                _record_suggestions(db, job, group, suggestions, missing)
-                job.cursor = end
-                job.calls += 1
-                job.estimated_cny = round(job.estimated_cny + cost, 6)
-                job.status = "completed" if end == job.total_count else "queued"
-                if job.status == "completed":
-                    job.completed_at = datetime.now(timezone.utc)
+                job.estimated_cny = round(job.estimated_cny + outcome["cost"], 6)
+            db.flush()
+            _advance_completed_groups(db, job)
+            if first_error:
+                job.status = "failed"
+                job.error_message = first_error
+            elif job.cursor == job.total_count:
+                job.status = "completed"
+                job.completed_at = datetime.now(timezone.utc)
                 job.error_message = None
-            except Exception:
-                db.rollback()
-                logger.exception("question relabel apply failed for job %s", job_id)
-                with SessionLocal() as failure_db:
-                    failed = failure_db.get(QuestionRelabelJob, job_id)
-                    if failed is not None:
-                        failed.status = "failed"
-                        failed.error_message = "标签结果写入失败，请检查服务端日志"
-                        failed.lease_until = None
-                        failure_db.commit()
-                return True
-        job.lease_until = None
-        db.commit()
+            elif _parallel_group_count(job) == 0:
+                job.status = "paused"
+                job.error_message = "模型调用次数或费用预算已达到上限"
+            else:
+                job.status = "queued"
+                job.error_message = None
+            job.lease_until = None
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("question relabel apply failed for job %s", job_id)
+            with SessionLocal() as failure_db:
+                failed = failure_db.get(QuestionRelabelJob, job_id)
+                if failed is not None:
+                    failed.status = "failed"
+                    failed.error_message = "标签结果写入失败，请检查服务端日志"
+                    failed.lease_until = None
+                    failure_db.commit()
     return True

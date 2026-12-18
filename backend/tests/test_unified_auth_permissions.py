@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from threading import Barrier
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
@@ -298,6 +299,12 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert suggestions.status_code == 200, suggestions.text
     assert suggestions.json()["total"] == 1
     assert suggestions.json()["items"][0]["suggested_exam_point_id"] == point_id
+    current_labels = suggestions.json()["items"][0]["current_labels"]
+    suggested_labels = suggestions.json()["items"][0]["suggested_labels"]
+    assert set(current_labels) == {"grade", "chapter", "section", "knowledge_point", "exam_point", "core_literacy"}
+    assert set(suggested_labels) == set(current_labels)
+    assert suggested_labels["exam_point"] == point.json()["name"]
+    assert suggested_labels["grade"] == current_labels["grade"]
     assert suggestions.json()["items"][0]["status"] == "suggested"
     assert suggestions.json()["items"][0]["comparison"] == "different"
     assert client.get(review_url, params={
@@ -398,6 +405,8 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert no_suggestion.status_code == 200 and no_suggestion.json()["total"] == 1
     assert no_suggestion.json()["items"][0]["status"] == "needs_manual"
     assert no_suggestion.json()["items"][0]["suggested_exam_point_id"] is None
+    assert no_suggestion.json()["items"][0]["suggested_labels"] is None
+    assert no_suggestion.json()["items"][0]["current_labels"]["exam_point"] == point.json()["name"]
     assert no_suggestion.json()["items"][0]["comparison"] == "unavailable"
     assert client.get(uncertain_url, params={"comparison": "same"}).json()["total"] == 0
     assert client.get(uncertain_url, params={"comparison": "different"}).json()["total"] == 0
@@ -552,6 +561,98 @@ def test_whole_bank_relabel_batch_confirmation_is_atomic(scope, monkeypatch):
         assert updated["difficulty"] == current["difficulty"]
         assert updated["is_required"] == current["is_required"]
         assert updated["review_history"][-1]["type"] == "ai_relabel_confirmed"
+
+
+def test_whole_bank_relabel_runs_three_groups_in_parallel_and_reuses_completed_groups(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    monkeypatch.setattr(settings, "question_relabel_parallel_groups", 3)
+    monkeypatch.setattr(question_relabel, "GROUP_SIZE", 1)
+    monkeypatch.setattr(question_relabel, "SessionLocal", scope["factory"])
+    client = login(scope)
+    with scope["factory"]() as db:
+        original = db.get(Question, scope["question_id"])
+        values = {
+            column.name: deepcopy(getattr(original, column.name))
+            for column in Question.__table__.columns
+            if column.name not in {
+                "id", "original_qid", "created_at", "updated_at",
+                "import_batch_id", "import_item_id", "archived_at", "archived_by",
+            }
+        }
+        copies = [Question(**deepcopy(values), original_qid="parallel-relabel-" + uuid4().hex)
+                  for _ in range(2)]
+        db.add_all(copies)
+        db.commit()
+        question_ids = {scope["question_id"], *(question.id for question in copies)}
+    started = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert started.status_code == 202, started.text
+    job_id = UUID(started.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        entries = [entry for entry in job.questions if UUID(entry["item_id"]) in question_ids]
+        assert len(entries) == 3
+        job.questions = entries
+        job.total_count = 3
+        db.commit()
+    failed_id = entries[1]["item_id"]
+    barrier = Barrier(3)
+
+    class FirstProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            barrier.wait(timeout=5)
+            if group[0]["item_id"] == failed_id:
+                raise ValueError("第二组模拟失败")
+            return ([{"item_id": group[0]["item_id"],
+                      "main_exam_point_id": str(scope["default_id"]), "uncertainty": None}],
+                    {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", FirstProvider)
+    assert question_relabel.process_one() is True
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        assert (job.status, job.cursor, job.calls, job.processed_count) == ("failed", 1, 2, 2)
+        assert [db.get(QuestionRelabelResult, (job_id, UUID(entry["item_id"]))).status
+                for entry in entries] == ["suggested", "pending", "suggested"]
+
+    retried_ids = []
+
+    class RetryProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            retried_ids.append(group[0]["item_id"])
+            return ([{"item_id": group[0]["item_id"],
+                      "main_exam_point_id": str(scope["default_id"]), "uncertainty": None}],
+                    {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", RetryProvider)
+    resumed = client.post(f"/api/v1/exam-points/relabel-jobs/{job_id}/resume", json={})
+    assert resumed.status_code == 202, resumed.text
+    assert question_relabel.process_one() is True
+    assert retried_ids == [failed_id]
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        assert (job.status, job.cursor, job.calls, job.processed_count) == ("completed", 3, 3, 3)
+
+    monkeypatch.setattr(settings, "question_relabel_max_calls", 2)
+    limited = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert limited.status_code == 202, limited.text
+    limited_id = UUID(limited.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, limited_id)
+        job.questions = [entry for entry in job.questions if UUID(entry["item_id"]) in question_ids]
+        job.total_count = 3
+        db.commit()
+    assert question_relabel.process_one() is True
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, limited_id)
+        assert (job.status, job.cursor, job.calls, job.processed_count) == ("paused", 2, 2, 2)
 
 
 def test_ordinary_teacher_can_upload_and_remove_unused_question_image(scope, tmp_path, monkeypatch):

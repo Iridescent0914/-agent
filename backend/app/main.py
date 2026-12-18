@@ -210,7 +210,8 @@ async def lifespan(_: FastAPI):
         ("S3/generation", process_answer_generation_one, settings.question_import_s3_generation_workers, True, 1),
         ("S3/labels", process_labels_one, settings.question_import_s3_label_workers, True,
          settings.question_import_s3_label_parallel_groups),
-        ("question-relabel", process_question_relabel, 1, True, 1),
+        ("question-relabel", process_question_relabel, 1, True,
+         settings.question_relabel_parallel_groups),
     )
     import_tasks = [
         asyncio.create_task(_question_import_loop(stop, process, f"{lane}-{index + 1}",

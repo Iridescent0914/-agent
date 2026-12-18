@@ -1,4 +1,4 @@
-import { DeleteOutlined, EditOutlined, PlusOutlined, SearchOutlined } from '@ant-design/icons'
+import { DeleteOutlined, DownOutlined, EditOutlined, PlusOutlined, SearchOutlined, UpOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Input, Modal, Progress, Select, Space, Table, Tag, Tree, Typography, message } from 'antd'
 import type { DataNode } from 'antd/es/tree'
 import { useCallback, useEffect, useMemo, useState } from 'react'
@@ -39,6 +39,14 @@ interface RelabelJob {
   error_message: string | null
 }
 interface RelabelState { configured: boolean; job: RelabelJob | null }
+interface RelabelLabels {
+  grade: string | null
+  chapter: string | null
+  section: string | null
+  knowledge_point: string | null
+  exam_point: string | null
+  core_literacy: string | null
+}
 interface RelabelResult {
   question_id: string
   original_qid: string
@@ -46,22 +54,107 @@ interface RelabelResult {
   options: unknown
   assets: AssetInfo[]
   grading_readiness: string | null
-  current_core_literacy: string | null
+  current_labels: RelabelLabels | null
   current_exam_point_id: string | null
-  current_exam_point_name: string | null
-  current_knowledge_point_name: string | null
-  current_path: string | null
   suggested_exam_point_id: string | null
-  suggested_core_literacy: string | null
-  suggested_exam_point_name: string | null
-  suggested_path: string | null
+  suggested_labels: RelabelLabels | null
   comparison: 'same' | 'different' | 'unavailable'
   status: 'pending' | 'suggested' | 'needs_manual' | 'stale' | 'confirmed'
   uncertainty: string | null
   review_revision: number | null
 }
 interface RelabelResultPage { items: RelabelResult[]; total: number; page: number; page_size: number }
-interface BulkReviewDraft { items: RelabelResult[]; total: number; choices: Record<string, string | undefined> }
+interface PointSelection {
+  gradeIndex?: number
+  chapterIndex?: number
+  sectionIndex?: number
+  knowledgeKey?: string
+  examPointId?: string
+}
+interface BulkReviewDraft { items: RelabelResult[]; total: number; choices: Record<string, PointSelection> }
+
+function selectionForPoint(tree: ExamTree | null, pointId: string | null | undefined): PointSelection {
+  if (!tree || !pointId) return {}
+  for (const [gradeIndex, grade] of tree.grades.entries()) {
+    for (const [chapterIndex, chapter] of grade.chapters.entries()) {
+      for (const [sectionIndex, section] of chapter.sections.entries()) {
+        for (const knowledge of section.knowledge_points) {
+          if (knowledge.exam_points.some(point => point.id === pointId)) {
+            return { gradeIndex, chapterIndex, sectionIndex, knowledgeKey: knowledge.key, examPointId: pointId }
+          }
+        }
+      }
+    }
+  }
+  return {}
+}
+
+function ExamPointCascadeSelect({ tree, value, onChange, disabled = false, label }: {
+  tree: ExamTree | null
+  value: PointSelection
+  onChange: (selection: PointSelection) => void
+  disabled?: boolean
+  label: string
+}) {
+  const grade = value.gradeIndex === undefined ? undefined : tree?.grades[value.gradeIndex]
+  const chapter = value.chapterIndex === undefined ? undefined : grade?.chapters[value.chapterIndex]
+  const section = value.sectionIndex === undefined ? undefined : chapter?.sections[value.sectionIndex]
+  const knowledge = section?.knowledge_points.find(point => point.key === value.knowledgeKey)
+  const selectStyle = { width: '100%' }
+  return <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 8, width: '100%' }}>
+    <div><Typography.Text>年级</Typography.Text>
+      <Select showSearch allowClear aria-label={`${label} 年级`} value={value.gradeIndex}
+        disabled={disabled || !tree} options={(tree?.grades || []).map((item, index) => ({ value: index, label: item.name }))}
+        optionFilterProp="label" placeholder="选择年级" style={selectStyle}
+        onChange={gradeIndex => onChange(gradeIndex === undefined ? {} : { gradeIndex })} /></div>
+    <div><Typography.Text>章</Typography.Text>
+      <Select showSearch allowClear aria-label={`${label} 章`} value={value.chapterIndex}
+        disabled={disabled || !grade} options={(grade?.chapters || []).map((item, index) => ({ value: index, label: item.name }))}
+        optionFilterProp="label" placeholder="选择章" style={selectStyle}
+        onChange={chapterIndex => onChange(chapterIndex === undefined ? { gradeIndex: value.gradeIndex }
+          : { gradeIndex: value.gradeIndex, chapterIndex })} /></div>
+    <div><Typography.Text>节</Typography.Text>
+      <Select showSearch allowClear aria-label={`${label} 节`} value={value.sectionIndex}
+        disabled={disabled || !chapter} options={(chapter?.sections || []).map((item, index) => ({ value: index, label: item.name }))}
+        optionFilterProp="label" placeholder="选择节" style={selectStyle}
+        onChange={sectionIndex => onChange(sectionIndex === undefined
+          ? { gradeIndex: value.gradeIndex, chapterIndex: value.chapterIndex }
+          : { gradeIndex: value.gradeIndex, chapterIndex: value.chapterIndex, sectionIndex })} /></div>
+    <div><Typography.Text>知识点</Typography.Text>
+      <Select showSearch allowClear aria-label={`${label} 知识点`} value={value.knowledgeKey}
+        disabled={disabled || !section} options={(section?.knowledge_points || []).map(item => ({ value: item.key, label: item.name }))}
+        optionFilterProp="label" placeholder="选择知识点" style={selectStyle}
+        onChange={knowledgeKey => onChange(knowledgeKey === undefined
+          ? { gradeIndex: value.gradeIndex, chapterIndex: value.chapterIndex, sectionIndex: value.sectionIndex }
+          : { gradeIndex: value.gradeIndex, chapterIndex: value.chapterIndex, sectionIndex: value.sectionIndex, knowledgeKey })} /></div>
+    <div><Typography.Text>考点</Typography.Text>
+      <Select showSearch allowClear aria-label={`${label} 考点`} value={value.examPointId}
+        disabled={disabled || !knowledge} options={(knowledge?.exam_points || []).map(item => ({ value: item.id, label: item.name }))}
+        optionFilterProp="label" placeholder="选择考点" style={selectStyle}
+        onChange={examPointId => onChange({ ...value, examPointId })} /></div>
+  </div>
+}
+
+const relabelFields: { key: keyof RelabelLabels; name: string }[] = [
+  { key: 'grade', name: '年级' },
+  { key: 'chapter', name: '章' },
+  { key: 'section', name: '节' },
+  { key: 'knowledge_point', name: '知识点' },
+  { key: 'exam_point', name: '考点' },
+  { key: 'core_literacy', name: '核心素养' },
+]
+
+function RelabelLabelDetails({ labels, emptyText, compact = false }: {
+  labels: RelabelLabels | null; emptyText: string; compact?: boolean
+}) {
+  if (!labels) return <Typography.Text type="secondary">{emptyText}</Typography.Text>
+  return <div style={{ display: 'grid', gridTemplateColumns: compact ? '1fr' : 'repeat(auto-fit, minmax(180px, 1fr))', gap: compact ? 2 : 8 }}>
+    {relabelFields.map(field => <div key={field.key} style={{ overflowWrap: 'anywhere' }}>
+      <Typography.Text type="secondary">{field.name}：</Typography.Text>
+      <Typography.Text>{labels[field.key] || '未标注'}</Typography.Text>
+    </div>)}
+  </div>
+}
 
 type Editor = { kind: 'add'; knowledgeKey: string; knowledgeName: string } |
   { kind: 'rename'; point: ExamPoint }
@@ -77,6 +170,7 @@ export function KnowledgeExamTreePage() {
   const [messageApi, contextHolder] = message.useMessage()
   const [relabel, setRelabel] = useState<RelabelState | null>(null)
   const [startingRelabel, setStartingRelabel] = useState(false)
+  const [resultsExpanded, setResultsExpanded] = useState(false)
   const [resultSuggestion, setResultSuggestion] = useState('all')
   const [resultReadiness, setResultReadiness] = useState('all')
   const [resultComparison, setResultComparison] = useState('all')
@@ -84,7 +178,7 @@ export function KnowledgeExamTreePage() {
   const [results, setResults] = useState<RelabelResultPage | null>(null)
   const [resultsLoading, setResultsLoading] = useState(false)
   const [reviewing, setReviewing] = useState<RelabelResult | null>(null)
-  const [chosenPointId, setChosenPointId] = useState<string | undefined>()
+  const [chosenSelection, setChosenSelection] = useState<PointSelection>({})
   const [confirming, setConfirming] = useState(false)
   const [resultRefresh, setResultRefresh] = useState(0)
   const [bulkReview, setBulkReview] = useState<BulkReviewDraft | null>(null)
@@ -124,6 +218,7 @@ export function KnowledgeExamTreePage() {
   useEffect(() => { setBulkReview(null) }, [jobId])
   useEffect(() => {
     if (!jobId) { setResults(null); return }
+    if (!resultsExpanded) return
     const controller = new AbortController()
     setResultsLoading(true)
     const query = new URLSearchParams({
@@ -135,21 +230,14 @@ export function KnowledgeExamTreePage() {
       .catch((reason: Error) => { if (reason.name !== 'AbortError') messageApi.error(reason.message) })
       .finally(() => setResultsLoading(false))
     return () => controller.abort()
-  }, [jobId, jobProgress, resultSuggestion, resultReadiness, resultComparison, resultPage, resultRefresh])
-
-  const pointOptions = useMemo(() => (tree?.grades || []).flatMap(grade =>
-    grade.chapters.flatMap(chapter => chapter.sections.flatMap(section =>
-      section.knowledge_points.flatMap(knowledge => knowledge.exam_points.map(point => ({
-        value: point.id,
-        label: `${grade.name} / ${chapter.name} / ${section.name} / ${knowledge.name} / ${point.name}`,
-      })))))), [tree])
+  }, [jobId, jobProgress, resultsExpanded, resultSuggestion, resultReadiness, resultComparison, resultPage, resultRefresh])
 
   const confirmResult = async () => {
-    if (!relabel?.job || !reviewing || !chosenPointId || reviewing.review_revision === null) return
+    if (!relabel?.job || !reviewing || !chosenSelection.examPointId || reviewing.review_revision === null) return
     setConfirming(true)
     try {
       await apiPost(`/exam-points/relabel-jobs/${relabel.job.id}/results/${reviewing.question_id}/confirm`, {
-        exam_point_id: chosenPointId, expected_review_revision: reviewing.review_revision,
+        exam_point_id: chosenSelection.examPointId, expected_review_revision: reviewing.review_revision,
       })
       messageApi.success('标签已确认，题目原有入池状态保持不变')
       setReviewing(null)
@@ -176,7 +264,7 @@ export function KnowledgeExamTreePage() {
       setBulkReview({
         items: page.items, total: page.total,
         choices: Object.fromEntries(page.items.map(row => [row.question_id,
-          row.status === 'suggested' ? row.suggested_exam_point_id || undefined : undefined])),
+          row.status === 'suggested' ? selectionForPoint(tree, row.suggested_exam_point_id) : {}])),
       })
       setBulkPage(pageNumber)
     } catch (reason) {
@@ -190,9 +278,9 @@ export function KnowledgeExamTreePage() {
     if (!jobId || !bulkReview) return
     const items = bulkReview.items.filter(row =>
       ['suggested', 'needs_manual'].includes(row.status) && row.review_revision !== null &&
-      !!bulkReview.choices[row.question_id]).map(row => ({
+      !!bulkReview.choices[row.question_id]?.examPointId).map(row => ({
         question_id: row.question_id,
-        exam_point_id: bulkReview.choices[row.question_id],
+        exam_point_id: bulkReview.choices[row.question_id].examPointId,
         expected_review_revision: row.review_revision,
       }))
     if (!items.length) return
@@ -339,7 +427,7 @@ export function KnowledgeExamTreePage() {
 
   const bulkReadyCount = bulkReview?.items.filter(row =>
     ['suggested', 'needs_manual'].includes(row.status) && row.review_revision !== null &&
-    !!bulkReview.choices[row.question_id]).length || 0
+    !!bulkReview.choices[row.question_id]?.examPointId).length || 0
 
   return <Space direction="vertical" size="large" className="page-stack">
     {contextHolder}
@@ -361,6 +449,11 @@ export function KnowledgeExamTreePage() {
       </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成考点建议。年级、章节、知识点和核心素养由考点派生，老师确认后才写入题库。</Typography.Text>}
     </Card>
     {relabel?.job && <Card title="逐题标签结果" extra={<Space wrap>
+      <Button type="primary" loading={bulkLoading} disabled={!tree || ['queued', 'processing'].includes(relabel.job.status)}
+        onClick={() => void openBulkReview()}>批量审核工作台</Button>
+      <Button type="primary" icon={resultsExpanded ? <UpOutlined /> : <DownOutlined />}
+        onClick={() => setResultsExpanded(value => !value)}>{resultsExpanded ? '收起' : '展开'}</Button>
+      {resultsExpanded && <>
       <Select value={resultSuggestion} style={{ width: 180 }} onChange={value => { setResultSuggestion(value); setResultPage(1) }}
         options={[{ value: 'all', label: '全部 AI 结果' }, { value: 'with_suggestion', label: 'AI 生成了建议标签' },
           { value: 'without_suggestion', label: 'AI 未生成建议标签' }]} />
@@ -370,11 +463,11 @@ export function KnowledgeExamTreePage() {
       <Select value={resultComparison} style={{ width: 150 }} onChange={value => { setResultComparison(value); setResultPage(1) }}
         options={[{ value: 'all', label: '全部对比结果' }, { value: 'same', label: '相同' },
           { value: 'different', label: '不同' }]} />
-      <Button type="primary" loading={bulkLoading} disabled={['queued', 'processing'].includes(relabel.job.status)}
-        onClick={() => void openBulkReview()}>批量审核工作台</Button>
       <Button disabled={!relabel.configured || ['queued', 'processing'].includes(relabel.job.status)}
         onClick={() => requestRelabel()}>全部重新打标签</Button>
+      </>}
     </Space>}>
+      {resultsExpanded && <>
       <Typography.Paragraph type="secondary">对比当前题库标签与本次 AI 建议的考点及派生标签；AI 未给出建议时显示“无法比较”，不进入相同或不同筛选。人工确认会更新当前标签，但不会改变 AI 建议的筛选归类。AI 不确定时保留原标签，老师可手动选择；题型、难度、是否必做和入池状态保持不变。</Typography.Paragraph>
       <Typography.Paragraph type="secondary">批量审核工作台按当前筛选条件分页载入待审题，每页最多 100 道。逐题核对 AI 建议或手动指定考点后，统一提交本页已确定的标签；未确定的题保留原标签。</Typography.Paragraph>
       <Table<RelabelResult> rowKey="question_id" loading={resultsLoading} dataSource={results?.items || []}
@@ -388,12 +481,10 @@ export function KnowledgeExamTreePage() {
             </Typography.Text></Space> },
           { title: '当前状态', key: 'readiness', width: 120, render: (_, row) => row.grading_readiness === 'machine_ready'
             ? <Tag color="green">自动组卷池</Tag> : <Tag color="orange">待入库验证</Tag> },
-          { title: '当前标签', key: 'current', width: 250, render: (_, row) => <Space direction="vertical" size={0}>
-            <span>{row.current_path || '无考点'}</span>
-            <span>核心素养：{row.current_core_literacy || '无'}</span></Space> },
-          { title: 'AI 建议', key: 'suggested', width: 300, render: (_, row) => <Space direction="vertical" size={0}>
-            <Typography.Text title={row.suggested_path || undefined}>{row.suggested_path || '无知识点 / 考点'}</Typography.Text>
-            <span>核心素养：{row.suggested_core_literacy || '无'}</span></Space> },
+          { title: '当前标签', key: 'current', width: 250, render: (_, row) =>
+            <RelabelLabelDetails labels={row.current_labels} emptyText="当前标签不可用" compact /> },
+          { title: 'AI 建议', key: 'suggested', width: 300, render: (_, row) =>
+            <RelabelLabelDetails labels={row.suggested_labels} emptyText="未生成建议标签" compact /> },
           { title: '标签对比', key: 'comparison', width: 100, render: (_, row) => row.comparison === 'same'
             ? <Tag color="green">相同</Tag> : row.comparison === 'different'
               ? <Tag color="orange">不同</Tag> : <Tag>无法比较</Tag> },
@@ -403,14 +494,15 @@ export function KnowledgeExamTreePage() {
                 ? <Tag color="orange">题目已变化</Tag> : row.status === 'needs_manual'
                   ? <Tag color="red">AI 未确定，可人工选择</Tag> : <Tag color="blue">待老师确认</Tag> },
           { title: '操作', key: 'action', width: 130, render: (_, row) => <Button size="small"
-            disabled={['queued', 'processing'].includes(relabel.job?.status || '') || !['suggested', 'needs_manual'].includes(row.status)}
+            disabled={!tree || ['queued', 'processing'].includes(relabel.job?.status || '') || !['suggested', 'needs_manual'].includes(row.status)}
             onClick={() => {
               setReviewing(row)
-              setChosenPointId(row.suggested_exam_point_id || undefined)
+              setChosenSelection(selectionForPoint(tree, row.suggested_exam_point_id))
             }}>
             查看并确认
           </Button> },
         ]} />
+      </>}
     </Card>}
     {error && <Alert type="error" showIcon message="目录加载失败" description={error} action={<Button onClick={() => void reload()}>重试</Button>} />}
     <Card title="教材目录" extra={<Input allowClear prefix={<SearchOutlined />} placeholder="搜索年级、章节、知识点或考点" value={search} onChange={event => setSearch(event.target.value)} style={{ width: 320 }} />}>
@@ -427,7 +519,7 @@ export function KnowledgeExamTreePage() {
       </Space>}>
       {bulkReview && <Space direction="vertical" size="middle" style={{ width: '100%', maxHeight: '68vh', overflowY: 'auto' }}>
         <Alert type="info" showIcon message={`当前筛选下待审 ${bulkReview.total} 题；第 ${bulkPage} 页载入 ${bulkReview.items.length} 题，已确定 ${bulkReadyCount} 题`}
-          description="AI 建议已预填为拟采用考点，请逐题核对。AI 没有建议的题须手动选择考点；清空考点可暂不处理。切换页面会清除当前页尚未提交的选择。" />
+          description="AI 建议已预填为拟采用考点，请逐题核对。手动选择时依次选年级、章、节、知识点和考点；AI 没有建议的题须选定考点。清空考点可暂不处理，切换页面会清除当前页未提交的选择。" />
         <Space>
           <Button disabled={bulkPage <= 1 || bulkLoading || bulkConfirming} loading={bulkLoading}
             onClick={() => void openBulkReview(bulkPage - 1)}>上一页</Button>
@@ -443,23 +535,26 @@ export function KnowledgeExamTreePage() {
           extra={<Link to={`/questions/${row.question_id}`} target="_blank">查看完整题目和题图</Link>}>
           <RichQuestionText text={row.question_text} assets={row.assets} />
           {row.options !== null && row.options !== undefined && <QuestionOptions options={row.options} assets={row.assets} />}
-          <Typography.Paragraph><Typography.Text strong>当前标签：</Typography.Text>{row.current_path || '无考点'}；核心素养：{row.current_core_literacy || '无'}</Typography.Paragraph>
-          <Typography.Paragraph><Typography.Text strong>AI 建议：</Typography.Text>{row.suggested_path || '未生成建议标签'}；核心素养：{row.suggested_core_literacy || '无'}</Typography.Paragraph>
+          <Typography.Text strong>当前标签</Typography.Text>
+          <RelabelLabelDetails labels={row.current_labels} emptyText="当前标签不可用" />
+          <Typography.Text strong>AI 建议</Typography.Text>
+          <RelabelLabelDetails labels={row.suggested_labels} emptyText="未生成建议标签" />
           {row.uncertainty && <Alert type="warning" showIcon message={row.uncertainty} style={{ marginBottom: 12 }} />}
-          <Space wrap style={{ width: '100%' }}>
-            <Typography.Text strong>拟采用考点</Typography.Text>
-            <Select showSearch allowClear aria-label={`${row.original_qid} 拟采用考点`}
-              value={bulkReview.choices[row.question_id]} disabled={row.status === 'stale' || bulkConfirming}
-              onChange={value => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: value } } : current)}
-              placeholder="手动选择完整考点，留空则暂不处理" options={pointOptions}
-              optionFilterProp="label" style={{ width: 540, maxWidth: '100%' }} />
+          <Typography.Text strong>拟采用标签</Typography.Text>
+          <ExamPointCascadeSelect tree={tree} value={bulkReview.choices[row.question_id] || {}}
+            disabled={row.status === 'stale' || bulkConfirming} label={row.original_qid}
+            onChange={selection => setBulkReview(current => current ? { ...current,
+              choices: { ...current.choices, [row.question_id]: selection } } : current)} />
+          <Space wrap style={{ marginTop: 8 }}>
             {row.suggested_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
               onClick={() => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: row.suggested_exam_point_id || undefined } } : current)}>采用 AI 建议</Button>}
+                choices: { ...current.choices, [row.question_id]: selectionForPoint(tree, row.suggested_exam_point_id) } } : current)}>采用 AI 建议</Button>}
             {row.current_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
               onClick={() => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: row.current_exam_point_id || undefined } } : current)}>保留当前标签并确认</Button>}
+                choices: { ...current.choices, [row.question_id]: selectionForPoint(tree, row.current_exam_point_id) } } : current)}>沿用当前标签</Button>}
+            <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
+              onClick={() => setBulkReview(current => current ? { ...current,
+                choices: { ...current.choices, [row.question_id]: {} } } : current)}>暂不处理</Button>
           </Space>
         </Card>)}
       </Space>}
@@ -470,17 +565,25 @@ export function KnowledgeExamTreePage() {
       <Typography.Paragraph type="secondary">新增或修改后的名称不能与全库其他考点重名。改名不会改变题目归属。</Typography.Paragraph>
       <Input maxLength={255} value={name} onChange={event => setName(event.target.value)} onPressEnter={() => void save()} placeholder="考点名称" />
     </Modal>
-    <Modal title={`确认题目标签：${reviewing?.original_qid || ''}`} open={!!reviewing}
+    <Modal title={`确认题目标签：${reviewing?.original_qid || ''}`} open={!!reviewing} width={850}
       onCancel={() => setReviewing(null)} onOk={() => void confirmResult()}
-      okText="确认并应用标签" confirmLoading={confirming} okButtonProps={{ disabled: !chosenPointId }}>
+      okText="确认并应用标签" confirmLoading={confirming} okButtonProps={{ disabled: !chosenSelection.examPointId }}>
       {reviewing && <Space direction="vertical" className="full-width">
-        <Typography.Paragraph>当前：{reviewing.current_path || '无考点'}；核心素养：{reviewing.current_core_literacy || '无'}。<br />
-          AI 建议：{reviewing.suggested_path || '无知识点 / 考点'}；核心素养：{reviewing.suggested_core_literacy || '无'}。</Typography.Paragraph>
+        <Typography.Text strong>当前标签</Typography.Text>
+        <RelabelLabelDetails labels={reviewing.current_labels} emptyText="当前标签不可用" />
+        <Typography.Text strong>AI 建议</Typography.Text>
+        <RelabelLabelDetails labels={reviewing.suggested_labels} emptyText="未生成建议标签" />
         {reviewing.uncertainty && <Alert type="warning" showIcon message={reviewing.uncertainty} />}
         <Typography.Paragraph>请先<Link to={`/questions/${reviewing.question_id}`} target="_blank">查看完整题目和题图</Link>，再确认考点。</Typography.Paragraph>
-        <Select showSearch allowClear value={chosenPointId} onChange={setChosenPointId}
-          placeholder="选择完整的知识点—考点标签" options={pointOptions}
-          optionFilterProp="label" style={{ width: '100%' }} />
+        <Typography.Text strong>拟采用标签</Typography.Text>
+        <ExamPointCascadeSelect tree={tree} value={chosenSelection} onChange={setChosenSelection}
+          disabled={confirming} label={reviewing.original_qid} />
+        <Space wrap>
+          {reviewing.suggested_exam_point_id && <Button size="small" disabled={confirming}
+            onClick={() => setChosenSelection(selectionForPoint(tree, reviewing.suggested_exam_point_id))}>采用 AI 建议</Button>}
+          {reviewing.current_exam_point_id && <Button size="small" disabled={confirming}
+            onClick={() => setChosenSelection(selectionForPoint(tree, reviewing.current_exam_point_id))}>沿用当前标签</Button>}
+        </Space>
         <Typography.Text type="secondary">确认后只更新考点及其派生的年级、章节、知识点、核心素养；题型、难度、是否必做、答案和入池状态保持不变。</Typography.Text>
       </Space>}
     </Modal>
