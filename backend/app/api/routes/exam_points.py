@@ -43,10 +43,14 @@ def get_relabel_job(job_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
 
 
 @router.get("/relabel-jobs/{job_id}/results")
-def get_relabel_results(job_id: uuid.UUID, label: str = Query("all"),
+def get_relabel_results(job_id: uuid.UUID, suggestion: str = Query("all"),
+                        readiness: str = Query("all"),
+                        comparison: str = Query("all"),
                         page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                         db: Session = Depends(get_db)) -> dict:
-    return question_relabel.list_results(db, job_id, label=label, page=page, page_size=page_size)
+    return question_relabel.list_results(
+        db, job_id, suggestion=suggestion, readiness=readiness,
+        comparison=comparison, page=page, page_size=page_size)
 
 
 class RelabelConfirmInput(BaseModel):

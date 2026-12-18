@@ -9,8 +9,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy import String, and_, cast, func, or_, select, text
+from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
@@ -114,26 +114,64 @@ def latest(db: Session) -> QuestionRelabelJob | None:
         QuestionRelabelJob.created_at.desc(), QuestionRelabelJob.id.desc()).limit(1))
 
 
-def list_results(db: Session, job_id: uuid.UUID, *, label: str, page: int,
-                 page_size: int) -> dict:
+def _same_label_question_ids(job_id: uuid.UUID):
+    """Compare the current exam-point labels with this run's frozen AI suggestion."""
+    current_point = aliased(ExamPoint)
+    frozen = QuestionRelabelJob.catalog[cast(QuestionRelabelResult.suggested_exam_point_id, String)]
+    return (select(QuestionRelabelResult.question_id)
+            .join(QuestionRelabelJob, QuestionRelabelJob.id == QuestionRelabelResult.job_id)
+            .join(Question, Question.id == QuestionRelabelResult.question_id)
+            .join(KnowledgePoint, KnowledgePoint.id == Question.main_knowledge_point_id)
+            .join(current_point, or_(
+                Question.exam_point_id == current_point.id,
+                and_(Question.exam_point_id.is_(None), current_point.is_default.is_(True),
+                     current_point.knowledge_point_key == KnowledgePoint.code)))
+            .where(
+                QuestionRelabelResult.job_id == job_id,
+                QuestionRelabelResult.suggested_exam_point_id.is_not(None),
+                current_point.id == QuestionRelabelResult.suggested_exam_point_id,
+                current_point.name == frozen["exam_point_name"].astext,
+                KnowledgePoint.code == frozen["main_kp_code"].astext,
+                KnowledgePoint.name == frozen["name"].astext,
+                Question.grade == frozen["grade"].astext,
+                Question.chapter_code == frozen["chapter_code"].astext,
+                Question.chapter_name == frozen["chapter_name"].astext,
+                Question.section == frozen["section"].astext,
+                Question.core_literacy == frozen["core_literacy"].astext))
+
+
+def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: str,
+                 comparison: str, page: int, page_size: int) -> dict:
     job = db.get(QuestionRelabelJob, job_id)
     if job is None:
         raise HTTPException(404, "标签任务不存在")
     conditions = [QuestionRelabelResult.job_id == job_id]
-    if label == "with_label":
-        conditions.append(or_(QuestionRelabelResult.status == "confirmed",
-                              and_(QuestionRelabelResult.status.in_(["suggested", "stale"]),
-                                   QuestionRelabelResult.suggested_exam_point_id.is_not(None))))
-    elif label == "without_label":
-        conditions.append(or_(QuestionRelabelResult.status == "needs_manual",
-                              and_(QuestionRelabelResult.status.in_(["suggested", "stale"]),
-                                   QuestionRelabelResult.suggested_exam_point_id.is_(None))))
-    elif label != "all":
-        raise HTTPException(422, "无效的标签筛选条件")
+    if suggestion == "with_suggestion":
+        conditions.append(QuestionRelabelResult.suggested_exam_point_id.is_not(None))
+    elif suggestion == "without_suggestion":
+        conditions.extend((QuestionRelabelResult.status != "pending",
+                           QuestionRelabelResult.suggested_exam_point_id.is_(None)))
+    elif suggestion != "all":
+        raise HTTPException(422, "无效的 AI 建议筛选条件")
+    if readiness in {"machine_ready", "raw_answer_only"}:
+        conditions.append(QuestionRelabelResult.question_id.in_(
+            select(Question.id).where(Question.grading_readiness == readiness)))
+    elif readiness != "all":
+        raise HTTPException(422, "无效的题目状态筛选条件")
+    same_ids_query = _same_label_question_ids(job_id)
+    if comparison == "same":
+        conditions.append(QuestionRelabelResult.question_id.in_(same_ids_query))
+    elif comparison == "different":
+        conditions.extend((QuestionRelabelResult.suggested_exam_point_id.is_not(None),
+                           QuestionRelabelResult.question_id.not_in(same_ids_query)))
+    elif comparison != "all":
+        raise HTTPException(422, "无效的标签对比筛选条件")
     total = db.scalar(select(func.count()).select_from(QuestionRelabelResult).where(*conditions)) or 0
     rows = db.scalars(select(QuestionRelabelResult).where(*conditions)
                       .order_by(QuestionRelabelResult.question_id)
                       .offset((page - 1) * page_size).limit(page_size)).all()
+    same_ids = set(db.scalars(same_ids_query.where(
+        QuestionRelabelResult.question_id.in_([row.question_id for row in rows])))) if rows else set()
     items = []
     for row in rows:
         question = db.get(Question, row.question_id)
@@ -166,6 +204,8 @@ def list_results(db: Session, job_id: uuid.UUID, *, label: str, page: int,
             "suggested_path": (" / ".join(frozen[key] for key in
                                ("grade", "chapter_name", "section", "name", "exam_point_name")) if frozen else None),
             "confirmed_exam_point_id": row.confirmed_exam_point_id,
+            "comparison": ("unavailable" if row.suggested_exam_point_id is None else
+                           "same" if row.question_id in same_ids else "different"),
             "status": status,
             "uncertainty": ("题目在任务期间被修改或归档，请重新打标签"
                             if status == "stale" and row.status != "stale" else row.uncertainty),

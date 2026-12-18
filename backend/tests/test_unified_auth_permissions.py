@@ -292,12 +292,23 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert result.json()["updated_count"] == 1
     assert client.get(f"/api/v1/questions/{scope['question_id']}").json()["exam_point_id"] == before["exam_point_id"]
     review_url = f"/api/v1/exam-points/relabel-jobs/{job_id}/results"
-    suggestions = client.get(review_url, params={"label": "with_label"})
+    suggestions = client.get(review_url, params={
+        "suggestion": "with_suggestion", "readiness": "machine_ready"})
     assert suggestions.status_code == 200, suggestions.text
     assert suggestions.json()["total"] == 1
     assert suggestions.json()["items"][0]["suggested_exam_point_id"] == point_id
     assert suggestions.json()["items"][0]["status"] == "suggested"
-    assert client.get(review_url, params={"label": "without_label"}).json()["total"] == 0
+    assert suggestions.json()["items"][0]["comparison"] == "different"
+    assert client.get(review_url, params={
+        "suggestion": "with_suggestion", "readiness": "machine_ready",
+        "comparison": "different"}).json()["total"] == 1
+    assert client.get(review_url, params={"comparison": "same"}).json()["total"] == 0
+    assert client.get(review_url, params={"suggestion": "without_suggestion"}).json()["total"] == 0
+    assert client.get(review_url, params={
+        "suggestion": "with_suggestion", "readiness": "raw_answer_only"}).json()["total"] == 0
+    assert client.get(review_url, params={"readiness": "invalid"}).status_code == 422
+    assert client.get(review_url, params={"suggestion": "invalid"}).status_code == 422
+    assert client.get(review_url, params={"comparison": "invalid"}).status_code == 422
     assert client.post(review_url + f"/{scope['question_id']}/confirm", json={
         "exam_point_id": point_id, "question_type": "choice",
         "expected_review_revision": before["review_revision"],
@@ -320,7 +331,11 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     })
     assert approved.status_code == 200, approved.text
     assert approved.json()["grading_readiness"] == before["grading_readiness"]
-    assert client.get(review_url, params={"label": "with_label"}).json()["items"][0]["status"] == "confirmed"
+    confirmed_result = client.get(review_url, params={"suggestion": "with_suggestion"}).json()["items"][0]
+    assert confirmed_result["status"] == "confirmed"
+    assert confirmed_result["comparison"] == "same"
+    assert client.get(review_url, params={"comparison": "same"}).json()["total"] == 1
+    assert client.get(review_url, params={"comparison": "different"}).json()["total"] == 0
     after = client.get(f"/api/v1/questions/{scope['question_id']}").json()
     assert after["exam_point_id"] == point_id
     assert after["question_type"] == before["question_type"]
@@ -346,7 +361,7 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert skipped["status"] == "completed"
     assert skipped["skipped_count"] == 1
     stale_url = f"/api/v1/exam-points/relabel-jobs/{second.id}/results"
-    assert client.get(stale_url, params={"label": "with_label"}).json()["items"][0]["status"] == "stale"
+    assert client.get(stale_url, params={"suggestion": "with_suggestion"}).json()["items"][0]["status"] == "stale"
     assert client.post(stale_url + f"/{scope['question_id']}/confirm", json={
         "exam_point_id": point_id, "expected_review_revision": after["review_revision"] + 1,
     }).status_code == 409
@@ -377,10 +392,16 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
         db.commit()
     assert question_relabel.process_one() is True
     uncertain_url = f"/api/v1/exam-points/relabel-jobs/{third_id}/results"
-    no_label = client.get(uncertain_url, params={"label": "without_label"})
-    assert no_label.status_code == 200 and no_label.json()["total"] == 1
-    assert no_label.json()["items"][0]["status"] == "needs_manual"
-    assert no_label.json()["items"][0]["suggested_exam_point_id"] is None
+    no_suggestion = client.get(uncertain_url, params={
+        "suggestion": "without_suggestion", "readiness": "raw_answer_only"})
+    assert no_suggestion.status_code == 200 and no_suggestion.json()["total"] == 1
+    assert no_suggestion.json()["items"][0]["status"] == "needs_manual"
+    assert no_suggestion.json()["items"][0]["suggested_exam_point_id"] is None
+    assert no_suggestion.json()["items"][0]["comparison"] == "unavailable"
+    assert client.get(uncertain_url, params={"comparison": "same"}).json()["total"] == 0
+    assert client.get(uncertain_url, params={"comparison": "different"}).json()["total"] == 0
+    assert client.get(uncertain_url, params={
+        "suggestion": "without_suggestion", "readiness": "machine_ready"}).json()["total"] == 0
     current = client.get(f"/api/v1/questions/{scope['question_id']}").json()
     assert current["exam_point_id"] == point_id  # AI uncertainty never clears an existing label.
     def changed_literacy_catalog(db):
@@ -398,8 +419,10 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     })
     assert manually_confirmed.status_code == 200, manually_confirmed.text
     assert manually_confirmed.json()["grading_readiness"] == "raw_answer_only"
-    assert client.get(uncertain_url, params={"label": "without_label"}).json()["total"] == 0
-    assert client.get(uncertain_url, params={"label": "with_label"}).json()["total"] == 1
+    manual_result = client.get(uncertain_url, params={"suggestion": "without_suggestion"}).json()
+    assert manual_result["total"] == 1
+    assert manual_result["items"][0]["status"] == "confirmed"
+    assert client.get(uncertain_url, params={"suggestion": "with_suggestion"}).json()["total"] == 0
 
     fourth = client.post("/api/v1/exam-points/relabel-jobs", json={})
     assert fourth.status_code == 202, fourth.text
@@ -414,7 +437,7 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
         db.commit()
     assert question_relabel.process_one() is True
     stale_no_point_url = f"/api/v1/exam-points/relabel-jobs/{fourth_id}/results"
-    stale_no_point = client.get(stale_no_point_url, params={"label": "without_label"}).json()
+    stale_no_point = client.get(stale_no_point_url, params={"suggestion": "without_suggestion"}).json()
     assert stale_no_point["total"] == 1
     assert stale_no_point["items"][0]["status"] == "stale"
     assert client.get(f"/api/v1/exam-points/relabel-jobs/{fourth_id}").json()["uncertain_count"] == 0
@@ -434,7 +457,7 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
         changed.review_revision += 1  # Edit after the model produced an uncertain result.
         db.commit()
     edited_url = f"/api/v1/exam-points/relabel-jobs/{fifth_id}/results"
-    edited = client.get(edited_url, params={"label": "without_label"}).json()
+    edited = client.get(edited_url, params={"suggestion": "without_suggestion"}).json()
     assert edited["items"][0]["status"] == "stale"
     assert client.post(edited_url + f"/{scope['question_id']}/confirm", json={
         "exam_point_id": point_id, "expected_review_revision": edited["items"][0]["review_revision"],

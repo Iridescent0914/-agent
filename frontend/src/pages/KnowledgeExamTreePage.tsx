@@ -50,6 +50,7 @@ interface RelabelResult {
   suggested_core_literacy: string | null
   suggested_exam_point_name: string | null
   suggested_path: string | null
+  comparison: 'same' | 'different' | 'unavailable'
   status: 'pending' | 'suggested' | 'needs_manual' | 'stale' | 'confirmed'
   uncertainty: string | null
   review_revision: number | null
@@ -70,7 +71,9 @@ export function KnowledgeExamTreePage() {
   const [messageApi, contextHolder] = message.useMessage()
   const [relabel, setRelabel] = useState<RelabelState | null>(null)
   const [startingRelabel, setStartingRelabel] = useState(false)
-  const [resultLabel, setResultLabel] = useState('all')
+  const [resultSuggestion, setResultSuggestion] = useState('all')
+  const [resultReadiness, setResultReadiness] = useState('all')
+  const [resultComparison, setResultComparison] = useState('all')
   const [resultPage, setResultPage] = useState(1)
   const [results, setResults] = useState<RelabelResultPage | null>(null)
   const [resultsLoading, setResultsLoading] = useState(false)
@@ -112,13 +115,16 @@ export function KnowledgeExamTreePage() {
     if (!jobId) { setResults(null); return }
     const controller = new AbortController()
     setResultsLoading(true)
-    const query = new URLSearchParams({ label: resultLabel, page: String(resultPage), page_size: '20' })
+    const query = new URLSearchParams({
+      suggestion: resultSuggestion, readiness: resultReadiness, comparison: resultComparison,
+      page: String(resultPage), page_size: '20',
+    })
     apiGet<RelabelResultPage>(`/exam-points/relabel-jobs/${jobId}/results?${query}`, controller.signal)
       .then(setResults)
       .catch((reason: Error) => { if (reason.name !== 'AbortError') messageApi.error(reason.message) })
       .finally(() => setResultsLoading(false))
     return () => controller.abort()
-  }, [jobId, jobProgress, resultLabel, resultPage, resultRefresh])
+  }, [jobId, jobProgress, resultSuggestion, resultReadiness, resultComparison, resultPage, resultRefresh])
 
   const pointOptions = useMemo(() => (tree?.grades || []).flatMap(grade =>
     grade.chapters.flatMap(chapter => chapter.sections.flatMap(section =>
@@ -153,7 +159,7 @@ export function KnowledgeExamTreePage() {
       title: resume ? '继续全题库标签任务？' : '对整个题库重新打标签？',
       content: resume
         ? '任务会从尚未完成的分组继续。中断时的当前分组可能重复产生一次模型费用。'
-        : '系统会使用此刻的知识点—考点树，为题库中全部未归档题目生成考点建议。AI 不会直接改题；请在结果列表逐题确认考点及派生标签。无法确定考点的题需人工选择。题型、难度、是否必做和入池状态保持不变。',
+        : '系统会使用此刻的知识点—考点树，为题库中全部未归档题目生成考点建议。AI 不会直接改题；请在结果列表逐题确认考点及派生标签。AI 无法确定考点时保留原标签，老师可以手动选择。题型、难度、是否必做和入池状态保持不变。',
       okText: resume ? '继续任务' : '开始重新打标签',
       cancelText: '取消',
       onOk: async () => {
@@ -283,13 +289,19 @@ export function KnowledgeExamTreePage() {
       </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成考点建议。年级、章节、知识点和核心素养由考点派生，老师确认后才写入题库。</Typography.Text>}
     </Card>
     {relabel?.job && <Card title="逐题标签结果" extra={<Space wrap>
-      <Select value={resultLabel} style={{ width: 140 }} onChange={value => { setResultLabel(value); setResultPage(1) }}
-        options={[{ value: 'all', label: '全部结果' }, { value: 'with_label', label: '有标签' },
-          { value: 'without_label', label: '无标签' }]} />
+      <Select value={resultSuggestion} style={{ width: 180 }} onChange={value => { setResultSuggestion(value); setResultPage(1) }}
+        options={[{ value: 'all', label: '全部 AI 结果' }, { value: 'with_suggestion', label: 'AI 生成了建议标签' },
+          { value: 'without_suggestion', label: 'AI 未生成建议标签' }]} />
+      <Select value={resultReadiness} style={{ width: 150 }} onChange={value => { setResultReadiness(value); setResultPage(1) }}
+        options={[{ value: 'all', label: '全部题目状态' }, { value: 'machine_ready', label: '自动组卷池' },
+          { value: 'raw_answer_only', label: '待入库验证' }]} />
+      <Select value={resultComparison} style={{ width: 150 }} onChange={value => { setResultComparison(value); setResultPage(1) }}
+        options={[{ value: 'all', label: '全部对比结果' }, { value: 'same', label: '相同' },
+          { value: 'different', label: '不同' }]} />
       <Button disabled={!relabel.configured || ['queued', 'processing'].includes(relabel.job.status)}
         onClick={() => requestRelabel()}>全部重新打标签</Button>
     </Space>}>
-      <Typography.Paragraph type="secondary">“无标签”筛出 AI 未确定考点的题；确认后转入“有标签”。年级、章节、知识点和核心素养由考点派生。题型、难度和是否必做保持不变。</Typography.Paragraph>
+      <Typography.Paragraph type="secondary">对比当前题库标签与本次 AI 建议的考点及派生标签；AI 未给出建议时显示“无法比较”，不进入相同或不同筛选。人工确认会更新当前标签，但不会改变 AI 建议的筛选归类。AI 不确定时保留原标签，老师可手动选择；题型、难度、是否必做和入池状态保持不变。</Typography.Paragraph>
       <Table<RelabelResult> rowKey="question_id" loading={resultsLoading} dataSource={results?.items || []}
         pagination={{ current: resultPage, pageSize: 20, total: results?.total || 0,
           showSizeChanger: false, onChange: setResultPage }} scroll={{ x: 900 }}
@@ -307,11 +319,14 @@ export function KnowledgeExamTreePage() {
           { title: 'AI 建议', key: 'suggested', width: 300, render: (_, row) => <Space direction="vertical" size={0}>
             <Typography.Text title={row.suggested_path || undefined}>{row.suggested_path || '无知识点 / 考点'}</Typography.Text>
             <span>核心素养：{row.suggested_core_literacy || '无'}</span></Space> },
+          { title: '标签对比', key: 'comparison', width: 100, render: (_, row) => row.comparison === 'same'
+            ? <Tag color="green">相同</Tag> : row.comparison === 'different'
+              ? <Tag color="orange">不同</Tag> : <Tag>无法比较</Tag> },
           { title: '处理情况', key: 'status', width: 170, render: (_, row) => row.status === 'confirmed'
             ? <Tag color="green">老师已确认</Tag> : row.status === 'pending'
               ? <Tag>等待 AI</Tag> : row.status === 'stale'
                 ? <Tag color="orange">题目已变化</Tag> : row.status === 'needs_manual'
-                  ? <Tag color="red">考点未确定，待人工选择</Tag> : <Tag color="blue">待老师确认</Tag> },
+                  ? <Tag color="red">AI 未确定，可人工选择</Tag> : <Tag color="blue">待老师确认</Tag> },
           { title: '操作', key: 'action', width: 130, render: (_, row) => <Button size="small"
             disabled={['queued', 'processing'].includes(relabel.job?.status || '') || !['suggested', 'needs_manual'].includes(row.status)}
             onClick={() => {
