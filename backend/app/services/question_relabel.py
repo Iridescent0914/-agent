@@ -21,19 +21,25 @@ from app.services.question_import import ImportProblem
 from app.services.question_import_s2 import FLASH_MODEL
 from app.services.question_import_s3_labels import (
     GROUP_SIZE, MAX_GROUP_CHARACTERS, MAX_IMAGES_PER_GROUP,
-    QwenLabelProvider, _allowed_exam_points, _text_cost, validate_suggestions,
+    _allowed_exam_points, _text_cost,
 )
+from app.services.question_relabel_provider import QwenExamPointProvider, validate_exam_suggestions
 
 
 logger = logging.getLogger(__name__)
 MIN_CALL_RESERVE_CNY = 0.10
-COMPLETE_TYPES = {"choice", "fill_blank", "calculation", "solution", "true_false"}
 
 
 def _fingerprint(question: Question) -> str:
     value = {"question_text": question.question_text, "options": question.options,
              "assets": question.assets}
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _question_changed(question: Question | None, entry: dict) -> bool:
+    return (question is None or question.archived_at is not None
+            or question.review_revision != entry["revision"]
+            or _fingerprint(question) != entry["fingerprint"])
 
 
 def configured() -> bool:
@@ -114,26 +120,14 @@ def list_results(db: Session, job_id: uuid.UUID, *, label: str, page: int,
     if job is None:
         raise HTTPException(404, "标签任务不存在")
     conditions = [QuestionRelabelResult.job_id == job_id]
-    complete_suggestion = and_(
-        QuestionRelabelResult.suggested_exam_point_id.is_not(None),
-        QuestionRelabelResult.suggested_question_type.in_(COMPLETE_TYPES),
-        QuestionRelabelResult.suggested_difficulty.between(1, 5),
-    )
-    incomplete_suggestion = or_(
-        QuestionRelabelResult.suggested_exam_point_id.is_(None),
-        QuestionRelabelResult.suggested_question_type.is_(None),
-        QuestionRelabelResult.suggested_question_type.not_in(COMPLETE_TYPES),
-        QuestionRelabelResult.suggested_difficulty.is_(None),
-        ~QuestionRelabelResult.suggested_difficulty.between(1, 5),
-    )
     if label == "with_label":
         conditions.append(or_(QuestionRelabelResult.status == "confirmed",
                               and_(QuestionRelabelResult.status.in_(["suggested", "stale"]),
-                                   complete_suggestion)))
+                                   QuestionRelabelResult.suggested_exam_point_id.is_not(None))))
     elif label == "without_label":
         conditions.append(or_(QuestionRelabelResult.status == "needs_manual",
                               and_(QuestionRelabelResult.status.in_(["suggested", "stale"]),
-                                   incomplete_suggestion)))
+                                   QuestionRelabelResult.suggested_exam_point_id.is_(None))))
     elif label != "all":
         raise HTTPException(422, "无效的标签筛选条件")
     total = db.scalar(select(func.count()).select_from(QuestionRelabelResult).where(*conditions)) or 0
@@ -143,6 +137,10 @@ def list_results(db: Session, job_id: uuid.UUID, *, label: str, page: int,
     items = []
     for row in rows:
         question = db.get(Question, row.question_id)
+        status = row.status
+        if status in {"suggested", "needs_manual"} and _question_changed(question, {
+                "revision": row.snapshot_revision, "fingerprint": row.snapshot_fingerprint}):
+            status = "stale"
         current_point = None
         if question is not None:
             current_point = (db.get(ExamPoint, question.exam_point_id) if question.exam_point_id
@@ -155,33 +153,29 @@ def list_results(db: Session, job_id: uuid.UUID, *, label: str, page: int,
             "original_qid": question.original_qid if question else str(row.question_id),
             "question_text": question.question_text if question else "题目已删除",
             "grading_readiness": question.grading_readiness if question else None,
-            "current_question_type": question.question_type if question else None,
-            "current_difficulty": question.difficulty if question else None,
             "current_core_literacy": question.core_literacy if question else None,
-            "has_structured_answer": question.correct_answer is not None if question else False,
             "current_exam_point_id": current_point.id if current_point else None,
             "current_exam_point_name": current_point.name if current_point else None,
             "current_knowledge_point_name": question.main_knowledge_point.name if question else None,
+            "current_path": (" / ".join((question.grade, question.chapter_name, question.section,
+                                         question.main_knowledge_point.name, current_point.name))
+                             if question and current_point else None),
             "suggested_exam_point_id": row.suggested_exam_point_id,
-            "suggested_question_type": row.suggested_question_type,
-            "suggested_difficulty": row.suggested_difficulty,
             "suggested_core_literacy": frozen["core_literacy"] if frozen else None,
             "suggested_exam_point_name": frozen["exam_point_name"] if frozen else None,
             "suggested_path": (" / ".join(frozen[key] for key in
                                ("grade", "chapter_name", "section", "name", "exam_point_name")) if frozen else None),
             "confirmed_exam_point_id": row.confirmed_exam_point_id,
-            "confirmed_question_type": row.confirmed_question_type,
-            "confirmed_difficulty": row.confirmed_difficulty,
-            "status": row.status,
-            "uncertainty": row.uncertainty,
+            "status": status,
+            "uncertainty": ("题目在任务期间被修改或归档，请重新打标签"
+                            if status == "stale" and row.status != "stale" else row.uncertainty),
             "review_revision": question.review_revision if question else None,
         })
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
-                   exam_point_id: uuid.UUID, question_type: str, difficulty: int,
-                   expected_review_revision: int,
+                   exam_point_id: uuid.UUID, expected_review_revision: int,
                    actor: str) -> dict:
     db.execute(text("SELECT pg_advisory_xact_lock(530054)"))
     db.execute(text("SELECT pg_advisory_xact_lock(530053)"))
@@ -211,17 +205,14 @@ def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
     point = db.get(ExamPoint, exam_point_id)
     if point is None or selected is None:
         raise HTTPException(422, "请从当前知识点—考点树选择完整、有效的考点")
-    if question_type not in COMPLETE_TYPES or not isinstance(difficulty, int) or not 1 <= difficulty <= 5:
-        raise HTTPException(422, "请补全有效题型和 1—5 星难度")
-    if question_type != question.question_type and (
-            question.grading_readiness == "machine_ready" or question.correct_answer is not None):
-        raise HTTPException(409, "修改题型可能使现有答案或判分规则失效，请先在题目编辑页核对答案")
-    if result.suggested_exam_point_id == exam_point_id:
-        frozen = job.catalog.get(str(exam_point_id))
-        if (frozen is None or point.name != frozen["exam_point_name"]
-                or point.is_default != frozen["is_default"]
-                or point.knowledge_point_key != frozen["main_kp_code"]):
-            raise HTTPException(409, "AI 判断所用考点已变化，请重新选择或重新打标签")
+    frozen = job.catalog.get(str(exam_point_id))
+    if (frozen is None or point.name != frozen["exam_point_name"]
+            or point.is_default != frozen["is_default"]
+            or point.knowledge_point_key != frozen["main_kp_code"]
+            or any(selected[key] != frozen[key] for key in (
+                "grade", "chapter_code", "chapter_name", "section", "name", "core_competencies"))
+            or formal_question_literacy(selected["main_kp_code"]) != frozen["core_literacy"]):
+        raise HTTPException(409, "知识点—考点目录已变化，请重新打标签")
     code = selected["main_kp_code"]
     kp = db.scalar(select(KnowledgePoint).where(KnowledgePoint.code == code))
     if kp is None:
@@ -232,11 +223,11 @@ def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
         db.add(kp)
         db.flush()
     elif (kp.name != selected["name"] or kp.chapter_code != selected["chapter_code"]
-          or kp.chapter_name != selected["chapter_name"]):
+          or kp.chapter_name != selected["chapter_name"] or kp.section != selected["section"]
+          or kp.core_competencies != selected["core_competencies"]):
         raise HTTPException(409, "知识点目录已变化，请先修复目录")
     before = {"knowledge_point_id": str(question.main_knowledge_point_id),
               "exam_point_id": str(question.exam_point_id) if question.exam_point_id else None,
-              "question_type": question.question_type, "difficulty": question.difficulty,
               "core_literacy": question.core_literacy}
     readiness = question.grading_readiness
     now = datetime.now(timezone.utc)
@@ -246,9 +237,7 @@ def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
     question.chapter_code = selected["chapter_code"]
     question.chapter_name = selected["chapter_name"]
     question.section = selected["section"]
-    question.core_literacy = formal_question_literacy(code)
-    question.question_type = question_type
-    question.difficulty = difficulty
+    question.core_literacy = frozen["core_literacy"]
     question.review_revision += 1
     question.reviewed_by = actor
     question.reviewed_at = now
@@ -259,21 +248,17 @@ def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
         "before": before,
         "after": {"knowledge_point_id": str(kp.id),
                   "exam_point_id": str(question.exam_point_id) if question.exam_point_id else None,
-                  "question_type": question.question_type, "difficulty": question.difficulty,
                   "core_literacy": question.core_literacy},
         "before_revision": result.snapshot_revision, "after_revision": question.review_revision,
     }]
     result.status = "confirmed"
     result.confirmed_exam_point_id = point.id
-    result.confirmed_question_type = question_type
-    result.confirmed_difficulty = difficulty
     result.confirmed_by = actor
     result.confirmed_at = now
     job.confirmed_count += 1
     assert question.grading_readiness == readiness
     db.flush()
     return {"question_id": question.id, "exam_point_id": point.id,
-            "question_type": question_type, "difficulty": difficulty,
             "grading_readiness": readiness, "review_revision": question.review_revision}
 
 
@@ -343,33 +328,23 @@ def _record_suggestions(db: Session, job: QuestionRelabelJob, group: list[dict],
         if result is None:
             raise ValueError("标签结果记录不存在")
         point_id = suggestion["main_exam_point_id"]
-        suggested_type = suggestion.get("question_type")
-        suggested_difficulty = suggestion.get("difficulty")
-        result.suggested_question_type = suggested_type if suggested_type in COMPLETE_TYPES else None
-        result.suggested_difficulty = suggested_difficulty if isinstance(
-            suggested_difficulty, int) and 1 <= suggested_difficulty <= 5 else None
         if point_id is not None:
             result.suggested_exam_point_id = uuid.UUID(point_id)
-        if (item_id in missing_images or point_id is None
-                or result.suggested_question_type is None or result.suggested_difficulty is None):
-            result.status = "needs_manual"
-            result.uncertainty = ("题图不可读取，请人工核对" if item_id in missing_images
-                                  else suggestion.get("uncertainty") or "模型未能给出完整的题型、难度和考点标签")
-            job.uncertain_count += 1
-            continue
         question = db.get(Question, uuid.UUID(item_id))
-        frozen = job.catalog[point_id]
-        if (question is None or question.archived_at is not None
-                or question.review_revision != entry["revision"]
-                or _fingerprint(question) != entry["fingerprint"]):
+        if _question_changed(question, entry):
             result.status = "stale"
             result.uncertainty = "题目在任务期间被修改或归档，请重新打标签"
             job.skipped_count += 1
             continue
+        if item_id in missing_images or point_id is None:
+            result.status = "needs_manual"
+            result.uncertainty = ("题图不可读取，请人工核对" if item_id in missing_images
+                                  else suggestion.get("uncertainty") or "模型无法确定考点")
+            job.uncertain_count += 1
+            continue
+        frozen = job.catalog[point_id]
         result.status = "suggested"
-        if (question.question_type == result.suggested_question_type
-                and question.difficulty == result.suggested_difficulty
-                and question.main_knowledge_point.code == frozen["main_kp_code"]
+        if (question.main_knowledge_point.code == frozen["main_kp_code"]
                 and question.exam_point_id == (None if frozen["is_default"] else uuid.UUID(point_id))
                 and question.grade == frozen["grade"]
                 and question.chapter_code == frozen["chapter_code"]
@@ -423,10 +398,14 @@ def process_one() -> bool:
             # bank from being processed.
             entry = job.questions[job.cursor]
             result = db.get(QuestionRelabelResult, (job.id, uuid.UUID(entry["item_id"])))
+            question = db.get(Question, uuid.UUID(entry["item_id"]))
+            stale = _question_changed(question, entry)
             if result is not None:
-                result.status = "needs_manual"
-                result.uncertainty = "题目内容或图片超出模型上限，请人工选择考点"
-            job.uncertain_count += 1
+                result.status = "stale" if stale else "needs_manual"
+                result.uncertainty = ("题目在任务期间被修改或归档，请重新打标签" if stale
+                                      else "题目内容或图片超出模型上限，请人工选择考点")
+            if not stale:
+                job.uncertain_count += 1
             job.skipped_count += 1
             job.processed_count += 1
             job.cursor += 1
@@ -442,11 +421,11 @@ def process_one() -> bool:
             seconds=get_settings().question_import_s2_timeout_seconds + 120)
         db.commit()
 
-    provider = QwenLabelProvider()
+    provider = QwenExamPointProvider()
     try:
         images, missing = _images(group)
         suggestions, meta = provider.suggest(group, allowed, images)
-        suggestions = validate_suggestions({"suggestions": suggestions}, group, allowed)
+        suggestions = validate_exam_suggestions({"suggestions": suggestions}, group, allowed)
         cost = meta.get("estimated_cny")
         if cost is None:
             raise ValueError("模型未返回可核算的费用，任务已停止")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
@@ -50,9 +50,8 @@ def get_relabel_results(job_id: uuid.UUID, label: str = Query("all"),
 
 
 class RelabelConfirmInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     exam_point_id: uuid.UUID
-    question_type: str
-    difficulty: int = Field(ge=1, le=5)
     expected_review_revision: int = Field(ge=0)
 
 
@@ -61,8 +60,7 @@ def confirm_relabel_result(job_id: uuid.UUID, question_id: uuid.UUID,
                            request: RelabelConfirmInput, db: Session = Depends(get_db),
                            principal: TeachingPrincipal | None = Depends(authorize)) -> dict:
     return question_relabel.confirm_result(
-        db, job_id, question_id, request.exam_point_id, request.question_type,
-        request.difficulty, request.expected_review_revision,
+        db, job_id, question_id, request.exam_point_id, request.expected_review_revision,
         principal.username if principal else "本地开发")
 
 

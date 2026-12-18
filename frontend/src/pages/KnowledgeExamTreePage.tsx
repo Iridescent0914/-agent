@@ -41,16 +41,12 @@ interface RelabelResult {
   original_qid: string
   question_text: string
   grading_readiness: string | null
-  current_question_type: string | null
-  current_difficulty: number | null
   current_core_literacy: string | null
-  has_structured_answer: boolean
   current_exam_point_id: string | null
   current_exam_point_name: string | null
   current_knowledge_point_name: string | null
+  current_path: string | null
   suggested_exam_point_id: string | null
-  suggested_question_type: string | null
-  suggested_difficulty: number | null
   suggested_core_literacy: string | null
   suggested_exam_point_name: string | null
   suggested_path: string | null
@@ -59,12 +55,6 @@ interface RelabelResult {
   review_revision: number | null
 }
 interface RelabelResultPage { items: RelabelResult[]; total: number; page: number; page_size: number }
-const typeOptions = [
-  { value: 'choice', label: '单项选择题' }, { value: 'fill_blank', label: '填空题' },
-  { value: 'calculation', label: '计算题' }, { value: 'solution', label: '解答题' },
-  { value: 'true_false', label: '判断题' },
-]
-const typeName = (value: string | null) => typeOptions.find(option => option.value === value)?.label || '未确定'
 
 type Editor = { kind: 'add'; knowledgeKey: string; knowledgeName: string } |
   { kind: 'rename'; point: ExamPoint }
@@ -86,8 +76,6 @@ export function KnowledgeExamTreePage() {
   const [resultsLoading, setResultsLoading] = useState(false)
   const [reviewing, setReviewing] = useState<RelabelResult | null>(null)
   const [chosenPointId, setChosenPointId] = useState<string | undefined>()
-  const [chosenType, setChosenType] = useState<string | undefined>()
-  const [chosenDifficulty, setChosenDifficulty] = useState<number | undefined>()
   const [confirming, setConfirming] = useState(false)
   const [resultRefresh, setResultRefresh] = useState(0)
 
@@ -140,12 +128,11 @@ export function KnowledgeExamTreePage() {
       })))))), [tree])
 
   const confirmResult = async () => {
-    if (!relabel?.job || !reviewing || !chosenPointId || !chosenType || !chosenDifficulty || reviewing.review_revision === null) return
+    if (!relabel?.job || !reviewing || !chosenPointId || reviewing.review_revision === null) return
     setConfirming(true)
     try {
       await apiPost(`/exam-points/relabel-jobs/${relabel.job.id}/results/${reviewing.question_id}/confirm`, {
-        exam_point_id: chosenPointId, question_type: chosenType, difficulty: chosenDifficulty,
-        expected_review_revision: reviewing.review_revision,
+        exam_point_id: chosenPointId, expected_review_revision: reviewing.review_revision,
       })
       messageApi.success('标签已确认，题目原有入池状态保持不变')
       setReviewing(null)
@@ -166,7 +153,7 @@ export function KnowledgeExamTreePage() {
       title: resume ? '继续全题库标签任务？' : '对整个题库重新打标签？',
       content: resume
         ? '任务会从尚未完成的分组继续。中断时的当前分组可能重复产生一次模型费用。'
-        : '系统会使用此刻的知识点—考点树，为题库中全部未归档题目生成逐题建议。AI 不会直接改题；请在结果列表逐题确认题型、难度和考点。无法确定的标签需人工补全。确认标签不会改变自动组卷池或待入库验证状态。',
+        : '系统会使用此刻的知识点—考点树，为题库中全部未归档题目生成考点建议。AI 不会直接改题；请在结果列表逐题确认考点及派生标签。无法确定考点的题需人工选择。题型、难度、是否必做和入池状态保持不变。',
       okText: resume ? '继续任务' : '开始重新打标签',
       cancelText: '取消',
       onOk: async () => {
@@ -291,9 +278,9 @@ export function KnowledgeExamTreePage() {
         <Typography.Text>状态：{{ queued: '排队中', processing: '处理中', completed: '已完成', failed: '失败', paused: '已暂停' }[relabel.job.status]} · 模型：{relabel.job.model}</Typography.Text>
         <Progress percent={Math.round(relabel.job.processed_count / relabel.job.total_count * 100)}
           status={relabel.job.status === 'failed' ? 'exception' : relabel.job.status === 'completed' ? 'success' : 'active'} />
-        <Typography.Text type="secondary">已处理 {relabel.job.processed_count}/{relabel.job.total_count} 道；建议变更 {relabel.job.updated_count}，建议不变 {relabel.job.unchanged_count}，AI 标签不完整 {relabel.job.uncertain_count}，过期或超限 {relabel.job.skipped_count}，教师已确认 {relabel.job.confirmed_count}。模型调用 {relabel.job.calls} 次，估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / ¥{relabel.job.budget_cny.toFixed(2)}。</Typography.Text>
+        <Typography.Text type="secondary">已处理 {relabel.job.processed_count}/{relabel.job.total_count} 道；建议变更 {relabel.job.updated_count}，建议不变 {relabel.job.unchanged_count}，AI 未确定考点 {relabel.job.uncertain_count}，过期或超限 {relabel.job.skipped_count}，教师已确认 {relabel.job.confirmed_count}。模型调用 {relabel.job.calls} 次，估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / ¥{relabel.job.budget_cny.toFixed(2)}。</Typography.Text>
         {relabel.job.error_message && <Alert type="error" showIcon message={relabel.job.error_message} />}
-      </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成题型、难度、知识点、考点和核心素养建议。结果会逐题列出，老师确认后才写入题库。</Typography.Text>}
+      </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成考点建议。年级、章节、知识点和核心素养由考点派生，老师确认后才写入题库。</Typography.Text>}
     </Card>
     {relabel?.job && <Card title="逐题标签结果" extra={<Space wrap>
       <Select value={resultLabel} style={{ width: 140 }} onChange={value => { setResultLabel(value); setResultPage(1) }}
@@ -302,7 +289,7 @@ export function KnowledgeExamTreePage() {
       <Button disabled={!relabel.configured || ['queued', 'processing'].includes(relabel.job.status)}
         onClick={() => requestRelabel()}>全部重新打标签</Button>
     </Space>}>
-      <Typography.Paragraph type="secondary">“无标签”筛出 AI 未给出完整题型、难度或考点的题；确认后转入“有标签”。知识点和核心素养由考点派生。原有标签在确认前保持不变。</Typography.Paragraph>
+      <Typography.Paragraph type="secondary">“无标签”筛出 AI 未确定考点的题；确认后转入“有标签”。年级、章节、知识点和核心素养由考点派生。题型、难度和是否必做保持不变。</Typography.Paragraph>
       <Table<RelabelResult> rowKey="question_id" loading={resultsLoading} dataSource={results?.items || []}
         pagination={{ current: resultPage, pageSize: 20, total: results?.total || 0,
           showSizeChanger: false, onChange: setResultPage }} scroll={{ x: 900 }}
@@ -315,27 +302,21 @@ export function KnowledgeExamTreePage() {
           { title: '当前状态', key: 'readiness', width: 120, render: (_, row) => row.grading_readiness === 'machine_ready'
             ? <Tag color="green">自动组卷池</Tag> : <Tag color="orange">待入库验证</Tag> },
           { title: '当前标签', key: 'current', width: 250, render: (_, row) => <Space direction="vertical" size={0}>
-            <span>{typeName(row.current_question_type)} · {row.current_difficulty || '无'} 星</span>
-            <span>{row.current_knowledge_point_name || '无知识点'} / {row.current_exam_point_name || '无考点'}</span>
+            <span>{row.current_path || '无考点'}</span>
             <span>核心素养：{row.current_core_literacy || '无'}</span></Space> },
           { title: 'AI 建议', key: 'suggested', width: 300, render: (_, row) => <Space direction="vertical" size={0}>
-            <span>{typeName(row.suggested_question_type)} · {row.suggested_difficulty || '无'} 星</span>
             <Typography.Text title={row.suggested_path || undefined}>{row.suggested_path || '无知识点 / 考点'}</Typography.Text>
             <span>核心素养：{row.suggested_core_literacy || '无'}</span></Space> },
           { title: '处理情况', key: 'status', width: 170, render: (_, row) => row.status === 'confirmed'
             ? <Tag color="green">老师已确认</Tag> : row.status === 'pending'
               ? <Tag>等待 AI</Tag> : row.status === 'stale'
                 ? <Tag color="orange">题目已变化</Tag> : row.status === 'needs_manual'
-                  ? <Tag color="red">标签不完整，待人工补全</Tag> : <Tag color="blue">待老师确认</Tag> },
+                  ? <Tag color="red">考点未确定，待人工选择</Tag> : <Tag color="blue">待老师确认</Tag> },
           { title: '操作', key: 'action', width: 130, render: (_, row) => <Button size="small"
             disabled={['queued', 'processing'].includes(relabel.job?.status || '') || !['suggested', 'needs_manual'].includes(row.status)}
             onClick={() => {
               setReviewing(row)
               setChosenPointId(row.suggested_exam_point_id || undefined)
-              setChosenType(row.grading_readiness === 'machine_ready' || row.has_structured_answer
-                ? (row.current_question_type === 'unknown' ? undefined : row.current_question_type || undefined)
-                : row.suggested_question_type || (row.current_question_type === 'unknown' ? undefined : row.current_question_type || undefined))
-              setChosenDifficulty(row.suggested_difficulty || row.current_difficulty || undefined)
             }}>
             查看并确认
           </Button> },
@@ -355,19 +336,16 @@ export function KnowledgeExamTreePage() {
     </Modal>
     <Modal title={`确认题目标签：${reviewing?.original_qid || ''}`} open={!!reviewing}
       onCancel={() => setReviewing(null)} onOk={() => void confirmResult()}
-      okText="确认并应用标签" confirmLoading={confirming} okButtonProps={{ disabled: !chosenPointId || !chosenType || !chosenDifficulty }}>
+      okText="确认并应用标签" confirmLoading={confirming} okButtonProps={{ disabled: !chosenPointId }}>
       {reviewing && <Space direction="vertical" className="full-width">
-        <Typography.Paragraph>当前：{typeName(reviewing.current_question_type)}、{reviewing.current_difficulty || '无'} 星、{reviewing.current_knowledge_point_name || '无知识点'} / {reviewing.current_exam_point_name || '无考点'}、核心素养 {reviewing.current_core_literacy || '无'}。<br />
-          AI 建议：{typeName(reviewing.suggested_question_type)}、{reviewing.suggested_difficulty || '无'} 星、{reviewing.suggested_path || '无知识点 / 考点'}、核心素养 {reviewing.suggested_core_literacy || '无'}。</Typography.Paragraph>
+        <Typography.Paragraph>当前：{reviewing.current_path || '无考点'}；核心素养：{reviewing.current_core_literacy || '无'}。<br />
+          AI 建议：{reviewing.suggested_path || '无知识点 / 考点'}；核心素养：{reviewing.suggested_core_literacy || '无'}。</Typography.Paragraph>
         {reviewing.uncertainty && <Alert type="warning" showIcon message={reviewing.uncertainty} />}
-        <Typography.Paragraph>请先<Link to={`/questions/${reviewing.question_id}`} target="_blank">查看完整题目和题图</Link>，再确认五项标签。</Typography.Paragraph>
-        <Select value={chosenType} onChange={setChosenType} placeholder="选择题型" options={typeOptions} style={{ width: '100%' }} />
-        <Select value={chosenDifficulty} onChange={setChosenDifficulty} placeholder="选择难度" options={[1, 2, 3, 4, 5].map(value => ({ value, label: `${value} 星` }))} style={{ width: '100%' }} />
+        <Typography.Paragraph>请先<Link to={`/questions/${reviewing.question_id}`} target="_blank">查看完整题目和题图</Link>，再确认考点。</Typography.Paragraph>
         <Select showSearch allowClear value={chosenPointId} onChange={setChosenPointId}
           placeholder="选择完整的知识点—考点标签" options={pointOptions}
           optionFilterProp="label" style={{ width: '100%' }} />
-        {(reviewing.grading_readiness === 'machine_ready' || reviewing.has_structured_answer) && <Alert type="info" showIcon message="题型影响答案判分；如需改题型，请先到题目编辑页核对答案。" />}
-        <Typography.Text type="secondary">确认后更新题型、难度、知识点、考点及派生核心素养，不改变题目答案和入池状态。</Typography.Text>
+        <Typography.Text type="secondary">确认后只更新考点及其派生的年级、章节、知识点、核心素养；题型、难度、是否必做、答案和入池状态保持不变。</Typography.Text>
       </Space>}
     </Modal>
   </Space>
