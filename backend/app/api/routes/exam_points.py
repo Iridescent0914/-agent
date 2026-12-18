@@ -46,17 +46,40 @@ def get_relabel_job(job_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
 def get_relabel_results(job_id: uuid.UUID, suggestion: str = Query("all"),
                         readiness: str = Query("all"),
                         comparison: str = Query("all"),
+                        reviewable: bool = Query(False),
                         page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                         db: Session = Depends(get_db)) -> dict:
     return question_relabel.list_results(
         db, job_id, suggestion=suggestion, readiness=readiness,
-        comparison=comparison, page=page, page_size=page_size)
+        comparison=comparison, reviewable=reviewable, page=page, page_size=page_size)
 
 
 class RelabelConfirmInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     exam_point_id: uuid.UUID
     expected_review_revision: int = Field(ge=0)
+
+
+class RelabelBatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question_id: uuid.UUID
+    exam_point_id: uuid.UUID
+    expected_review_revision: int = Field(ge=0)
+
+
+class RelabelBatchConfirmInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[RelabelBatchItem] = Field(min_length=1, max_length=100)
+
+
+@router.post("/relabel-jobs/{job_id}/confirm-batch")
+def confirm_relabel_batch(job_id: uuid.UUID, request: RelabelBatchConfirmInput,
+                          db: Session = Depends(get_db),
+                          principal: TeachingPrincipal | None = Depends(authorize)) -> dict:
+    return question_relabel.confirm_batch(
+        db, job_id,
+        [(item.question_id, item.exam_point_id, item.expected_review_revision) for item in request.items],
+        principal.username if principal else "本地开发")
 
 
 @router.post("/relabel-jobs/{job_id}/results/{question_id}/confirm")

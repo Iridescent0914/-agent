@@ -23,7 +23,7 @@ from app.models import (
 from app.services import import_teacher_auth
 from app.services import question_relabel
 from app.services.question_import_s2 import FLASH_MODEL
-from app.models import QuestionRelabelJob
+from app.models import QuestionRelabelJob, QuestionRelabelResult
 from app.services.assets import (
     cleanup_orphan_teacher_assets, delete_teacher_asset_if_unreferenced,
     referenced_teacher_assets,
@@ -150,6 +150,7 @@ TEACHER_WRITES = [
     ("PUT", "/exam-points/{default_id}"),
     ("DELETE", "/exam-points/{default_id}"),
     ("POST", "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/results/{question_id}/confirm"),
+    ("POST", "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/confirm-batch"),
 ]
 
 
@@ -462,6 +463,95 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert client.post(edited_url + f"/{scope['question_id']}/confirm", json={
         "exam_point_id": point_id, "expected_review_revision": edited["items"][0]["review_revision"],
     }).status_code == 409
+
+
+def test_whole_bank_relabel_batch_confirmation_is_atomic(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    monkeypatch.setattr(question_relabel, "SessionLocal", scope["factory"])
+    client = login(scope)
+    point = client.post("/api/v1/exam-points", json={
+        "knowledge_point_key": scope["knowledge_code"],
+        "name": "batch-relabel-" + uuid4().hex,
+    })
+    assert point.status_code == 201, point.text
+    point_id = point.json()["id"]
+    with scope["factory"]() as db:
+        original = db.get(Question, scope["question_id"])
+        values = {
+            column.name: deepcopy(getattr(original, column.name))
+            for column in Question.__table__.columns
+            if column.name not in {
+                "id", "original_qid", "created_at", "updated_at",
+                "import_batch_id", "import_item_id", "archived_at", "archived_by",
+            }
+        }
+        second = Question(**values, original_qid="batch-relabel-" + uuid4().hex)
+        db.add(second)
+        db.commit()
+        second_id = second.id
+    question_ids = [scope["question_id"], second_id]
+    before = [client.get(f"/api/v1/questions/{question_id}").json() for question_id in question_ids]
+    started = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert started.status_code == 202, started.text
+    job_id = UUID(started.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        job.questions = [entry for entry in job.questions if UUID(entry["item_id"]) in question_ids]
+        job.total_count = 2
+        db.commit()
+
+    class FakeProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            return ([{"item_id": entry["item_id"], "main_exam_point_id": point_id,
+                      "uncertainty": None} for entry in group], {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", FakeProvider)
+    assert question_relabel.process_one() is True
+    url = f"/api/v1/exam-points/relabel-jobs/{job_id}/confirm-batch"
+    items = [{"question_id": str(question_id), "exam_point_id": point_id,
+              "expected_review_revision": current["review_revision"]}
+             for question_id, current in zip(question_ids, before)]
+    assert client.post(url, json={"items": []}).status_code == 422
+    assert client.post(url, json={"items": [items[0], items[0]]}).status_code == 422
+
+    with scope["factory"]() as db:
+        uncertain = db.get(QuestionRelabelResult, (job_id, second_id))
+        uncertain.status = "needs_manual"
+        uncertain.suggested_exam_point_id = None
+        db.commit()
+    reviewable = client.get(f"/api/v1/exam-points/relabel-jobs/{job_id}/results",
+                            params={"reviewable": True, "suggestion": "without_suggestion"})
+    assert reviewable.status_code == 200, reviewable.text
+    assert [row["question_id"] for row in reviewable.json()["items"]] == [str(second_id)]
+    assert "options" in reviewable.json()["items"][0]
+    assert "assets" in reviewable.json()["items"][0]
+    invalid_point = [items[0], {**items[1], "exam_point_id": str(uuid4())}]
+    assert client.post(url, json={"items": invalid_point}).status_code == 422
+
+    wrong_revision = [items[0], {**items[1], "expected_review_revision": items[1]["expected_review_revision"] + 1}]
+    assert client.post(url, json={"items": wrong_revision}).status_code == 409
+    assert client.get(f"/api/v1/exam-points/relabel-jobs/{job_id}").json()["confirmed_count"] == 0
+    for question_id, current in zip(question_ids, before):
+        assert client.get(f"/api/v1/questions/{question_id}").json()["exam_point_id"] == current["exam_point_id"]
+
+    confirmed = client.post(url, json={"items": items})
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["confirmed_count"] == 2
+    assert client.get(f"/api/v1/exam-points/relabel-jobs/{job_id}").json()["confirmed_count"] == 2
+    for question_id, current in zip(question_ids, before):
+        updated = client.get(f"/api/v1/questions/{question_id}").json()
+        assert updated["exam_point_id"] == point_id
+        assert updated["grading_readiness"] == current["grading_readiness"]
+        assert updated["question_type"] == current["question_type"]
+        assert updated["difficulty"] == current["difficulty"]
+        assert updated["is_required"] == current["is_required"]
+        assert updated["review_history"][-1]["type"] == "ai_relabel_confirmed"
 
 
 def test_ordinary_teacher_can_upload_and_remove_unused_question_image(scope, tmp_path, monkeypatch):

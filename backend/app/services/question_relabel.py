@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, aliased
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.models import ExamPoint, KnowledgePoint, Question, QuestionRelabelJob, QuestionRelabelResult
-from app.services.assets import question_asset_png
+from app.services.assets import question_asset_png, resolve_assets
 from app.services.knowledge_catalog import formal_question_literacy
 from app.services.question_import import ImportProblem
 from app.services.question_import_s2 import FLASH_MODEL
@@ -141,11 +141,13 @@ def _same_label_question_ids(job_id: uuid.UUID):
 
 
 def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: str,
-                 comparison: str, page: int, page_size: int) -> dict:
+                 comparison: str, reviewable: bool = False, page: int, page_size: int) -> dict:
     job = db.get(QuestionRelabelJob, job_id)
     if job is None:
         raise HTTPException(404, "标签任务不存在")
     conditions = [QuestionRelabelResult.job_id == job_id]
+    if reviewable:
+        conditions.append(QuestionRelabelResult.status.in_(("suggested", "needs_manual")))
     if suggestion == "with_suggestion":
         conditions.append(QuestionRelabelResult.suggested_exam_point_id.is_not(None))
     elif suggestion == "without_suggestion":
@@ -190,6 +192,8 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
             "question_id": row.question_id,
             "original_qid": question.original_qid if question else str(row.question_id),
             "question_text": question.question_text if question else "题目已删除",
+            "options": question.options if question else None,
+            "assets": resolve_assets(question.assets or []) if question else [],
             "grading_readiness": question.grading_readiness if question else None,
             "current_core_literacy": question.core_literacy if question else None,
             "current_exam_point_id": current_point.id if current_point else None,
@@ -216,7 +220,7 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
 
 def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
                    exam_point_id: uuid.UUID, expected_review_revision: int,
-                   actor: str) -> dict:
+                   actor: str, *, allowed: dict | None = None) -> dict:
     db.execute(text("SELECT pg_advisory_xact_lock(530054)"))
     db.execute(text("SELECT pg_advisory_xact_lock(530053)"))
     job = db.scalar(select(QuestionRelabelJob).where(
@@ -240,7 +244,8 @@ def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
             or question.review_revision != expected_review_revision
             or _fingerprint(question) != result.snapshot_fingerprint):
         raise HTTPException(409, "题目在打标签后已变化，请重新打标签")
-    allowed = _allowed_exam_points(db)
+    if allowed is None:
+        allowed = _allowed_exam_points(db)
     selected = allowed.get(str(exam_point_id))
     point = db.get(ExamPoint, exam_point_id)
     if point is None or selected is None:
@@ -300,6 +305,36 @@ def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
     db.flush()
     return {"question_id": question.id, "exam_point_id": point.id,
             "grading_readiness": readiness, "review_revision": question.review_revision}
+
+
+def confirm_batch(db: Session, job_id: uuid.UUID,
+                  items: list[tuple[uuid.UUID, uuid.UUID, int]], actor: str) -> dict:
+    """Apply teacher-reviewed exam points atomically; callers roll back on any error."""
+    question_ids = [question_id for question_id, _, _ in items]
+    if len(question_ids) != len(set(question_ids)):
+        raise HTTPException(422, "批量审核中有重复题目")
+    db.execute(text("SELECT pg_advisory_xact_lock(530054)"))
+    db.execute(text("SELECT pg_advisory_xact_lock(530053)"))
+    job = db.scalar(select(QuestionRelabelJob).where(
+        QuestionRelabelJob.id == job_id).with_for_update())
+    if job is None:
+        raise HTTPException(404, "标签任务不存在")
+    if job.status in {"queued", "processing"}:
+        raise HTTPException(409, "请等待当前 AI 任务结束后再批量审核")
+    results = {row.question_id: row for row in db.scalars(select(QuestionRelabelResult).where(
+        QuestionRelabelResult.job_id == job_id,
+        QuestionRelabelResult.question_id.in_(question_ids)).with_for_update())}
+    for question_id in question_ids:
+        result = results.get(question_id)
+        if result is None or result.status not in {"suggested", "needs_manual"}:
+            raise HTTPException(409, "批量审核包含已确认、过期或尚未生成结果的题目，请刷新工作台")
+    allowed = _allowed_exam_points(db)
+    confirmed = []
+    for question_id, exam_point_id, revision in items:
+        confirmed.append(confirm_result(
+            db, job_id, question_id, exam_point_id,
+            revision, actor, allowed=allowed))
+    return {"confirmed_count": len(confirmed), "items": confirmed}
 
 
 def resume(db: Session, job_id: uuid.UUID) -> QuestionRelabelJob:
