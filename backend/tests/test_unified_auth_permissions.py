@@ -125,6 +125,7 @@ def login(scope, index=0, prefix="auth"):
 @pytest.mark.parametrize("path", [
     "/questions", "/questions/stats", "/questions/catalog",
     "/questions/literacy-dimensions", "/questions/{question_id}", "/exam-points/tree",
+    "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/results",
 ])
 def test_shared_catalog_reads_require_login(scope, path):
     response = scope["clients"][0].get("/api/v1" + path.format(**scope))
@@ -148,6 +149,7 @@ TEACHER_WRITES = [
     ("POST", "/exam-points"),
     ("PUT", "/exam-points/{default_id}"),
     ("DELETE", "/exam-points/{default_id}"),
+    ("POST", "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/results/{question_id}/confirm"),
 ]
 
 
@@ -243,7 +245,7 @@ def test_ordinary_teacher_can_add_rename_and_delete_exam_point(scope):
     assert client.delete(f"/api/v1/exam-points/{point_id}").status_code == 204
 
 
-def test_ordinary_teacher_can_run_whole_bank_relabel_without_changing_answers(scope, monkeypatch):
+def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state(scope, monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_s2_enabled", True)
     monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
@@ -289,12 +291,38 @@ def test_ordinary_teacher_can_run_whole_bank_relabel_without_changing_answers(sc
     assert result.status_code == 200, result.text
     assert result.json()["status"] == "completed"
     assert result.json()["updated_count"] == 1
+    assert client.get(f"/api/v1/questions/{scope['question_id']}").json()["exam_point_id"] == before["exam_point_id"]
+    review_url = f"/api/v1/exam-points/relabel-jobs/{job_id}/results"
+    suggestions = client.get(review_url, params={"label": "with_label"})
+    assert suggestions.status_code == 200, suggestions.text
+    assert suggestions.json()["total"] == 1
+    assert suggestions.json()["items"][0]["suggested_exam_point_id"] == point_id
+    assert suggestions.json()["items"][0]["suggested_question_type"] == "fill_blank"
+    assert suggestions.json()["items"][0]["suggested_difficulty"] == 3
+    assert suggestions.json()["items"][0]["status"] == "suggested"
+    assert client.get(review_url, params={"label": "without_label"}).json()["total"] == 0
+    incompatible_type = "choice" if before["question_type"] != "choice" else "fill_blank"
+    rejected = client.post(review_url + f"/{scope['question_id']}/confirm", json={
+        "exam_point_id": point_id, "question_type": incompatible_type,
+        "difficulty": 3, "expected_review_revision": before["review_revision"],
+    })
+    assert rejected.status_code == 409
+    assert client.get(f"/api/v1/questions/{scope['question_id']}").json()["grading_readiness"] == "machine_ready"
+    approved = client.post(review_url + f"/{scope['question_id']}/confirm", json={
+        "exam_point_id": point_id, "question_type": before["question_type"],
+        "difficulty": 3, "expected_review_revision": before["review_revision"],
+    })
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["grading_readiness"] == before["grading_readiness"]
+    assert client.get(review_url, params={"label": "with_label"}).json()["items"][0]["status"] == "confirmed"
     after = client.get(f"/api/v1/questions/{scope['question_id']}").json()
     assert after["exam_point_id"] == point_id
+    assert after["question_type"] == before["question_type"]
+    assert after["difficulty"] == 3
     assert after["correct_answer"] == before["correct_answer"]
     assert after["grading_readiness"] == before["grading_readiness"]
-    assert after["review_history"][-1]["type"] == "ai_relabel"
-    assert after["review_history"][-1]["operator"] == scope["accounts"][0]["username"]
+    assert after["review_history"][-1]["type"] == "ai_relabel_confirmed"
+    assert after["review_history"][-1]["reviewer"] == scope["accounts"][0]["username"]
 
     restarted = client.post("/api/v1/exam-points/relabel-jobs", json={})
     assert restarted.status_code == 202, restarted.text
@@ -310,7 +338,81 @@ def test_ordinary_teacher_can_run_whole_bank_relabel_without_changing_answers(sc
     skipped = client.get(f"/api/v1/exam-points/relabel-jobs/{second.id}").json()
     assert skipped["status"] == "completed"
     assert skipped["skipped_count"] == 1
+    stale_url = f"/api/v1/exam-points/relabel-jobs/{second.id}/results"
+    assert client.get(stale_url, params={"label": "with_label"}).json()["items"][0]["status"] == "stale"
+    assert client.post(stale_url + f"/{scope['question_id']}/confirm", json={
+        "exam_point_id": point_id, "question_type": after["question_type"],
+        "difficulty": 3, "expected_review_revision": after["review_revision"] + 1,
+    }).status_code == 409
     assert client.get(f"/api/v1/questions/{scope['question_id']}").json()["review_revision"] == after["review_revision"] + 1
+
+    with scope["factory"]() as db:
+        pending_question = db.get(Question, scope["question_id"])
+        pending_question.grading_readiness = "raw_answer_only"
+        pending_question.review_revision += 1
+        db.commit()
+
+    class UncertainProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            return ([{"item_id": group[0]["item_id"], "question_type": "fill_blank",
+                      "difficulty": None, "main_exam_point_id": None,
+                      "uncertainty": "题干不足"}], {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "QwenLabelProvider", UncertainProvider)
+    third = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert third.status_code == 202, third.text
+    third_id = UUID(third.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, third_id)
+        job.questions = [entry for entry in job.questions
+                         if entry["item_id"] == str(scope["question_id"])]
+        job.total_count = 1
+        db.commit()
+    assert question_relabel.process_one() is True
+    uncertain_url = f"/api/v1/exam-points/relabel-jobs/{third_id}/results"
+    no_label = client.get(uncertain_url, params={"label": "without_label"})
+    assert no_label.status_code == 200 and no_label.json()["total"] == 1
+    assert no_label.json()["items"][0]["status"] == "needs_manual"
+    assert no_label.json()["items"][0]["suggested_exam_point_id"] is None
+    assert no_label.json()["items"][0]["suggested_difficulty"] is None
+    current = client.get(f"/api/v1/questions/{scope['question_id']}").json()
+    assert current["exam_point_id"] == point_id  # AI uncertainty never clears an existing label.
+    manually_confirmed = client.post(uncertain_url + f"/{scope['question_id']}/confirm", json={
+        "exam_point_id": point_id, "question_type": current["question_type"],
+        "difficulty": 3, "expected_review_revision": current["review_revision"],
+    })
+    assert manually_confirmed.status_code == 200, manually_confirmed.text
+    assert manually_confirmed.json()["grading_readiness"] == "raw_answer_only"
+    assert client.get(uncertain_url, params={"label": "without_label"}).json()["total"] == 0
+    assert client.get(uncertain_url, params={"label": "with_label"}).json()["total"] == 1
+
+    class PartialProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            return ([{"item_id": group[0]["item_id"], "question_type": "unknown",
+                      "difficulty": None, "main_exam_point_id": point_id,
+                      "uncertainty": "题型和难度无法确定"}], {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "QwenLabelProvider", PartialProvider)
+    fourth = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert fourth.status_code == 202, fourth.text
+    fourth_id = UUID(fourth.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, fourth_id)
+        job.questions = [entry for entry in job.questions
+                         if entry["item_id"] == str(scope["question_id"])]
+        job.total_count = 1
+        db.commit()
+    assert question_relabel.process_one() is True
+    partial_url = f"/api/v1/exam-points/relabel-jobs/{fourth_id}/results"
+    partial = client.get(partial_url, params={"label": "without_label"}).json()
+    assert partial["total"] == 1
+    assert partial["items"][0]["suggested_exam_point_id"] == point_id
+    assert partial["items"][0]["suggested_question_type"] is None
+    assert partial["items"][0]["suggested_difficulty"] is None
 
 
 def test_ordinary_teacher_can_upload_and_remove_unused_question_image(scope, tmp_path, monkeypatch):

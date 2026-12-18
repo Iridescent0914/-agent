@@ -75,7 +75,7 @@ class QuestionCreateRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     original_qid: str | None = Field(default=None, max_length=180)
-    question_type: Literal['choice', 'fill_blank', 'calculation', 'solution', 'true_false', 'unknown']
+    question_type: Literal['choice', 'fill_blank', 'calculation', 'solution', 'true_false']
     difficulty: int = Field(ge=1, le=5)
     question_text: str = Field(default='', max_length=10000)
     options: list[str] | None = Field(default=None, min_length=2, max_length=8)
@@ -135,7 +135,7 @@ class QuestionUpdateRequest(BaseModel):
     expected_review_revision: int = Field(ge=1, strict=True)
     original_qid: str | None = Field(default=None, max_length=180)
     question_type: Literal[
-        'choice', 'fill_blank', 'calculation', 'solution', 'true_false', 'unknown'
+        'choice', 'fill_blank', 'calculation', 'solution', 'true_false'
     ]
     difficulty: int = Field(ge=1, le=5)
     # Accepted for older clients, but the update service derives both from KP.

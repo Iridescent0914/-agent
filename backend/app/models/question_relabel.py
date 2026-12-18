@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, Index, Integer, String, Text, func, text
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -31,6 +31,7 @@ class QuestionRelabelJob(Base):
     unchanged_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     uncertain_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    confirmed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     budget_cny: Mapped[float] = mapped_column(Float, nullable=False)
     estimated_cny: Mapped[float] = mapped_column(Float, nullable=False, default=0)
@@ -38,3 +39,26 @@ class QuestionRelabelJob(Base):
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class QuestionRelabelResult(Base):
+    __tablename__ = "question_relabel_results"
+    __table_args__ = (
+        Index("ix_question_relabel_results_filter", "job_id", "status", "suggested_exam_point_id"),
+    )
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("question_relabel_jobs.id", ondelete="CASCADE"), primary_key=True)
+    question_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    snapshot_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    snapshot_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    suggested_exam_point_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    suggested_question_type: Mapped[str | None] = mapped_column(String(32))
+    suggested_difficulty: Mapped[int | None] = mapped_column(Integer)
+    uncertainty: Mapped[str | None] = mapped_column(Text)
+    confirmed_exam_point_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    confirmed_question_type: Mapped[str | None] = mapped_column(String(32))
+    confirmed_difficulty: Mapped[int | None] = mapped_column(Integer)
+    confirmed_by: Mapped[str | None] = mapped_column(String(80))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -15,7 +15,6 @@ interface EditValues extends Omit<QuestionUpdateRequest, 'expected_review_revisi
 interface ExamPointOption { id: string; name: string; is_default: boolean }
 
 const questionTypes = [
-  { value: 'unknown', label: '待确认题型' },
   { value: 'choice', label: '选择题' },
   { value: 'fill_blank', label: '填空题' },
   { value: 'calculation', label: '计算题' },

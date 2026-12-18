@@ -22,7 +22,7 @@ interface CreateValues {
   section: string
   main_knowledge_point_code: string
   exam_point_id: string
-  question_type: 'choice' | 'fill_blank' | 'calculation' | 'solution' | 'true_false' | 'unknown'
+  question_type: 'choice' | 'fill_blank' | 'calculation' | 'solution' | 'true_false'
   difficulty: number
   question_text?: string
   options?: string[]
@@ -32,7 +32,6 @@ interface CreateValues {
 }
 
 const questionTypes = [
-  { value: 'unknown', label: '待确认题型' },
   { value: 'choice', label: '选择题' },
   { value: 'fill_blank', label: '填空题' },
   { value: 'true_false', label: '判断题' },
@@ -71,7 +70,7 @@ export function SingleQuestionUpload() {
 
   const begin = () => {
     form.resetFields()
-    form.setFieldsValue({ question_type: 'unknown', difficulty: 3, is_required: false })
+    form.setFieldsValue({ difficulty: 3, is_required: false })
     setSeparateOptions(false)
     setConfigureScoring(false)
     setAnswerItems([newAnswerItem('fill_blank')])
@@ -87,7 +86,7 @@ export function SingleQuestionUpload() {
       return
     }
     const hasReference = Boolean(values.reference_answer_raw?.trim())
-    const hasScoring = configureScoring && values.question_type !== 'unknown'
+    const hasScoring = configureScoring
     const normalized = normalizedAnswerItems(answerItems)
     if (hasScoring && new Set(normalized.map(item => item.item_id)).size !== normalized.length) {
       message.error('同一小题的空号不能重复')
@@ -231,13 +230,13 @@ export function SingleQuestionUpload() {
           </Form.Item>}
         </Form.List>}
         <Form.Item name="reference_answer_raw" label="参考答案（可留空）"><MathTextEditor rows={3} maxLength={5000} /></Form.Item>
-        {questionType !== 'unknown' && <Checkbox checked={configureScoring} onChange={event => {
+        {questionType && <Checkbox checked={configureScoring} onChange={event => {
           setConfigureScoring(event.target.checked)
           if (event.target.checked && referenceAnswer?.trim() && answerItems.length === 1 && !answerItems[0].answer.trim()) {
             setAnswerItems([answerItemFromReference(questionType, referenceAnswer || '')])
           }
         }}>设置判分项（可选；确认入池前完成）</Checkbox>}
-        {questionType !== 'unknown' && configureScoring && <>
+        {questionType && configureScoring && <>
           <Divider orientation="left">判分项设置</Divider>
           <Typography.Paragraph type="secondary">填写参考答案后可预填标准答案；没有参考答案时可先设置小题号、空号和判分方式，保存为草稿。</Typography.Paragraph>
           {referenceAnswer?.trim() && answerItems.length === 1 && <Button style={{ marginBottom: 16 }} onClick={() => {

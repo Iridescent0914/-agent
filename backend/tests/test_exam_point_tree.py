@@ -127,7 +127,8 @@ def test_single_question_upload_with_optional_text_and_answer():
                 duplicate_promote = client.post(f"/api/v1/questions/{created.json()['id']}/promote", json={
                     'expected_review_revision': created.json()['review_revision'],
                     'reviewer_name': '测试教师',
-                    'items': ready_question.correct_answer['items'],
+                    'items': [{'item_id': 'sub_1.blank_1', 'subquestion_no': 1,
+                               'blank_no': 1, 'answer': '3', 'answer_match_type': 'numeric'}],
                 })
                 assert duplicate_promote.status_code == 409, duplicate_promote.text
                 mismatched = client.post('/api/v1/questions', json=base | {
@@ -174,17 +175,7 @@ def test_single_question_upload_with_optional_text_and_answer():
                 unknown = client.post('/api/v1/questions', json=base | {
                     'question_type': 'unknown', 'question_text': '待确认题型的原始题干',
                 })
-                assert unknown.status_code == 201, unknown.text
-                unknown_edited = client.put(f"/api/v1/questions/{unknown.json()['id']}", json={
-                    'expected_review_revision': unknown.json()['review_revision'],
-                    'question_type': 'unknown', 'difficulty': 3,
-                    'question_text': '补充文字后仍待确认题型',
-                    'main_knowledge_point_code': key, 'exam_point_id': str(exam_point.id),
-                    'operator_name': '测试教师',
-                })
-                assert unknown_edited.status_code == 200, unknown_edited.text
-                assert unknown_edited.json()['question_type'] == 'unknown'
-                assert unknown_edited.json()['grading_readiness'] == 'raw_answer_only'
+                assert unknown.status_code == 422, unknown.text
                 two_option = client.post('/api/v1/questions', json=base | {
                     'question_type': 'choice', 'question_text': '选择正确答案',
                     'options': ['正确', '错误'], 'reference_answer_raw': 'A',
@@ -217,13 +208,19 @@ def test_single_question_upload_with_optional_text_and_answer():
                 assert upload.status_code == 201, upload.text
                 uploaded_path = upload.json()['path']
                 photo_only = client.post('/api/v1/questions', json=base | {
-                    'question_type': 'unknown', 'assets': [{'path': uploaded_path}],
+                    'question_type': 'fill_blank', 'assets': [{'path': uploaded_path}],
                 })
                 assert photo_only.status_code == 201, photo_only.text
                 assert photo_only.json()['has_image'] is True
                 assert f'[ASSET:{uploaded_path}]' in photo_only.json()['question_text']
                 assert 'missing_question_text' in photo_only.json()['import_issues']
                 assert photo_only.json()['grading_readiness'] == 'raw_answer_only'
+                assert client.put(f"/api/v1/questions/{photo_only.json()['id']}", json={
+                    'expected_review_revision': photo_only.json()['review_revision'],
+                    'question_type': 'unknown', 'difficulty': 3,
+                    'question_text': photo_only.json()['question_text'],
+                    'main_knowledge_point_code': key, 'exam_point_id': str(exam_point.id),
+                }).status_code == 422
                 update = {
                     'expected_review_revision': photo_only.json()['review_revision'],
                     'question_type': 'fill_blank', 'difficulty': 3,

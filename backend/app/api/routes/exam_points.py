@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
@@ -40,6 +40,30 @@ def get_relabel_job(job_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
     if job is None:
         raise HTTPException(404, "任务不存在")
     return question_relabel.serialize(job)
+
+
+@router.get("/relabel-jobs/{job_id}/results")
+def get_relabel_results(job_id: uuid.UUID, label: str = Query("all"),
+                        page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+                        db: Session = Depends(get_db)) -> dict:
+    return question_relabel.list_results(db, job_id, label=label, page=page, page_size=page_size)
+
+
+class RelabelConfirmInput(BaseModel):
+    exam_point_id: uuid.UUID
+    question_type: str
+    difficulty: int = Field(ge=1, le=5)
+    expected_review_revision: int = Field(ge=0)
+
+
+@router.post("/relabel-jobs/{job_id}/results/{question_id}/confirm")
+def confirm_relabel_result(job_id: uuid.UUID, question_id: uuid.UUID,
+                           request: RelabelConfirmInput, db: Session = Depends(get_db),
+                           principal: TeachingPrincipal | None = Depends(authorize)) -> dict:
+    return question_relabel.confirm_result(
+        db, job_id, question_id, request.exam_point_id, request.question_type,
+        request.difficulty, request.expected_review_revision,
+        principal.username if principal else "本地开发")
 
 
 @router.post("/relabel-jobs/{job_id}/resume", status_code=202)
