@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import ExamPoint, KnowledgePoint, Question
 from app.services import question_relabel
@@ -24,13 +25,22 @@ router = APIRouter(prefix="/exam-points", tags=["exam-points"], dependencies=[De
 def latest_relabel_job(db: Session = Depends(get_db)) -> dict:
     job = question_relabel.latest(db)
     return {"configured": question_relabel.configured(),
+            "default_budget_cny": get_settings().question_relabel_default_budget_cny,
+            "max_budget_cny": question_relabel.MAX_TEACHER_BUDGET_CNY,
             "job": question_relabel.serialize(job) if job else None}
 
 
+class RelabelBudgetInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    budget_cny: float | None = Field(default=None, ge=0.1,
+                                     le=question_relabel.MAX_TEACHER_BUDGET_CNY,
+                                     allow_inf_nan=False)
+
+
 @router.post("/relabel-jobs", status_code=202)
-def start_relabel_job(db: Session = Depends(get_db),
+def start_relabel_job(request: RelabelBudgetInput, db: Session = Depends(get_db),
                       principal: TeachingPrincipal | None = Depends(authorize)) -> dict:
-    job = question_relabel.start(db, principal.username if principal else "本地开发")
+    job = question_relabel.start(db, principal.username if principal else "本地开发", request.budget_cny)
     return question_relabel.serialize(job)
 
 
@@ -92,8 +102,9 @@ def confirm_relabel_result(job_id: uuid.UUID, question_id: uuid.UUID,
 
 
 @router.post("/relabel-jobs/{job_id}/resume", status_code=202)
-def resume_relabel_job(job_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
-    return question_relabel.serialize(question_relabel.resume(db, job_id))
+def resume_relabel_job(job_id: uuid.UUID, request: RelabelBudgetInput,
+                       db: Session = Depends(get_db)) -> dict:
+    return question_relabel.serialize(question_relabel.resume(db, job_id, request.budget_cny))
 
 
 class ExamPointInput(BaseModel):

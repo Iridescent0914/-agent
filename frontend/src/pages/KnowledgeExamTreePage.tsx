@@ -1,5 +1,5 @@
 import { DeleteOutlined, DownOutlined, EditOutlined, PlusOutlined, SearchOutlined, UpOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Input, Modal, Progress, Select, Space, Table, Tag, Tree, Typography, message } from 'antd'
+import { Alert, Button, Card, Input, InputNumber, Modal, Progress, Select, Space, Table, Tag, Tree, Typography, message } from 'antd'
 import type { DataNode } from 'antd/es/tree'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -38,7 +38,7 @@ interface RelabelJob {
   estimated_cny: number
   error_message: string | null
 }
-interface RelabelState { configured: boolean; job: RelabelJob | null }
+interface RelabelState { configured: boolean; default_budget_cny: number; max_budget_cny: number; job: RelabelJob | null }
 interface RelabelLabels {
   grade: string | null
   chapter: string | null
@@ -310,18 +310,45 @@ export function KnowledgeExamTreePage() {
 
   const requestRelabel = (resume = false) => {
     const job = relabel?.job
+    const maxBudget = relabel?.max_budget_cny ?? 1000
+    const initialBudget = resume && job
+      ? (job.estimated_cny + 0.1 > job.budget_cny + 1e-9
+        ? Math.min(maxBudget, Math.max(job.budget_cny + 1, Math.ceil((job.estimated_cny + 1) * 100) / 100))
+        : job.budget_cny)
+      : relabel?.default_budget_cny ?? 20
+    let selectedBudget: number | null = initialBudget
     Modal.confirm({
       title: resume ? '继续全题库标签任务？' : '对整个题库重新打标签？',
-      content: resume
-        ? '任务会从尚未完成的分组继续。中断时的当前分组可能重复产生一次模型费用。'
-        : '系统会使用此刻的知识点—考点树，为题库中全部未归档题目生成考点建议。AI 不会直接改题；请在结果列表逐题确认考点及派生标签。AI 无法确定考点时保留原标签，老师可以手动选择。题型、难度、是否必做和入池状态保持不变。',
+      content: <Space direction="vertical" style={{ width: '100%' }}>
+        <Typography.Text>{resume
+          ? '任务从尚未完成的分组继续。请设置本任务新的累计估算费用预算；中断时的在途分组可能重复产生费用。'
+          : '系统会使用此刻的知识点—考点树，为题库中全部未归档题目生成考点建议。AI 不会直接改题；请在结果列表逐题确认考点及派生标签。AI 无法确定考点时保留原标签，老师可以手动选择。题型、难度、是否必做和入池状态保持不变。'}</Typography.Text>
+        <label>本任务累计估算费用预算（元）<br />
+          <InputNumber aria-label="全题库标签任务估算费用预算" min={0.1} max={maxBudget} precision={2} step={1}
+            defaultValue={initialBudget} onChange={value => { selectedBudget = value }} style={{ width: 180 }} />
+        </label>
+        <Typography.Text type="secondary">按模型返回的 token 用量和配置单价估算，仅供参考；实际费用以模型服务商账单为准。此预算不是实际扣费上限，中断重试等情况可能使实际费用高于预算。</Typography.Text>
+        {resume && job && <Typography.Text type="secondary">当前估算预算 ¥{job.budget_cny.toFixed(2)}，已记录估算费用 ¥{job.estimated_cny.toFixed(3)}。</Typography.Text>}
+      </Space>,
       okText: resume ? '继续任务' : '开始重新打标签',
       cancelText: '取消',
       onOk: async () => {
+        if (selectedBudget === null || !Number.isFinite(selectedBudget) || selectedBudget < 0.1 || selectedBudget > maxBudget) {
+          messageApi.error('请输入有效的估算费用预算')
+          throw new Error('估算费用预算无效')
+        }
+        if (resume && job && selectedBudget + 1e-9 < job.budget_cny) {
+          messageApi.error('继续任务时只能保持或提高估算费用预算')
+          throw new Error('估算费用预算不能降低')
+        }
+        if (resume && job && selectedBudget + 1e-9 < job.estimated_cny + 0.1) {
+          messageApi.error('估算费用预算不足，请提高金额后继续')
+          throw new Error('估算费用预算不足')
+        }
         setStartingRelabel(true)
         try {
-          if (resume && job) await apiPost(`/exam-points/relabel-jobs/${job.id}/resume`, {})
-          else await apiPost('/exam-points/relabel-jobs', {})
+          if (resume && job) await apiPost(`/exam-points/relabel-jobs/${job.id}/resume`, { budget_cny: selectedBudget })
+          else await apiPost('/exam-points/relabel-jobs', { budget_cny: selectedBudget })
           setResults(null)
           setBulkReview(null)
           setResultPage(1)
@@ -444,7 +471,7 @@ export function KnowledgeExamTreePage() {
         <Typography.Text>状态：{{ queued: '排队中', processing: '处理中', completed: '已完成', failed: '失败', paused: '已暂停' }[relabel.job.status]} · 模型：{relabel.job.model}</Typography.Text>
         <Progress percent={Math.round(relabel.job.processed_count / relabel.job.total_count * 100)}
           status={relabel.job.status === 'failed' ? 'exception' : relabel.job.status === 'completed' ? 'success' : 'active'} />
-        <Typography.Text type="secondary">已处理 {relabel.job.processed_count}/{relabel.job.total_count} 道；建议变更 {relabel.job.updated_count}，建议不变 {relabel.job.unchanged_count}，AI 未确定考点 {relabel.job.uncertain_count}，过期或超限 {relabel.job.skipped_count}，教师已确认 {relabel.job.confirmed_count}。模型调用 {relabel.job.calls} 次，估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / ¥{relabel.job.budget_cny.toFixed(2)}。</Typography.Text>
+        <Typography.Text type="secondary">已处理 {relabel.job.processed_count}/{relabel.job.total_count} 道；建议变更 {relabel.job.updated_count}，建议不变 {relabel.job.unchanged_count}，AI 未确定考点 {relabel.job.uncertain_count}，过期或超限 {relabel.job.skipped_count}，教师已确认 {relabel.job.confirmed_count}。模型调用 {relabel.job.calls} 次，已记录估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / 估算预算 ¥{relabel.job.budget_cny.toFixed(2)}（仅供参考，实际费用以服务商账单为准）。</Typography.Text>
         {relabel.job.error_message && <Alert type="error" showIcon message={relabel.job.error_message} />}
       </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成考点建议。年级、章节、知识点和核心素养由考点派生，老师确认后才写入题库。</Typography.Text>}
     </Card>

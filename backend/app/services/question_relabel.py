@@ -29,6 +29,7 @@ from app.services.question_relabel_provider import QwenExamPointProvider, valida
 
 logger = logging.getLogger(__name__)
 MIN_CALL_RESERVE_CNY = 0.10
+MAX_TEACHER_BUDGET_CNY = 1000.0
 
 
 def _fingerprint(question: Question) -> str:
@@ -55,7 +56,7 @@ def serialize(job: QuestionRelabelJob) -> dict:
             "can_resume": (job.status in {"failed", "paused"} and configured()
                            and job.model == get_settings().question_import_s2_model
                            and job.calls < get_settings().question_relabel_max_calls
-                           and job.estimated_cny + MIN_CALL_RESERVE_CNY <= job.budget_cny),
+                           and job.estimated_cny + MIN_CALL_RESERVE_CNY <= MAX_TEACHER_BUDGET_CNY + 1e-9),
             "total_count": job.total_count, "processed_count": job.processed_count,
             "confirmed_count": job.confirmed_count,
             "updated_count": job.updated_count, "unchanged_count": job.unchanged_count,
@@ -74,7 +75,7 @@ def _snapshot(question: Question) -> dict:
                           if isinstance(asset, dict) and isinstance(asset.get("path"), str)]}
 
 
-def start(db: Session, actor: str) -> QuestionRelabelJob:
+def start(db: Session, actor: str, budget_cny: float | None = None) -> QuestionRelabelJob:
     if not configured():
         raise HTTPException(409, "题库标签模型尚未配置，请先配置批量导入所用的 Flash 模型")
     db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
@@ -97,7 +98,7 @@ def start(db: Session, actor: str) -> QuestionRelabelJob:
     job = QuestionRelabelJob(
         requested_by=actor, status="queued", model=get_settings().question_import_s2_model,
         catalog=allowed, questions=questions, total_count=len(questions),
-        budget_cny=get_settings().question_relabel_max_budget_cny,
+        budget_cny=budget_cny if budget_cny is not None else get_settings().question_relabel_default_budget_cny,
     )
     db.add(job)
     db.flush()
@@ -354,7 +355,7 @@ def confirm_batch(db: Session, job_id: uuid.UUID,
     return {"confirmed_count": len(confirmed), "items": confirmed}
 
 
-def resume(db: Session, job_id: uuid.UUID) -> QuestionRelabelJob:
+def resume(db: Session, job_id: uuid.UUID, budget_cny: float | None = None) -> QuestionRelabelJob:
     db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
     job = db.scalar(select(QuestionRelabelJob).where(
         QuestionRelabelJob.id == job_id).with_for_update())
@@ -364,14 +365,21 @@ def resume(db: Session, job_id: uuid.UUID) -> QuestionRelabelJob:
         raise HTTPException(409, "只能继续失败或暂停的任务")
     if not configured() or job.model != get_settings().question_import_s2_model:
         raise HTTPException(409, "原任务所用模型已不可用，请检查配置")
-    if job.estimated_cny + MIN_CALL_RESERVE_CNY > job.budget_cny or job.calls >= get_settings().question_relabel_max_calls:
-        raise HTTPException(409, "任务预算或调用次数已用完，请联系管理员调整配置")
+    if budget_cny is not None and budget_cny + 1e-9 < job.budget_cny:
+        raise HTTPException(422, "继续任务时只能保持或提高估算费用预算")
+    resume_budget = budget_cny if budget_cny is not None else job.budget_cny
+    if job.calls >= get_settings().question_relabel_max_calls:
+        raise HTTPException(409, "模型调用次数已达上限，请联系管理员调整次数配置")
+    if job.estimated_cny + MIN_CALL_RESERVE_CNY > resume_budget + 1e-9:
+        raise HTTPException(409, "估算费用预算不足，请提高本任务预算后继续")
     if db.scalar(select(QuestionRelabelJob.id).where(
             QuestionRelabelJob.status.in_(["queued", "processing"])).limit(1)) is not None:
         raise HTTPException(409, "已有全题库重新打标签任务在运行")
+    job.budget_cny = resume_budget
     job.status = "queued"
     job.error_message = None
     job.lease_until = None
+    job.worker_token = None
     return job
 
 
@@ -514,6 +522,7 @@ def process_one() -> bool:
             stale.status = "failed"
             stale.error_message = "任务中断，请点击继续；最多三个在途分组可能重复产生模型费用"
             stale.lease_until = None
+            stale.worker_token = None
             db.commit()
             return True
         job = db.scalar(select(QuestionRelabelJob).where(
@@ -535,7 +544,7 @@ def process_one() -> bool:
         parallel_count = _parallel_group_count(job)
         if parallel_count == 0:
             job.status = "paused"
-            job.error_message = "模型调用次数或费用预算已达到上限"
+            job.error_message = "模型调用次数或估算费用预算已达到上限"
             db.commit()
             return True
         planned: list[tuple[list[dict], int]] = []
@@ -574,7 +583,9 @@ def process_one() -> bool:
         job_id = job.id
         start_cursor = job.cursor
         allowed = job.catalog
+        worker_token = uuid.uuid4()
         job.status = "processing"
+        job.worker_token = worker_token
         job.lease_until = datetime.now(timezone.utc) + timedelta(
             seconds=get_settings().question_import_s2_timeout_seconds + 120)
         db.commit()
@@ -586,7 +597,8 @@ def process_one() -> bool:
     with SessionLocal() as db:
         job = db.scalar(select(QuestionRelabelJob).where(
             QuestionRelabelJob.id == job_id).with_for_update())
-        if job is None or job.status != "processing" or job.cursor != start_cursor:
+        if (job is None or job.status != "processing" or job.cursor != start_cursor
+                or job.worker_token != worker_token):
             return True
         first_error = None
         try:
@@ -612,20 +624,24 @@ def process_one() -> bool:
                 job.error_message = None
             elif _parallel_group_count(job) == 0:
                 job.status = "paused"
-                job.error_message = "模型调用次数或费用预算已达到上限"
+                job.error_message = "模型调用次数或估算费用预算已达到上限"
             else:
                 job.status = "queued"
                 job.error_message = None
             job.lease_until = None
+            job.worker_token = None
             db.commit()
         except Exception:
             db.rollback()
             logger.exception("question relabel apply failed for job %s", job_id)
             with SessionLocal() as failure_db:
-                failed = failure_db.get(QuestionRelabelJob, job_id)
-                if failed is not None:
+                failed = failure_db.scalar(select(QuestionRelabelJob).where(
+                    QuestionRelabelJob.id == job_id).with_for_update())
+                if (failed is not None and failed.status == "processing"
+                        and failed.worker_token == worker_token):
                     failed.status = "failed"
                     failed.error_message = "标签结果写入失败，请检查服务端日志"
                     failed.lease_until = None
+                    failed.worker_token = None
                     failure_db.commit()
     return True

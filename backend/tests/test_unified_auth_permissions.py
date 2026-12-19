@@ -1,10 +1,11 @@
 """Shared authentication and catalog permissions."""
 
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
-from threading import Barrier
+from threading import Barrier, Event, Lock
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
@@ -265,6 +266,7 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     started = client.post("/api/v1/exam-points/relabel-jobs", json={})
     assert started.status_code == 202, started.text
     job_id = UUID(started.json()["id"])
+    assert started.json()["budget_cny"] == 20
     assert started.json()["total_count"] >= 1
     assert client.post("/api/v1/exam-points/relabel-jobs", json={}).status_code == 409
 
@@ -641,7 +643,18 @@ def test_whole_bank_relabel_runs_three_groups_in_parallel_and_reuses_completed_g
         assert (job.status, job.cursor, job.calls, job.processed_count) == ("completed", 3, 3, 3)
 
     monkeypatch.setattr(settings, "question_relabel_max_calls", 2)
-    limited = client.post("/api/v1/exam-points/relabel-jobs", json={})
+
+    class BudgetProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            return ([{"item_id": group[0]["item_id"],
+                     "main_exam_point_id": str(scope["default_id"]), "uncertainty": None}],
+                    {"estimated_cny": 0.1})
+
+    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", BudgetProvider)
+    assert client.post("/api/v1/exam-points/relabel-jobs", json={"budget_cny": 0}).status_code == 422
+    limited = client.post("/api/v1/exam-points/relabel-jobs", json={"budget_cny": 0.2})
     assert limited.status_code == 202, limited.text
     limited_id = UUID(limited.json()["id"])
     with scope["factory"]() as db:
@@ -653,6 +666,104 @@ def test_whole_bank_relabel_runs_three_groups_in_parallel_and_reuses_completed_g
     with scope["factory"]() as db:
         job = db.get(QuestionRelabelJob, limited_id)
         assert (job.status, job.cursor, job.calls, job.processed_count) == ("paused", 2, 2, 2)
+        assert job.budget_cny == 0.2
+    limited_url = f"/api/v1/exam-points/relabel-jobs/{limited_id}"
+    assert client.get(limited_url).json()["can_resume"] is False
+    monkeypatch.setattr(settings, "question_relabel_max_calls", 3)
+    assert client.get(limited_url).json()["can_resume"] is True
+    assert client.post(f"{limited_url}/resume", json={}).status_code == 409
+    assert client.post(f"{limited_url}/resume", json={"budget_cny": 0.1}).status_code == 422
+    resumed = client.post(f"{limited_url}/resume", json={"budget_cny": 0.3})
+    assert resumed.status_code == 202, resumed.text
+    assert resumed.json()["budget_cny"] == 0.3
+    assert question_relabel.process_one() is True
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, limited_id)
+        assert (job.status, job.cursor, job.calls, job.processed_count) == ("completed", 3, 3, 3)
+        assert job.budget_cny == 0.3
+
+
+def test_whole_bank_relabel_late_attempt_cannot_write_into_resumed_attempt(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    monkeypatch.setattr(question_relabel, "SessionLocal", scope["factory"])
+    client = login(scope)
+    started = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert started.status_code == 202, started.text
+    job_id = UUID(started.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        job.questions = [next(entry for entry in job.questions
+                              if UUID(entry["item_id"]) == scope["question_id"])]
+        job.total_count = 1
+        db.commit()
+
+    first_started, second_started = Event(), Event()
+    release_first, release_second = Event(), Event()
+    call_lock = Lock()
+    call_count = 0
+
+    class BlockingProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            nonlocal call_count
+            with call_lock:
+                call_count += 1
+                attempt = call_count
+            started_event, release_event = ((first_started, release_first) if attempt == 1
+                                            else (second_started, release_second))
+            started_event.set()
+            assert release_event.wait(timeout=15)
+            return ([{"item_id": group[0]["item_id"],
+                     "main_exam_point_id": str(scope["default_id"]), "uncertainty": None}],
+                    {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", BlockingProvider)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            old_attempt = pool.submit(question_relabel.process_one)
+            assert first_started.wait(timeout=15)
+            with scope["factory"]() as db:
+                job = db.get(QuestionRelabelJob, job_id)
+                old_token = job.worker_token
+                assert old_token is not None
+                job.lease_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+                db.commit()
+            assert question_relabel.process_one() is True
+            with scope["factory"]() as db:
+                job = db.get(QuestionRelabelJob, job_id)
+                assert (job.status, job.worker_token) == ("failed", None)
+            resumed = client.post(f"/api/v1/exam-points/relabel-jobs/{job_id}/resume", json={})
+            assert resumed.status_code == 202, resumed.text
+            new_attempt = pool.submit(question_relabel.process_one)
+            assert second_started.wait(timeout=15)
+            with scope["factory"]() as db:
+                job = db.get(QuestionRelabelJob, job_id)
+                new_token = job.worker_token
+                assert new_token is not None and new_token != old_token
+            release_first.set()
+            assert old_attempt.result(timeout=15) is True
+            with scope["factory"]() as db:
+                job = db.get(QuestionRelabelJob, job_id)
+                result = db.get(QuestionRelabelResult, (job_id, scope["question_id"]))
+                assert (job.status, job.worker_token, job.calls, job.processed_count) == (
+                    "processing", new_token, 0, 0)
+                assert result.status == "pending"
+            release_second.set()
+            assert new_attempt.result(timeout=15) is True
+            with scope["factory"]() as db:
+                job = db.get(QuestionRelabelJob, job_id)
+                result = db.get(QuestionRelabelResult, (job_id, scope["question_id"]))
+                assert (job.status, job.worker_token, job.calls, job.processed_count) == (
+                    "completed", None, 1, 1)
+                assert result.status == "suggested"
+        finally:
+            release_first.set()
+            release_second.set()
 
 
 def test_ordinary_teacher_can_upload_and_remove_unused_question_image(scope, tmp_path, monkeypatch):
