@@ -75,7 +75,7 @@ def _question_issues(ctx: dict[str, Any], item: QuestionImportItem,
     question_type = tags.get("question_type")
     if question_type not in QUESTION_TYPES:
         blockers.append(_problem("TAG_CONFLICT", "题型缺失或不支持入库"))
-    elif question_type == "choice" and isinstance(options, list) and len(options) < 2:
+    elif question_type == "choice" and isinstance(options, list) and 0 < len(options) < 2:
         blockers.append(_problem("CONTENT_INCOMPLETE", "选择题至少需要两个选项"))
     if type(tags.get("difficulty")) is not int or not 1 <= tags["difficulty"] <= 5:
         blockers.append(_problem("TAG_CONFLICT", "难度必须为 1～5 星"))
@@ -220,6 +220,13 @@ def _answer_issues(selection: S5PreflightSelection, item: QuestionImportItem,
                 options = content.get("options") if isinstance(content.get("options"), list) else []
                 valid_keys = {option["key"].strip().upper() for option in options
                               if isinstance(option, dict) and isinstance(option.get("key"), str)}
+                if not options:
+                    import re
+                    import unicodedata
+                    stem = unicodedata.normalize("NFKC", question_text)
+                    valid_keys = set(re.findall(r"(?:^|[\s;。])\(?\s*([A-H])\s*(?:\)|[.、:])", stem, re.M))
+                    if not {"A", "B"} <= valid_keys:
+                        raise QuestionReviewValidation("题干中的选项无法可靠识别，请补齐选项或选择仅题目入库")
                 if any(value.strip().upper() not in valid_keys
                        for row in review_items for value in [row.answer, *row.accepted_answers]):
                     raise QuestionReviewValidation("选择题答案必须是本题实际存在的选项字母")

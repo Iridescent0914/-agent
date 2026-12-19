@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ApiError, apiDelete, apiPost, apiPostForm, apiGet, apiPatch, apiUrl, apiUploadForm } from '../api/client'
 import { RichQuestionText } from '../components/RichQuestionText'
 import { QuestionImportHelp } from '../components/QuestionImportHelp'
+import { QuestionImportAutomation, type ImportAutomationState } from '../components/QuestionImportAutomation'
 import { privateStorageKey } from '../utils/privateStorage'
 
 type Batch = {
@@ -14,6 +15,7 @@ type Batch = {
   stage: string
   files: Array<{ file_id: string; original_name: string; size_bytes: number; page_count: number | null; role: string }>
   checkpoint: {
+    automation?: ImportAutomationState
     s2?: { calls?: number; page_count?: number; budget_cny?: number; estimated_cny?: number; cost_unknown?: boolean; prompt_version?: string; auto_global_dedupe?: boolean; auto_answer_matching?: boolean; failed_unit?: { index: number; code: string }; units?: Array<{ index: number; first_page: number; last_page: number; core_first_page: number; core_last_page: number; status: string; candidate_count?: number; incomplete_review_required?: boolean; skipped_by_teacher?: boolean; skip_error_message?: string | null; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; source_answer_signals?: Array<{ page: number; evidence: string }>; overlap_suspects?: Array<{ candidate_item_id: string; other_item_id: string }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }
     s3?: { global_dedupe?: { status: string; error_code?: string; reviewed_candidate_count?: number; removed_duplicate_count?: number; error_message?: string; estimated_cny?: number }; separate_answers?: { status: string; auto_answer_matching?: boolean; calls?: number; error_message?: string; units?: Array<{ index: number; first_page: number; core_last_page: number; status: string; source_answers?: Array<{ source_file_id?: string; original_number: string | null; subquestion_number?: string | null; text: string; page_start: number; candidate_item_ids?: string[] }>; unresolved_fragments?: Array<{ page: number; text: string; reason: string }> }> }; answer_model_matching?: { status: string; calls?: number; estimated_cny?: number; error_message?: string; cost_unknown?: boolean; skipped?: Array<{ answer_id: string; reason: string }>; groups?: Array<{ status: string }> }; answer_generation?: { status: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; groups?: Array<{ status: string; applied_count?: number; skipped_item_ids?: string[] }> }; labels?: { status: string; version?: string; calls?: number; estimated_cny?: number; cost_unknown?: boolean; error_code?: string; error_message?: string; skipped_item_ids?: string[]; groups?: Array<{ index: number; status: string; applied_count?: number; skipped_item_ids?: string[] }> }; source_answer_reconciliation?: { schema_version: string; source_answer_count: number; linked_answer_count: number; linked_question_count: number; manual_candidate_changes_pending?: boolean; overlap_duplicate_answers?: Array<{ text: string; page_start: number; matched_original_number: string; matched_page: number }>; unassigned_answers: Array<{ source_file_id?: string; original_number: string | null; text: string; page_start: number; subquestion_number?: string | null; reason: string; candidate_item_ids?: string[] }> } }
   }
@@ -2161,6 +2163,7 @@ export function QuestionImportPage() {
         onChange={(event) => setAnswerSourceDraft((current) => current ? { ...current, reason: event.target.value } : current)} />
     </Modal>
     <Card title="批量题目导入" extra={<QuestionImportHelp />}>
+      <Alert type="info" showIcon style={{ marginBottom: 12 }} message="三种上传场景均支持自动全流程：上传后点击批次中的按钮，后台自动提取、去重、关联资料答案、查重、生成缺失答案和打标签，最后统一确认入库。分文件时自动识别独立答案文件。" />
       <Typography.Paragraph>上传后先校验文件，再按页段识别题目并自动整批去重。同文件场景同时提取答案；分文件场景先读取题目文件，整批去重完成后自动识别答案文件。来源答案先按规则关联，再对有歧义的对应进行模型辅助判断，仍无法确定的留给教师核对。三种场景都可为无答案题生成参考答案，或由教师手填；有答案资料时请先核对未关联答案。之后可单独启动标签建议。</Typography.Paragraph>
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
         <Select aria-label="文件场景" value={mode} onChange={(value) => { setMode(value); setAnswerFile(null) }}
@@ -2180,14 +2183,18 @@ export function QuestionImportPage() {
         { value: 'completed', label: '已完成' }, { value: 'ended_partial', label: '已结束（部分入库）' },
         { value: 'cancelled', label: '已取消' }, { value: 'failed', label: '失败' },
       ]} />}>
-      <Table rowKey="id" dataSource={batches} locale={{ emptyText: <Empty description="暂无导入批次" /> }}
+      <Table rowKey="id" dataSource={batches} scroll={{ x: 1100 }} locale={{ emptyText: <Empty description="暂无导入批次" /> }}
         pagination={{ current: batchPage, pageSize: 10, total: batchTotal, onChange: setBatchPage }}
         columns={[
           { title: '上传时间', dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString('zh-CN') },
           { title: '场景', dataIndex: 'source_mode', render: (value: string) => modeLabels[value] || value },
           { title: '文件', dataIndex: 'files', render: (files: Batch['files'], batch: Batch) => <Space wrap>{batch.id === focusedBatchId && <Tag color="blue">当前批次</Tag>}{files.map((file) => file.original_name).join('、')}</Space> },
           { title: '状态', render: (_, batch: Batch) => <Space direction="vertical" size={0}><Tag color={batch.status === 'failed' ? 'red' : batch.status === 'cancelled' ? 'default' : batch.status === 'review_pending' ? 'green' : 'blue'}>{stageLabel(batch)}</Tag>{batch.checkpoint?.s2 && <Typography.Text type="secondary">题目识别调用 {batch.checkpoint.s2.calls || 0} 次</Typography.Text>}{batch.checkpoint?.s3?.separate_answers && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.separate_answers.status) ? 'warning' : 'secondary'}>答案识别：{batch.checkpoint.s3.separate_answers.status}，调用 {batch.checkpoint.s3.separate_answers.calls || 0} 次{batch.checkpoint.s3.separate_answers.error_message ? `；${batch.checkpoint.s3.separate_answers.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.answer_model_matching && <Typography.Text type={['failed', 'pending_budget'].includes(batch.checkpoint.s3.answer_model_matching.status) ? 'warning' : 'secondary'}>模型辅助配对：{batch.checkpoint.s3.answer_model_matching.status}，调用 {batch.checkpoint.s3.answer_model_matching.calls || 0} 次{batch.checkpoint.s3.answer_model_matching.error_message ? `；${batch.checkpoint.s3.answer_model_matching.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.answer_generation && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.answer_generation.status) ? 'warning' : 'secondary'}>答案生成：{batch.checkpoint.s3.answer_generation.status}，调用 {batch.checkpoint.s3.answer_generation.calls || 0} 次{batch.checkpoint.s3.answer_generation.error_message ? `；${batch.checkpoint.s3.answer_generation.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.labels && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.labels.status) ? 'warning' : 'secondary'}>标签建议：{batch.checkpoint.s3.labels.status}，调用 {batch.checkpoint.s3.labels.calls || 0} 次{batch.checkpoint.s3.labels.error_message ? `；${batch.checkpoint.s3.labels.error_message}` : ''}</Typography.Text>}{batch.error_message && <Typography.Text type="danger">{batch.error_message}</Typography.Text>}{batch.error_code === 'S2_REVIEW_REQUIRED' && <Typography.Text type="warning">{skippableS2Page(batch) !== null ? '请核对失败页和前一页段的候选题；确认没有新题遗漏后，可人工跳过本页并继续。' : '请检查原文件对应页面并重新上传清晰版，或将批次号发给管理员；已完成的候选题仍可查看。'}批次号：<Typography.Text copyable={{ text: batch.id }}>{batch.id}</Typography.Text></Typography.Text>}{batch.error_code === 'CALL_LIMIT_REACHED' && <Typography.Text type="warning">已达到单批调用次数上限，请将批次号发给管理员：<Typography.Text copyable={{ text: batch.id }}>{batch.id}</Typography.Text></Typography.Text>}</Space> },
-           { title: '操作', render: (_, batch: Batch) => <Space wrap>
+           { title: '操作', width: 300, render: (_, batch: Batch) => <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'flex-start' }}>
+             <QuestionImportAutomation batch={batch} budget={budget} operatorToken={operatorToken}
+               ready={!!s2Config?.ready} onChange={() => void reload(batch.id)}
+               onAdvanced={() => void viewCandidates(batch.id)} />
+             {!['queued', 'running', 'paused'].includes(batch.checkpoint.automation?.status || '') && <Space wrap>
              {['awaiting_s2', 's2_budget_paused'].includes(batch.stage) && batch.error_code !== 'CALL_LIMIT_REACHED' && <Button disabled={!s2Config?.ready} onClick={() => confirmStart(batch)}>{batch.stage === 's2_budget_paused' ? '继续题目识别' : '开始题目识别'}</Button>}
              {batch.checkpoint?.s2 && <Button onClick={() => void viewCandidates(batch.id)}>查看候选与页段</Button>}
              {['failed', 'paused'].includes(batch.checkpoint?.s3?.answer_generation?.status || '')
@@ -2203,9 +2210,10 @@ export function QuestionImportPage() {
              {batch.status === 'failed' && batch.error_code !== 'S2_REVIEW_REQUIRED' && skippableS2Page(batch) === null && !batch.files_purged_at && <Button disabled={loading} onClick={() => confirmRetry(batch)}>{batch.error_code === 'INCOMPLETE_MODEL_OUTPUT' ? '自动调整页段并重试' : '重试'}</Button>}
              {skippableS2Page(batch) !== null && <Button danger disabled={loading} onClick={() => confirmSkipS2Page(batch, skippableS2Page(batch)!)}>跳过第 {skippableS2Page(batch)} 页并继续</Button>}
              {['review_pending', 'failed', 'cancelled'].includes(batch.status) && !!batch.imported_count && (batch.status === 'cancelled' || !!batch.remaining_count) && <Button disabled={loading} onClick={() => confirmEndPartial(batch)}>{batch.status === 'cancelled' ? batch.remaining_count ? '改为已结束（部分入库）' : '标记为已完成' : '结束（部分入库）'}</Button>}
+             </Space>}
              {!['cancelled', 'completed', 'completed_with_unassigned', 'ended_partial'].includes(batch.status) && !batch.imported_count && <Button disabled={loading} onClick={() => confirmCancel(batch)}>取消</Button>}
              {((batch.status === 'cancelled' && !batch.imported_count) || ['completed', 'completed_with_unassigned', 'ended_partial'].includes(batch.status)) && <Button danger disabled={loading} onClick={() => confirmDeleteBatch(batch)}>永久删除</Button>}
-           </Space> },
+           </div> },
         ]} />
     </Card>
     <Modal title="候选题、来源答案与页段记录" open={!!selectedBatchId} width={1300} footer={<Button onClick={closeCandidateModal}>关闭</Button>} onCancel={closeCandidateModal}>

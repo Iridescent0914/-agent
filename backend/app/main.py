@@ -23,6 +23,7 @@ from app.services.maintenance import (
 from app.services.question_import import ImportProblem
 from app.services.question_import_capacity import model_task_slots
 from app.services.question_import_worker import process_file_validation_one
+from app.services.question_import_automation import process_automation_one
 from app.services.question_import_s2_worker import process_s2_one
 from app.services.question_import_s3_global import process_global_dedupe_one
 from app.services.question_import_s3_separate import process_separate_answers_one
@@ -200,6 +201,7 @@ async def lifespan(_: FastAPI):
     stop = asyncio.Event()
     task = asyncio.create_task(_maintenance_loop(stop))
     import_lanes = (
+        ("automation", process_automation_one, 1, False, 1),
         ("S1", process_file_validation_one, settings.question_import_s1_workers, False, 1),
         ("S2", process_s2_one, settings.question_import_s2_workers, True,
          settings.question_import_s2_parallel_units),

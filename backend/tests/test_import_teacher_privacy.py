@@ -76,6 +76,13 @@ def test_teacher_batches_are_private_and_legacy_is_admin_only(db, tmp_path, monk
         assert first_id not in admin_ids and second_id not in admin_ids
         assert clients[0].get(f"/api/v1/question-imports/{second_id}/items").status_code == 404
         assert clients[0].post(f"/api/v1/question-imports/{second_id}/cancel").status_code == 404
+        for suffix, payload in (
+            ("start", {"budget_cny": 2}), ("resume", {"budget_cny": 2}), ("pause", {}),
+            ("final-review", {}),
+            ("confirm", {"operation_id": str(uuid4()), "snapshot": "a" * 64, "items": []}),
+        ):
+            assert clients[0].post(f"/api/v1/question-imports/{second_id}/automation/{suffix}",
+                                   json=payload).status_code == 404
         assert clients[0].post(
             f"/api/v1/question-imports/{first_id}/cancel",
             headers={"Origin": "https://untrusted.example"},

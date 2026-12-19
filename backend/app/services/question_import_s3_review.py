@@ -35,6 +35,12 @@ def _issue_rows(batch: QuestionImportBatch, items: list[QuestionImportItem]) -> 
     checkpoint = batch.checkpoint or {}
     by_id = {str(item.id): item for item in items}
     rows: list[dict[str, Any]] = []
+    for key, pair in ((checkpoint.get("s3") or {}).get("deferred_duplicates") or {}).items():
+        ids = [pair.get("other_item_id"), pair.get("candidate_item_id")]
+        if all(item_id in by_id for item_id in ids):
+            rows.append({"key": f"deferred:{key}", "kind": "overlap", "unit_index": None,
+                         "summary": pair.get("reason", "疑似重复题"), "content": pair,
+                         "candidates": [_candidate_context(by_id[item_id]) for item_id in ids]})
     for unit_index, unit in enumerate((checkpoint.get("s2") or {}).get("units") or []):
         if unit.get("skipped_by_teacher"):
             page = unit.get("core_first_page")

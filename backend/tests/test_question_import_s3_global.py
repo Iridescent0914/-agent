@@ -17,6 +17,7 @@ from app.services.question_import_s3_global import _apply_overlap_advice, dedupe
 from app.services.question_import_s3_separate import start_separate_answers
 from app.services.question_import_s3_images import list_images
 import app.services.question_import_s3_global as global_service
+from app.services.question_import_s2 import COMBINED_PROMPT_VERSION
 
 
 @pytest.fixture
@@ -55,7 +56,7 @@ def test_global_model_removes_distant_answer_restatement_then_links_answer(db, t
         "content": {"question_text": stem, "options": []}, "teacher_decision": "pending", "answers": []})
     batch.status = "review_pending"
     batch.stage = "s2_completed"
-    batch.checkpoint = {"s2": {"prompt_version": "question-import-combined-v9", "units": [
+    batch.checkpoint = {"s2": {"prompt_version": COMBINED_PROMPT_VERSION, "units": [
         {"index": 0, "source_answers": []},
         {"index": 1, "source_answers": [{"source_file_id": source_id, "original_number": "1",
             "subquestion_number": None, "text": "2", "page_start": 8, "page_end": 8,
@@ -343,11 +344,20 @@ def test_global_duplicate_removal_keeps_answer_and_image_assets_separate(db, tmp
     ]}}}
     db.flush()
 
-    assert _apply_overlap_advice(db, batch,
+    applied = _apply_overlap_advice(db, batch,
         {"key": "global:" + str(first.id), "kind": "overlap",
          "content": {"other_item_id": str(second.id), "candidate_item_id": str(first.id)}},
         {"verdict": "same_question", "source_page": 1,
          "evidence_quote": "1+2", "reason": "同题"}, keep_item_id=str(second.id))
+
+    if not same_hash:
+        assert not applied
+        assert db.get(QuestionImportItem, first.id) is not None
+        assert db.get(QuestionImportItem, second.id) is not None
+        assert batch.checkpoint["s3"]["deferred_duplicates"]
+        assert first.payload["content"]["asset_ids"] == [removed_asset]
+        return
+    assert applied
 
     assert second.payload["content"]["asset_ids"] == [kept_asset]
     assert not second.payload.get("answers")

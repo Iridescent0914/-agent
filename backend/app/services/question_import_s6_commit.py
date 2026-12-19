@@ -150,9 +150,10 @@ def reconcile_ready_import_batches(db: Session) -> int:
     return completed
 
 
-def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest) -> dict[str, Any]:
+def commit_import(db: Session, batch_id: uuid.UUID, request: S6CommitRequest, *,
+                  operation_signature: str | None = None) -> dict[str, Any]:
     """Commit the selected set once, with fresh checks under catalog and candidate locks."""
-    signature = _request_signature(request)
+    signature = operation_signature or _request_signature(request)
     batch = db.scalar(select(QuestionImportBatch).where(
         QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE,
     ).with_for_update())

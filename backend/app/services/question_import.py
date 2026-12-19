@@ -113,6 +113,9 @@ def _editable_after_dedupe(batch: QuestionImportBatch) -> None:
 
 
 def require_s2_operator_token(provided: str | None) -> None:
+    from app.services.question_import_control import internally_authorized
+    if internally_authorized():
+        return
     expected = get_settings().question_import_s2_operator_token
     if not expected or not provided or not secrets.compare_digest(expected, provided):
         raise ImportProblem("S2_OPERATOR_REQUIRED", "模型任务操作口令缺失或不正确", 403)
@@ -224,6 +227,9 @@ def create_batch(db: Session, *, source_mode: str,
         fingerprint_data["docx_conversion_version"] = DOCX_CONVERSION_VERSION
     request_hash = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
     # The transaction lock makes idempotency and the configured batch limit atomic across workers.
+    # Uploads share the directory-scan lock; per-teacher limits remain serialized.
+    if teacher_id is not None:
+        db.execute(text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": 0x51494D504F5254})
     lock_key = (
         int.from_bytes(hashlib.sha256(teacher_id.bytes).digest()[:8], "big", signed=True)
         if teacher_id else 0x51494D504F5254
@@ -346,7 +352,9 @@ def cancel_batch(db: Session, batch_id: uuid.UUID) -> QuestionImportBatch:
             s3[name].pop("lease_until", None)
     if s3:
         checkpoint["s3"] = s3
-        batch.checkpoint = checkpoint
+    if checkpoint.get("automation"):
+        checkpoint["automation"] = {**checkpoint["automation"], "status": "cancelled"}
+    batch.checkpoint = checkpoint
     return batch
 
 

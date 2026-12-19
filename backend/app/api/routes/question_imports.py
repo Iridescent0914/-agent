@@ -49,9 +49,64 @@ from app.services.question_import_s6_preflight import preflight_commit
 from app.services.question_import_s6_commit import (
     commit_import, complete_import_batch, end_partial_import_batch, try_auto_complete_import_batch,
 )
+from app.schemas.question_import_automation import AutomationStartRequest, FinalImportRequest
+from app.services.question_import_automation import start_automation, pause_automation
+from app.services.question_import_final import final_review, confirm_final_import
+from app.services.question_import_control import require_manual_access
 
 
-router = APIRouter(prefix="/question-imports", tags=["question-imports"], route_class=PrivateImportRoute)
+def guard_manual_import_request(request: Request, db: Session = Depends(get_db)):
+    """Serialize manual admission with automation starts in the handler's transaction."""
+    raw_id = request.path_params.get("batch_id")
+    if (not raw_id or request.method in {"GET", "HEAD", "OPTIONS"}
+            or "/automation/" in request.url.path or request.url.path.endswith("/cancel")):
+        return
+    try:
+        batch_id = UUID(str(raw_id))
+    except ValueError:
+        return  # Preserve the endpoint's normal validation error.
+    batch = db.scalar(select(QuestionImportBatch).where(
+        QuestionImportBatch.id == batch_id).with_for_update())
+    if batch is not None:
+        require_manual_access(batch)
+
+
+router = APIRouter(prefix="/question-imports", tags=["question-imports"], route_class=PrivateImportRoute,
+                   dependencies=[Depends(guard_manual_import_request)])
+
+
+@router.post("/{batch_id}/automation/start")
+@router.post("/{batch_id}/automation/resume")
+def start_automatic_import(batch_id: UUID, body: AutomationStartRequest, request: Request,
+                           db: Session = Depends(get_db),
+                           operator_token: str | None = Header(None, alias="X-Import-S2-Token")):
+    teacher = getattr(request.state, "import_teacher", None)
+    batch = start_automation(db, batch_id, budget_cny=body.budget_cny, operator_token=operator_token,
+                             teacher_id=teacher.id if teacher else None,
+                             resume=request.url.path.endswith("/resume"))
+    db.commit()
+    return {"id": str(batch.id), "automation": batch.checkpoint["automation"]}
+
+
+@router.post("/{batch_id}/automation/pause")
+def pause_automatic_import(batch_id: UUID, db: Session = Depends(get_db)):
+    batch = pause_automation(db, batch_id)
+    db.commit()
+    return {"id": str(batch.id), "automation": batch.checkpoint["automation"]}
+
+
+@router.post("/{batch_id}/automation/final-review")
+def refresh_automatic_final_review(batch_id: UUID, db: Session = Depends(get_db)):
+    result = final_review(db, batch_id, refresh=True)
+    db.commit()
+    return result
+
+
+@router.post("/{batch_id}/automation/confirm")
+def confirm_automatic_import(batch_id: UUID, body: FinalImportRequest, request: Request,
+                              db: Session = Depends(get_db)):
+    teacher = getattr(request.state, "import_teacher", None)
+    return confirm_final_import(db, batch_id, body, actor=teacher.username if teacher else OWNER_SCOPE)
 
 
 class BatchOut(BaseModel):

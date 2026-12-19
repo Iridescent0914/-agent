@@ -25,7 +25,7 @@ def test_lifespan_starts_separate_worker_pools(monkeypatch):
         seen.append((lane.split("-")[0], process, paid_model, model_requests))
         await stop.wait()
 
-    async def fake_other_loop(stop):
+    async def fake_other_loop(stop, *_args):
         await stop.wait()
 
     monkeypatch.setattr(import_main, "_question_import_loop", fake_import_loop)
@@ -38,6 +38,7 @@ def test_lifespan_starts_separate_worker_pools(monkeypatch):
 
     asyncio.run(scenario())
     expected = {
+        "automation": (import_main.process_automation_one, 1, False, 1),
         "S1": (import_main.process_file_validation_one, import_main.settings.question_import_s1_workers, False, 1),
         "S2": (import_main.process_s2_one, import_main.settings.question_import_s2_workers, True,
                import_main.settings.question_import_s2_parallel_units),

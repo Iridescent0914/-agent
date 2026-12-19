@@ -61,10 +61,11 @@ def _fingerprint(item: QuestionImportItem) -> str:
 
 
 def _eligible(item: QuestionImportItem) -> bool:
+    from app.services.question_import_control import usable_answer
     payload = item.payload or {}
     return (active_candidate(item) and not item.is_fake
             and payload.get("teacher_decision", "pending") == "pending"
-            and not payload.get("answers") and not payload.get("selected_answer_id"))
+            and not usable_answer(payload))
 
 
 def _groups(items: list[QuestionImportItem]) -> list[dict[str, Any]]:
@@ -442,6 +443,13 @@ def process_answer_generation_one() -> bool:
             s3["answer_generation"] = state
             checkpoint["s3"] = s3
             batch.checkpoint = checkpoint
+            db.commit()
+            return True
+        if int(state["calls"]) >= int(state.get("call_limit", 10**9)):
+            state.update({"status": "paused", "error_code": "AUTOMATION_CALL_LIMIT",
+                          "error_message": "本批全流程模型调用次数已达到上限"})
+            s3["answer_generation"] = state
+            batch.checkpoint = {**checkpoint, "s3": s3}
             db.commit()
             return True
         if float(state["estimated_cny"]) >= float(state["budget_cny"]):

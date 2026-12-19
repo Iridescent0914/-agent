@@ -402,6 +402,10 @@ def _claim(db: Session) -> tuple[uuid.UUID, str] | None:
     )
     for batch in rows:
         checkpoint = dict(batch.checkpoint or {})
+        automation = checkpoint.get("automation") or {}
+        if (automation.get("status") in {"queued", "running"}
+                and automation.get("step") != "answer_extraction"):
+            continue
         s3 = dict(checkpoint.get("s3") or {})
         state = dict(s3.get("separate_answers") or {})
         if state.get("status") != "queued" and not (
@@ -418,6 +422,9 @@ def _claim(db: Session) -> tuple[uuid.UUID, str] | None:
                         state, batch.id, file_id, units[index])
                     if not saved:
                         (state.get("prefetched_errors") or {}).pop(str(_artifact_slot(units[index])), None)
+                        if "call_limit" in state:
+                            state["calls"] = int(state.get("calls") or 0) + 1
+                            state["cost_unknown"] = True
         if state.get("status") == "processing":
             state.update({"status": "failed", "error_code": "WORKER_TIMEOUT",
                           "error_message": "答案页段识别任务中断，已保留完成的页段；请点击重试"})
@@ -479,7 +486,8 @@ def _answer_parallel_window_size(state: dict) -> int:
     settings = get_settings()
     pending = [unit for unit in state["units"] if unit["status"] != "completed"]
     limit = min(len(pending), settings.question_import_s2_parallel_units,
-                settings.question_import_s2_max_calls - int(state.get("calls") or 0))
+                min(settings.question_import_s2_max_calls, int(state.get("call_limit", 10**9)))
+                - int(state.get("calls") or 0))
     available_budget = float(state["budget_cny"]) - float(state.get("estimated_cny") or 0)
     for count in range(limit, 1, -1):
         reserve = sum(
@@ -504,6 +512,10 @@ def _account_answer_responses(state: dict, batch_id: uuid.UUID, source_file_id: 
                 usage = body.get("usage") or {}
                 response_id = body.get("id")
             except (OSError, ValueError, TypeError, KeyError):
+                if ("call_limit" in state and isinstance(result, ImportProblem)
+                        and result.code == "MODEL_RESPONSE_TIMEOUT"):
+                    state["calls"] = int(state.get("calls") or 0) + 1
+                    state["cost_unknown"] = True
                 continue
         else:
             _, meta = result
@@ -616,8 +628,11 @@ def process_separate_answers_one() -> bool:
             message = ("答案识别任务已暂停，可点击重试" if state.get("cost_unknown")
                        else "答案识别预算阈值已达到，请提高阈值后重试")
             raise ImportProblem("S3_ANSWER_BUDGET", message)
-        if not prefetched and not cached_response and int(state["calls"]) >= settings.question_import_s2_max_calls:
-            raise ImportProblem("S3_ANSWER_CALL_LIMIT", "答案识别已达到单批调用次数上限")
+        if not prefetched and not cached_response:
+            if int(state["calls"]) >= int(state.get("call_limit", 10**9)):
+                raise ImportProblem("AUTOMATION_CALL_LIMIT", "本批全流程模型调用次数已达到上限")
+            if int(state["calls"]) >= settings.question_import_s2_max_calls:
+                raise ImportProblem("S3_ANSWER_CALL_LIMIT", "答案识别已达到单批调用次数上限")
         unit = PageUnit(**{field: unit_data[field] for field in PageUnit.__dataclass_fields__})
         if prefetched:
             result = prefetched[current_index]
@@ -677,6 +692,14 @@ def process_separate_answers_one() -> bool:
                 s3 = dict(checkpoint.get("s3") or {})
                 state = dict(s3.get("separate_answers") or {})
                 if batch.status == "review_pending" and batch.stage == "s2_completed" and state.get("worker_token") == token:
+                    # A timed-out request may still have been billed. Full automation
+                    # reserves that attempt and waits for explicit teacher continuation.
+                    if ("call_limit" in state and isinstance(exc, ImportProblem)
+                            and exc.code == "MODEL_RESPONSE_TIMEOUT" and current_index is not None
+                            and not (state.get("prefetched_errors") or {}).get(
+                                str(_artifact_slot(state["units"][current_index])))):
+                        state["calls"] = int(state.get("calls") or 0) + 1
+                        state["cost_unknown"] = True
                     if current_index is not None:
                         artifact = _artifact_path(batch_id, state["source_file_id"],
                                                   _artifact_slot(state["units"][current_index]))
@@ -699,7 +722,7 @@ def process_separate_answers_one() -> bool:
                             pass
                     state["status"] = (
                         "paused" if isinstance(exc, ImportProblem) and exc.code in {
-                            "S3_ANSWER_BUDGET", "S3_ANSWER_CALL_LIMIT"} else "failed")
+                            "S3_ANSWER_BUDGET", "S3_ANSWER_CALL_LIMIT", "AUTOMATION_CALL_LIMIT"} else "failed")
                     state["error_code"] = exc.code if isinstance(exc, ImportProblem) else "S3_ANSWER_FAILED"
                     state["error_message"] = str(exc) if isinstance(exc, ImportProblem) else "答案识别失败；请检查日志"
                     state["failed_unit_index"] = current_index

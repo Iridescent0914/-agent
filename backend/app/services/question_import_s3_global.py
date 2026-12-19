@@ -43,8 +43,9 @@ def _stale_global_dedupe(prior: dict[str, Any]) -> bool:
 def _batch_review_spent(s3: dict[str, Any]) -> float:
     """Return the amount spent on whole-batch deduplication."""
     global_review = s3.get("global_dedupe") or {}
-    return float(
-        global_review.get("estimated_cny") or global_review.get("reserved_cny") or 0)
+    return sum(float(row.get("estimated_cny") if row.get("estimated_cny") is not None
+                     else row.get("reserved_cny") or 0)
+               for row in [*(s3.get("global_dedupe_history") or []), global_review])
 
 
 def _queue_separate_answers_after_dedupe(db: Session, batch: QuestionImportBatch) -> None:
@@ -52,6 +53,8 @@ def _queue_separate_answers_after_dedupe(db: Session, batch: QuestionImportBatch
     if batch.source_mode != "separate":
         return
     checkpoint = dict(batch.checkpoint or {})
+    if checkpoint.get("automation"):
+        return  # Full automation allocates the shared budget before dispatching this stage.
     s2 = checkpoint.get("s2") or {}
     s3 = dict(checkpoint.get("s3") or {})
     if s3.get("separate_answers") or not s2.get("auto_global_dedupe"):
@@ -115,6 +118,22 @@ def _apply_overlap_advice(db: Session, batch: QuestionImportBatch, issue: dict[s
     if len(items) != 2 or any(not active_candidate(item) or item.revision > 2 or item.payload.get("teacher_decision", "pending") != "pending"
                               or any(answer.get("teacher_confirmed") for answer in item.payload.get("answers") or [])
                               for item in items):
+        return False
+
+    assets = {str(asset["asset_id"]): asset.get("sha256") for asset in
+              (s3.get("images") or {}).get("assets") or []}
+    image_ids = [(item.payload.get("content") or {}).get("asset_ids") or [] for item in items]
+    images = [sorted(assets.get(str(asset_id)) or str(asset_id) for asset_id in ids)
+              for ids in image_ids]
+    uncertain_figure = any((item.payload.get("extraction") or {}).get("figure_status") == "uncertain"
+                           or ((item.payload.get("extraction") or {}).get("diagram_clues")
+                               and not image_ids[index]) for index, item in enumerate(items))
+    if images[0] != images[1] or uncertain_figure:
+        deferred = dict(s3.get("deferred_duplicates") or {})
+        deferred[issue["key"]] = {"candidate_item_id": ids[1], "other_item_id": ids[0],
+                                  "reason": "题图不同或不完整，最终确认时核对是否重复"}
+        s3["deferred_duplicates"] = deferred
+        batch.checkpoint = {**checkpoint, "s3": s3}
         return False
 
     def rank(item: QuestionImportItem) -> tuple[int, int, int]:
@@ -268,6 +287,9 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
         return result
     if len(json.dumps(context, ensure_ascii=False)) > 150_000:
         raise ImportProblem("S3_GLOBAL_TOO_LARGE", "整批去重输入超限；请按章节或讲次拆小 PDF，分别创建独立的导入任务", 409)
+    from app.services.question_import_control import call_counts, stage_call_limit
+    if call_counts(batch)["dedupe"] >= stage_call_limit(batch, "dedupe"):
+        raise ImportProblem("AUTOMATION_CALL_LIMIT", "本批全流程模型调用次数已达到上限", 409)
     minimum_cost = (len(json.dumps(context, ensure_ascii=False)) / 2
                     * settings.question_import_s2_input_million_price_cny / 1_000_000
                     + min(GLOBAL_DEDUPE_MAX_OUTPUT_TOKENS, settings.question_import_s2_max_output_tokens)
@@ -275,8 +297,10 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
     spent = _batch_review_spent(s3)
     if spent + minimum_cost > budget_cny:
         raise ImportProblem("S3_REVIEW_BUDGET", "整批判重预算不足", 409)
+    if prior.get("estimated_cny") is not None or prior.get("reserved_cny"):
+        s3["global_dedupe_history"] = [*(s3.get("global_dedupe_history") or []), copy.deepcopy(prior)]
     attempt_id = uuid.uuid4().hex
-    s3["global_dedupe"] = {"status": "running", "version": GLOBAL_DEDUPE_VERSION,
+    s3["global_dedupe"] = {"status": "running", "version": GLOBAL_DEDUPE_VERSION, "calls": 1,
                            "attempt_id": attempt_id,
                            "started_at": datetime.now(timezone.utc).isoformat(),
                            "reserved_cny": round(minimum_cost, 6)}
@@ -306,6 +330,7 @@ def dedupe_batch(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
     current = s3.get("global_dedupe") or {}
     if current.get("status") != "running" or current.get("attempt_id") != attempt_id:
         return {"status": "cancelled", "version": GLOBAL_DEDUPE_VERSION}
+    result["calls"] = 1
     s3["global_dedupe"] = result
     checkpoint["s3"] = s3
     batch.checkpoint = checkpoint
@@ -364,6 +389,10 @@ def process_global_dedupe_one() -> bool:
         db.rollback()  # Release locks on active calls before scanning queued batches.
 
         def eligible(row: QuestionImportBatch) -> bool:
+            automation = (row.checkpoint or {}).get("automation") or {}
+            if (automation.get("status") in {"queued", "running"}
+                    and (automation.get("step") != "dedupe" or not automation.get("dedupe_dispatched"))):
+                return False  # The orchestrator must allocate this stage's total-budget allowance first.
             if not ((row.checkpoint or {}).get("s2") or {}).get("auto_global_dedupe"):
                 return False
             prior = ((row.checkpoint or {}).get("s3") or {}).get("global_dedupe") or {}

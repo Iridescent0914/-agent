@@ -215,6 +215,8 @@ def _question_shards(answer: dict[str, Any], questions: list[dict[str, Any]]) ->
 
 
 def _groups(batch: QuestionImportBatch, items: list[QuestionImportItem]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    if not items:
+        return [], []
     reconciliation = ((batch.checkpoint or {}).get("s3") or {}).get("source_answer_reconciliation") or {}
     unresolved = {source_answer_identity(row): row.get("reason")
                   for row in reconciliation.get("unassigned_answers") or []}
@@ -389,6 +391,9 @@ def start_answer_matching(db: Session, batch_id: uuid.UUID, *, budget_cny: float
     if not state:
         items = [item for item in db.scalars(select(QuestionImportItem).where(
             QuestionImportItem.batch_id == batch.id).order_by(QuestionImportItem.ordinal)) if active_candidate(item)]
+        from app.services.question_import_control import internally_authorized
+        if internally_authorized():
+            items = [item for item in items if not item.is_fake and item.payload.get("teacher_decision", "pending") == "pending"]
         state = _new_state(batch, items, budget_cny)
     else:
         state["budget_cny"] = budget_cny
@@ -440,6 +445,10 @@ def _claim(db: Session) -> tuple[uuid.UUID, str] | None:
         checkpoint = dict(batch.checkpoint or {})
         s3 = dict(checkpoint.get("s3") or {})
         state = dict(s3.get("answer_model_matching") or {})
+        automation = checkpoint.get("automation") or {}
+        if (automation.get("status") in {"queued", "running"}
+                and (automation.get("step") != "answer_matching" or not state)):
+            continue  # Only the orchestrator may allocate and queue the combined workflow's paid work.
         if not state:
             if not _authorized(batch):
                 continue
@@ -595,6 +604,10 @@ def process_answer_matching_one() -> bool:
         artifact = _artifact_path(batch, group["index"])
         context = group["context"]
     settings = get_settings()
+    if not artifact.is_file() and int(state["calls"]) >= int(state.get("call_limit", 10**9)):
+        _finish_group(batch_id, token, group["index"], None, None, "pending_budget",
+                      "本批全流程模型调用次数已达到上限", error_code="AUTOMATION_CALL_LIMIT")
+        return True
     reserve = round((len(json.dumps(context, ensure_ascii=False)) / 2
                      * settings.question_import_s2_input_million_price_cny
                      + min(MAX_OUTPUT_TOKENS, settings.question_import_s2_max_output_tokens)
@@ -645,7 +658,7 @@ def process_answer_matching_one() -> bool:
 
 def _finish_group(batch_id: uuid.UUID, token: str, index: int,
                   decisions: list[dict[str, Any]] | None, meta: dict[str, Any] | None,
-                  error_status: str | None, error_message: str | None) -> None:
+                  error_status: str | None, error_message: str | None, *, error_code: str | None = None) -> None:
     with SessionLocal() as db:
         batch = db.scalar(select(QuestionImportBatch).where(
             QuestionImportBatch.id == batch_id, QuestionImportBatch.owner_scope == OWNER_SCOPE).with_for_update())
@@ -684,7 +697,7 @@ def _finish_group(batch_id: uuid.UUID, token: str, index: int,
             "completed" if all(row["status"] == "completed" for row in state["groups"]) else "queued")
         if error_status:
             state["error_message"] = error_message
-            state["error_code"] = "S3_MATCH_BUDGET" if error_status == "pending_budget" else "S3_MATCH_FAILED"
+            state["error_code"] = error_code or ("S3_MATCH_BUDGET" if error_status == "pending_budget" else "S3_MATCH_FAILED")
         state.pop("worker_token", None)
         state.pop("lease_until", None)
         s3["answer_model_matching"] = state

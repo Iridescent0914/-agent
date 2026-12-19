@@ -233,6 +233,9 @@ def _account_label_artifact(state: dict, batch_id: uuid.UUID, group: dict) -> No
 
 
 def _parallel_label_count(state: dict, pending: list[dict]) -> int:
+    available = max(0, int(state.get("call_limit", 10**9)) - int(state.get("calls") or 0))
+    if available <= 1:
+        return available
     if len(pending) < 2 or get_settings().question_import_s3_label_parallel_groups < 2:
         return 1
     settings = get_settings()
@@ -403,6 +406,9 @@ def start_labels(db: Session, batch_id: uuid.UUID, *, budget_cny: float,
         raise ImportProblem("TAG_OUT_OF_SCOPE", "当前没有可入库的考点", 409)
     items = [item for item in db.scalars(select(QuestionImportItem).where(
         QuestionImportItem.batch_id == batch_id).order_by(QuestionImportItem.ordinal)) if active_candidate(item)]
+    from app.services.question_import_control import internally_authorized
+    if internally_authorized():
+        items = [item for item in items if item.payload.get("teacher_decision", "pending") == "pending"]
     if any(item.is_fake for item in items):
         raise ImportProblem("S3_LABEL_UNAVAILABLE", "模拟候选题不能调用正式标签模型", 409)
     if legacy_resume:
@@ -551,6 +557,13 @@ def _process_parallel_labels_one() -> bool:
         state.setdefault("run_id", uuid.uuid4().hex)
         state.setdefault("cost_unknown", False)
         allowed = _allowed_exam_points(db)
+        if not resuming and int(state["calls"]) >= int(state.get("call_limit", 10**9)):
+            state.update({"status": "paused", "error_code": "AUTOMATION_CALL_LIMIT",
+                          "error_message": "本批全流程模型调用次数已达到上限"})
+            s3["labels"] = state
+            batch.checkpoint = {**checkpoint, "s3": s3}
+            db.commit()
+            return True
         if not resuming and float(state["estimated_cny"]) >= float(state["budget_cny"]):
             state.update({"status": "paused", "error_code": "S3_LABEL_BUDGET",
                           "error_message": "标签建议预算已用完，请增加预算后继续"})
@@ -772,6 +785,13 @@ def process_labels_one() -> bool:
             s3["labels"] = state
             checkpoint["s3"] = s3
             batch.checkpoint = checkpoint
+            db.commit()
+            return True
+        if int(state["calls"]) >= int(state.get("call_limit", 10**9)):
+            state.update({"status": "paused", "error_code": "AUTOMATION_CALL_LIMIT",
+                          "error_message": "本批全流程模型调用次数已达到上限"})
+            s3["labels"] = state
+            batch.checkpoint = {**checkpoint, "s3": s3}
             db.commit()
             return True
         if float(state["estimated_cny"]) >= float(state["budget_cny"]):

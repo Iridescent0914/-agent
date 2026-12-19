@@ -144,7 +144,7 @@ def process_file_validation_one() -> bool:
                 if row is None:
                     return True
                 validated.append(result)
-                row.checkpoint = {"step": "validating_files", "files": validated}
+                row.checkpoint = {**(row.checkpoint or {}), "step": "validating_files", "files": validated}
                 heartbeat(db, batch_id, token)
                 db.commit()
         with SessionLocal() as db:
@@ -155,7 +155,7 @@ def process_file_validation_one() -> bool:
             ).with_for_update())
             if row is None:
                 return True
-            row.checkpoint = {"step": "files_validated", "files": validated}
+            row.checkpoint = {**(row.checkpoint or {}), "step": "files_validated", "files": validated}
             row.stage = "awaiting_s2"
             row.status = "uploaded"
             row.worker_token = None

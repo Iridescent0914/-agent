@@ -11,6 +11,7 @@ export function QuestionImportHelp() {
     </Button>
     <Drawer title="批量导入操作说明与常见问题" open={open} onClose={() => setOpen(false)} width={720}>
       <Typography.Title level={5}>操作说明</Typography.Title>
+      <Typography.Paragraph>三种上传场景均可使用“自动全流程”：填写口令和本批总估算费用阈值后点击一次，系统完成中间处理。同文件资料同时提取题答；分文件资料先提取题目并去重，再识别答案文件。自动关联后只为仍缺答案的题生成参考答案。最后在“统一确认入库”集中核对相似题、答案及标签，也可认领待关联资料答案或选择已有答案版本；遇到技术故障或额度不足可继续原流程，已完成结果保留。</Typography.Paragraph>
       <ol style={{ paddingLeft: 22, lineHeight: 1.8 }}>
         <li>选择“只有题目”“题答同文件”或“题答分文件”，上传 PDF 或 DOCX。分文件时分别选择题目文件和答案文件。</li>
         <li>填写页面上方的模型任务操作口令和单批估算费用停机阈值，再点击“开始题目识别”。系统按页段识别、整批去重，并在有答案资料时提取和关联答案。出现“继续”或“重试”按钮时，按页面提示操作。</li>
@@ -42,7 +43,7 @@ export function QuestionImportHelp() {
         },
         {
           key: 'answers', label: '有资料答案的文件，还能为无答案题生成答案吗？',
-          children: <Typography.Paragraph>可以。题答同文件和题答分文件在资料答案提取、关联完成后，也能为仍无答案的题目生成参考答案。请先核对尚未关联的资料答案，避免重复生成；生成结果仍须教师核对。</Typography.Paragraph>,
+          children: <Typography.Paragraph>可以。自动全流程会先提取并关联资料答案，再为仍无答案的题生成参考答案；未确定的关联和生成结果在最终工作台统一核对。使用逐步操作时，建议先核对尚未关联的资料答案，避免重复生成。</Typography.Paragraph>,
         },
         {
           key: 'duplicate-upload', label: '上传后没有新任务，而是跳回原任务？',
