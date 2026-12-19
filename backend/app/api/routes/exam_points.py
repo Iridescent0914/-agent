@@ -109,6 +109,16 @@ def resume_relabel_job(job_id: uuid.UUID, request: RelabelBudgetInput,
         db, job_id, request.budget_cny, request.acknowledge_unpriced_calls))
 
 
+@router.post("/relabel-jobs/{job_id}/rerun-changed", status_code=202)
+def rerun_changed_relabel_results(job_id: uuid.UUID, request: RelabelBudgetInput,
+                                  db: Session = Depends(get_db)) -> dict:
+    result = question_relabel.rerun_changed(
+        db, job_id, request.budget_cny, request.acknowledge_unpriced_calls)
+    return {**question_relabel.serialize(result["job"]),
+            "rerun_count": result["rerun_count"],
+            "removed_count": result["removed_count"]}
+
+
 class ExamPointInput(BaseModel):
     knowledge_point_key: str = Field(min_length=1, max_length=160)
     name: str = Field(min_length=1, max_length=255)

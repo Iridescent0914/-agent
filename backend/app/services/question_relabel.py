@@ -236,8 +236,9 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
             "comparison": ("unavailable" if row.suggested_exam_point_id is None else
                            "same" if row.question_id in same_ids else "different"),
             "status": status,
-            "uncertainty": ("题目在任务期间被修改或归档，请重新打标签"
-                            if status == "stale" and row.status != "stale" else row.uncertainty),
+            "uncertainty": (("题目已删除或归档，不会重新识别" if question is None or question.archived_at is not None
+                             else "题目已变化，旧 AI 建议不能采用；可仅重新识别已变化的题目")
+                            if status == "stale" else row.uncertainty),
             "review_revision": question.review_revision if question else None,
         })
     return {"items": items, "total": total, "page": page, "page_size": page_size}
@@ -334,7 +335,7 @@ def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
 
 def confirm_batch(db: Session, job_id: uuid.UUID,
                   items: list[tuple[uuid.UUID, uuid.UUID, int]], actor: str) -> dict:
-    """Apply teacher-reviewed exam points atomically; callers roll back on any error."""
+    """Apply current choices together while skipping questions with obsolete snapshots."""
     question_ids = [question_id for question_id, _, _ in items]
     if len(question_ids) != len(set(question_ids)):
         raise HTTPException(422, "批量审核中有重复题目")
@@ -349,17 +350,36 @@ def confirm_batch(db: Session, job_id: uuid.UUID,
     results = {row.question_id: row for row in db.scalars(select(QuestionRelabelResult).where(
         QuestionRelabelResult.job_id == job_id,
         QuestionRelabelResult.question_id.in_(question_ids)).with_for_update())}
-    for question_id in question_ids:
-        result = results.get(question_id)
-        if result is None or result.status not in {"suggested", "needs_manual"}:
-            raise HTTPException(409, "批量审核包含已确认、过期或尚未生成结果的题目，请刷新工作台")
-    allowed = _allowed_exam_points(db)
-    confirmed = []
+    questions = {question.id: question for question in db.scalars(select(Question).where(
+        Question.id.in_(question_ids)).with_for_update())}
+    current_items = []
+    skipped = []
     for question_id, exam_point_id, revision in items:
+        result = results.get(question_id)
+        if result is None:
+            raise HTTPException(409, "批量审核包含不属于当前任务的题目，请刷新工作台")
+        question = questions.get(question_id)
+        if result.status == "stale" or (result.status in {"suggested", "needs_manual"}
+                and _question_changed(question, {
+                    "revision": result.snapshot_revision,
+                    "fingerprint": result.snapshot_fingerprint,
+                })):
+            skipped.append({"question_id": question_id,
+                            "reason": "question_deleted" if question is None or question.archived_at else "question_changed"})
+            continue
+        if result.status not in {"suggested", "needs_manual"}:
+            raise HTTPException(409, "批量审核包含已确认、过期或尚未生成结果的题目，请刷新工作台")
+        if question.review_revision != revision:
+            raise HTTPException(409, "批量审核包含版本不一致的题目，请刷新工作台")
+        current_items.append((question_id, exam_point_id, revision))
+    allowed = _allowed_exam_points(db) if current_items else {}
+    confirmed = []
+    for question_id, exam_point_id, revision in current_items:
         confirmed.append(confirm_result(
             db, job_id, question_id, exam_point_id,
             revision, actor, allowed=allowed))
-    return {"confirmed_count": len(confirmed), "items": confirmed}
+    return {"confirmed_count": len(confirmed), "skipped_count": len(skipped),
+            "skipped": skipped, "items": confirmed}
 
 
 def resume(db: Session, job_id: uuid.UUID, budget_cny: float | None = None,
@@ -394,6 +414,77 @@ def resume(db: Session, job_id: uuid.UUID, budget_cny: float | None = None,
     job.lease_until = None
     job.worker_token = None
     return job
+
+
+def rerun_changed(db: Session, job_id: uuid.UUID, budget_cny: float | None = None,
+                  acknowledge_unpriced_calls: bool = False) -> dict:
+    """Append fresh snapshots only for changed, still-active questions in a completed job."""
+    db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
+    db.execute(text("SELECT pg_advisory_xact_lock(530054)"))
+    db.execute(text("SELECT pg_advisory_xact_lock(530053)"))
+    job = db.scalar(select(QuestionRelabelJob).where(
+        QuestionRelabelJob.id == job_id).with_for_update())
+    if job is None:
+        raise HTTPException(404, "任务不存在")
+    if job.status != "completed" or job.cursor != job.total_count:
+        raise HTTPException(409, "请先完成当前标签任务，再重新识别已变化的题目")
+    if db.scalar(select(QuestionRelabelJob.id).where(
+            QuestionRelabelJob.status.in_(["queued", "processing"])).limit(1)) is not None:
+        raise HTTPException(409, "已有全题库重新打标签任务在运行")
+    if not configured() or job.model != get_settings().question_import_s2_model:
+        raise HTTPException(409, "原任务所用模型已不可用，请检查配置")
+    if job.unpriced_calls and not acknowledge_unpriced_calls:
+        raise HTTPException(409, "存在无法核算费用的历史请求，请确认风险后再继续")
+    if job.calls >= get_settings().question_relabel_max_calls:
+        raise HTTPException(409, "模型调用次数已达上限，请联系管理员调整次数配置")
+    if budget_cny is not None and budget_cny + 1e-9 < job.budget_cny:
+        raise HTTPException(422, "重新识别时只能保持或提高估算费用预算")
+    new_budget = budget_cny if budget_cny is not None else job.budget_cny
+    if job.estimated_cny + MIN_CALL_RESERVE_CNY > new_budget + 1e-9:
+        raise HTTPException(409, "估算费用预算不足，请提高本任务预算后重试")
+    allowed = {point_id: {**point,
+                          "core_literacy": formal_question_literacy(point["main_kp_code"])}
+               for point_id, point in _allowed_exam_points(db).items()}
+    if allowed != job.catalog:
+        raise HTTPException(409, "知识点—考点目录已变化，请重新创建全题库标签任务")
+
+    rows = db.scalars(select(QuestionRelabelResult).where(
+        QuestionRelabelResult.job_id == job_id,
+        QuestionRelabelResult.status.in_(["suggested", "needs_manual", "stale"])
+    ).order_by(QuestionRelabelResult.question_id).with_for_update()).all()
+    questions = {question.id: question for question in db.scalars(select(Question).where(
+        Question.id.in_([row.question_id for row in rows])).with_for_update())}
+    snapshots = []
+    removed_count = 0
+    for row in rows:
+        question = questions.get(row.question_id)
+        if question is None or question.archived_at is not None:
+            removed_count += 1
+            continue
+        if row.status != "stale" and not _question_changed(question, {
+                "revision": row.snapshot_revision, "fingerprint": row.snapshot_fingerprint}):
+            continue
+        entry = _snapshot(question)
+        snapshots.append(entry)
+        row.snapshot_revision = entry["revision"]
+        row.snapshot_fingerprint = entry["fingerprint"]
+        row.status = "pending"
+        row.suggested_exam_point_id = None
+        row.suggested_question_type = None
+        row.suggested_difficulty = None
+        row.uncertainty = None
+    if not snapshots:
+        raise HTTPException(409, "没有仍在题库中且已变化的待审核题；已删除的题不会重新识别")
+    job.questions = [*job.questions, *snapshots]
+    job.total_count += len(snapshots)
+    job.budget_cny = new_budget
+    job.status = "queued"
+    job.completed_at = None
+    job.error_message = None
+    job.failure_code = None
+    job.lease_until = None
+    job.worker_token = None
+    return {"job": job, "rerun_count": len(snapshots), "removed_count": removed_count}
 
 
 def _next_group(items: list[dict], cursor: int) -> tuple[list[dict], int]:

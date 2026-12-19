@@ -287,14 +287,16 @@ export function KnowledgeExamTreePage() {
     if (!items.length) return
     Modal.confirm({
       title: `确认应用 ${items.length} 道题的考点标签？`,
-      content: '系统会按工作台中逐题确定的考点整批写入。未确定考点的题保留原标签；任一题版本或目录变化时整批回滚。题型、难度、必做标记和入池状态不变。',
+      content: '只会写入已选定考点且题目仍有效的题，包括选择保留当前标签的题。提交期间已变化或删除的题会跳过，其他题照常确认；考点目录变化等其他校验错误仍会整批回滚。题型、难度、必做标记和入池状态不变。',
       okText: '整批确认并应用', cancelText: '返回核对',
       onOk: async () => {
         setBulkConfirming(true)
         try {
-          const response = await apiPost<{ confirmed_count: number }>(
+          const response = await apiPost<{ confirmed_count: number; skipped_count: number }>(
             `/exam-points/relabel-jobs/${jobId}/confirm-batch`, { items })
-          messageApi.success(`已批量确认 ${response.confirmed_count} 道题`)
+          if (response.skipped_count) messageApi.warning(
+            `已确认 ${response.confirmed_count} 道；${response.skipped_count} 道已变化或删除，已跳过。可仅重新识别其中仍在题库的题目。`)
+          else messageApi.success(`已批量确认 ${response.confirmed_count} 道题`)
           setBulkReview(null)
           setResultRefresh(value => value + 1)
           await loadRelabel()
@@ -309,10 +311,11 @@ export function KnowledgeExamTreePage() {
     })
   }
 
-  const requestRelabel = (resume = false) => {
+  const requestRelabel = (mode: 'new' | 'resume' | 'changed' = 'new') => {
     const job = relabel?.job
     const maxBudget = relabel?.max_budget_cny ?? 1000
-    const initialBudget = resume && job
+    const continuing = mode !== 'new'
+    const initialBudget = continuing && job
       ? (job.estimated_cny + 0.1 > job.budget_cny + 1e-9
         ? Math.min(maxBudget, Math.max(job.budget_cny + 1, Math.ceil((job.estimated_cny + 1) * 100) / 100))
         : job.budget_cny)
@@ -320,45 +323,55 @@ export function KnowledgeExamTreePage() {
     let selectedBudget: number | null = initialBudget
     let acknowledgedUnpricedCalls = false
     Modal.confirm({
-      title: resume ? '继续全题库标签任务？' : '对整个题库重新打标签？',
+      title: mode === 'changed' ? '只重新识别已变化的题目？'
+        : mode === 'resume' ? '继续全题库标签任务？' : '对整个题库重新打标签？',
       content: <Space direction="vertical" style={{ width: '100%' }}>
-        <Typography.Text>{resume
-          ? '任务从尚未完成的分组继续。请设置本任务新的累计估算费用预算；中断时的在途分组可能重复产生费用。'
-          : '系统会使用此刻的知识点—考点树，为题库中全部未归档题目生成考点建议。AI 不会直接改题；请在结果列表逐题确认考点及派生标签。AI 无法确定考点时保留原标签，老师可以手动选择。题型、难度、是否必做和入池状态保持不变。'}</Typography.Text>
+        <Typography.Text>{mode === 'changed'
+          ? '只对本任务中已变化、仍在题库且尚未确认的题目再次调用 AI；已删除或归档的题不会重跑，其他题的建议和教师确认保持不变。新建议仍须教师审核，不会自动改题。'
+          : mode === 'resume'
+            ? '任务从尚未完成的分组继续。请设置本任务新的累计估算费用预算；中断时的在途分组可能重复产生费用。'
+            : '系统会使用此刻的知识点—考点树，为题库中全部未归档题目生成考点建议。AI 不会直接改题；请在结果列表逐题确认考点及派生标签。AI 无法确定考点时保留原标签，老师可以手动选择。题型、难度、是否必做和入池状态保持不变。'}</Typography.Text>
         <label>本任务累计估算费用预算（元）<br />
           <InputNumber aria-label="全题库标签任务估算费用预算" min={0.1} max={maxBudget} precision={2} step={1}
             defaultValue={initialBudget} onChange={value => { selectedBudget = value }} style={{ width: 180 }} />
         </label>
         <Typography.Text type="secondary">按模型返回的 token 用量和配置单价估算，仅供参考；实际费用以模型服务商账单为准。此预算不是实际扣费上限，中断重试等情况可能使实际费用高于预算。</Typography.Text>
-        {resume && job && <Typography.Text type="secondary">当前估算预算 ¥{job.budget_cny.toFixed(2)}，已记录估算费用 ¥{job.estimated_cny.toFixed(3)}。</Typography.Text>}
-        {resume && job && job.unpriced_calls > 0 && <Checkbox onChange={event => { acknowledgedUnpricedCalls = event.target.checked }}>
+        {continuing && job && <Typography.Text type="secondary">当前估算预算 ¥{job.budget_cny.toFixed(2)}，已记录估算费用 ¥{job.estimated_cny.toFixed(3)}。</Typography.Text>}
+        {continuing && job && job.unpriced_calls > 0 && <Checkbox onChange={event => { acknowledgedUnpricedCalls = event.target.checked }}>
           我已了解有 {job.unpriced_calls} 次请求费用无法核算，实际费用可能更高，仍要继续
         </Checkbox>}
       </Space>,
-      okText: resume ? '继续任务' : '开始重新打标签',
+      okText: mode === 'changed' ? '只重新识别已变化题' : mode === 'resume' ? '继续任务' : '开始重新打标签',
       cancelText: '取消',
       onOk: async () => {
         if (selectedBudget === null || !Number.isFinite(selectedBudget) || selectedBudget < 0.1 || selectedBudget > maxBudget) {
           messageApi.error('请输入有效的估算费用预算')
           throw new Error('估算费用预算无效')
         }
-        if (resume && job && selectedBudget + 1e-9 < job.budget_cny) {
+        if (continuing && job && selectedBudget + 1e-9 < job.budget_cny) {
           messageApi.error('继续任务时只能保持或提高估算费用预算')
           throw new Error('估算费用预算不能降低')
         }
-        if (resume && job && selectedBudget + 1e-9 < job.estimated_cny + 0.1) {
+        if (continuing && job && selectedBudget + 1e-9 < job.estimated_cny + 0.1) {
           messageApi.error('估算费用预算不足，请提高金额后继续')
           throw new Error('估算费用预算不足')
         }
-        if (resume && job && job.unpriced_calls > 0 && !acknowledgedUnpricedCalls) {
+        if (continuing && job && job.unpriced_calls > 0 && !acknowledgedUnpricedCalls) {
           messageApi.error('请先确认无法核算的历史请求费用')
           throw new Error('尚未确认历史请求费用风险')
         }
         setStartingRelabel(true)
         try {
-          if (resume && job) await apiPost(`/exam-points/relabel-jobs/${job.id}/resume`, {
+          if (mode === 'resume' && job) await apiPost(`/exam-points/relabel-jobs/${job.id}/resume`, {
             budget_cny: selectedBudget, acknowledge_unpriced_calls: acknowledgedUnpricedCalls,
           })
+          else if (mode === 'changed' && job) {
+            const response = await apiPost<{ rerun_count: number; removed_count: number }>(
+              `/exam-points/relabel-jobs/${job.id}/rerun-changed`, {
+                budget_cny: selectedBudget, acknowledge_unpriced_calls: acknowledgedUnpricedCalls,
+              })
+            messageApi.success(`已排队重新识别 ${response.rerun_count} 道已变化题目${response.removed_count ? `；${response.removed_count} 道已删除或归档，不会重跑` : ''}`)
+          }
           else await apiPost('/exam-points/relabel-jobs', { budget_cny: selectedBudget })
           setResults(null)
           setBulkReview(null)
@@ -475,14 +488,14 @@ export function KnowledgeExamTreePage() {
       <Button type="primary" loading={startingRelabel} disabled={!relabel?.configured || relabel?.job?.status === 'queued' || relabel?.job?.status === 'processing'}
         onClick={() => requestRelabel()}>全部重新打标签</Button>
       {relabel?.job?.can_resume &&
-        <Button disabled={!relabel.configured} onClick={() => requestRelabel(true)}>继续上次任务</Button>}
+        <Button disabled={!relabel.configured} onClick={() => requestRelabel('resume')}>继续上次任务</Button>}
     </Space>}>
       {!relabel?.configured && <Alert type="warning" showIcon message="标签模型尚未配置" description="请先配置批量导入使用的 Flash 模型。" />}
       {relabel?.job ? <Space direction="vertical" className="full-width">
         <Typography.Text>状态：{{ queued: '排队中', processing: '处理中', completed: '已完成', failed: '失败', paused: '已暂停' }[relabel.job.status]} · 模型：{relabel.job.model}</Typography.Text>
         <Progress percent={Math.round(relabel.job.processed_count / relabel.job.total_count * 100)}
           status={relabel.job.status === 'failed' ? 'exception' : relabel.job.status === 'completed' ? 'success' : 'active'} />
-        <Typography.Text type="secondary">已处理 {relabel.job.processed_count}/{relabel.job.total_count} 道；建议变更 {relabel.job.updated_count}，建议不变 {relabel.job.unchanged_count}，AI 未确定考点 {relabel.job.uncertain_count}，过期或超限 {relabel.job.skipped_count}，教师已确认 {relabel.job.confirmed_count}。模型调用 {relabel.job.calls} 次，已记录估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / 估算预算 ¥{relabel.job.budget_cny.toFixed(2)}（仅供参考，实际费用以服务商账单为准）。</Typography.Text>
+        <Typography.Text type="secondary">累计处理 {relabel.job.processed_count}/{relabel.job.total_count} 题次；建议变更 {relabel.job.updated_count}，建议不变 {relabel.job.unchanged_count}，AI 未确定考点 {relabel.job.uncertain_count}，过期或超限 {relabel.job.skipped_count}，教师已确认 {relabel.job.confirmed_count}。模型调用 {relabel.job.calls} 次，已记录估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / 估算预算 ¥{relabel.job.budget_cny.toFixed(2)}（仅供参考，实际费用以服务商账单为准）。</Typography.Text>
         {relabel.job.unpriced_calls > 0 && <Alert type="warning" showIcon message={`${relabel.job.unpriced_calls} 次历史请求费用无法核算`} description="任务中断或模型未返回用量时可能发生；估算金额未包含这些请求，实际费用请以服务商账单为准。" />}
         {relabel.job.error_message && <Alert type="error" showIcon message={relabel.job.error_message} />}
       </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成考点建议。年级、章节、知识点和核心素养由考点派生，老师确认后才写入题库。</Typography.Text>}
@@ -490,6 +503,8 @@ export function KnowledgeExamTreePage() {
     {relabel?.job && <Card title="逐题标签结果" extra={<Space wrap>
       <Button type="primary" loading={bulkLoading} disabled={!tree || ['queued', 'processing'].includes(relabel.job.status)}
         onClick={() => void openBulkReview()}>批量审核工作台</Button>
+      <Button loading={startingRelabel} disabled={!relabel.configured || relabel.job.status !== 'completed'}
+        onClick={() => requestRelabel('changed')}>仅重新识别已变化题</Button>
       <Button type="primary" icon={resultsExpanded ? <UpOutlined /> : <DownOutlined />}
         onClick={() => setResultsExpanded(value => !value)}>{resultsExpanded ? '收起' : '展开'}</Button>
       {resultsExpanded && <>
@@ -508,7 +523,7 @@ export function KnowledgeExamTreePage() {
     </Space>}>
       {resultsExpanded && <>
       <Typography.Paragraph type="secondary">对比当前题库标签与本次 AI 建议的考点及派生标签；AI 未给出建议时显示“无法比较”，不进入相同或不同筛选。人工确认会更新当前标签，但不会改变 AI 建议的筛选归类。AI 不确定时保留原标签，老师可手动选择；题型、难度、是否必做和入池状态保持不变。</Typography.Paragraph>
-      <Typography.Paragraph type="secondary">批量审核工作台按当前筛选条件分页载入待审题，每页最多 100 道。逐题核对 AI 建议或手动指定考点后，统一提交本页已确定的标签；未确定的题保留原标签。</Typography.Paragraph>
+      <Typography.Paragraph type="secondary">批量审核工作台按当前筛选条件分页载入待审题，每页最多 100 道。按钮只选择拟采用标签；也可在下拉框中手动指定考点。点击“整批确认”后才写入已选定的题；期间被修改或删除的题会自动跳过，其他题照常确认。仍在题库中的已变化题可单独重新识别。</Typography.Paragraph>
       <Table<RelabelResult> rowKey="question_id" loading={resultsLoading} dataSource={results?.items || []}
         pagination={{ current: resultPage, pageSize: 20, total: results?.total || 0,
           showSizeChanger: false, onChange: setResultPage }} scroll={{ x: 900 }}
@@ -530,7 +545,7 @@ export function KnowledgeExamTreePage() {
           { title: '处理情况', key: 'status', width: 170, render: (_, row) => row.status === 'confirmed'
             ? <Tag color="green">老师已确认</Tag> : row.status === 'pending'
               ? <Tag>等待 AI</Tag> : row.status === 'stale'
-                ? <Tag color="orange">题目已变化</Tag> : row.status === 'needs_manual'
+                ? <Tag color="orange">题目已变化或删除</Tag> : row.status === 'needs_manual'
                   ? <Tag color="red">AI 未确定，可人工选择</Tag> : <Tag color="blue">待老师确认</Tag> },
           { title: '操作', key: 'action', width: 130, render: (_, row) => <Button size="small"
             disabled={!tree || ['queued', 'processing'].includes(relabel.job?.status || '') || !['suggested', 'needs_manual'].includes(row.status)}
@@ -558,7 +573,7 @@ export function KnowledgeExamTreePage() {
       </Space>}>
       {bulkReview && <Space direction="vertical" size="middle" style={{ width: '100%', maxHeight: '68vh', overflowY: 'auto' }}>
         <Alert type="info" showIcon message={`当前筛选下待审 ${bulkReview.total} 题；第 ${bulkPage} 页载入 ${bulkReview.items.length} 题，已确定 ${bulkReadyCount} 题`}
-          description="AI 建议已预填为拟采用考点，请逐题核对。手动选择时依次选年级、章、节、知识点和考点；AI 没有建议的题须选定考点。清空考点可暂不处理，切换页面会清除当前页未提交的选择。" />
+          description="AI 建议已预填，请逐题核对。要用自己指定的标签，请在下方依次选择年级、章、节、知识点和考点；选择“保留题库当前标签”也需要整批确认。选择“本次跳过”则不提交该题，原标签不变。切换页面会清除未提交的选择。" />
         <Space>
           <Button disabled={bulkPage <= 1 || bulkLoading || bulkConfirming} loading={bulkLoading}
             onClick={() => void openBulkReview(bulkPage - 1)}>上一页</Button>
@@ -570,7 +585,7 @@ export function KnowledgeExamTreePage() {
           title={<Space wrap>第 {index + 1} 题 · {row.original_qid}
             {row.grading_readiness === 'machine_ready' ? <Tag color="green">自动组卷池</Tag> : <Tag color="orange">待入库验证</Tag>}
             {row.comparison === 'same' ? <Tag color="green">相同</Tag> : row.comparison === 'different' ? <Tag color="orange">不同</Tag> : <Tag>无法比较</Tag>}
-            {row.status === 'stale' && <Tag color="red">题目已变化</Tag>}</Space>}
+            {row.status === 'stale' && <Tag color="red">题目已变化或删除</Tag>}</Space>}
           extra={<Link to={`/questions/${row.question_id}`} target="_blank">查看完整题目和题图</Link>}>
           <RichQuestionText text={row.question_text} assets={row.assets} />
           {row.options !== null && row.options !== undefined && <QuestionOptions options={row.options} assets={row.assets} />}
@@ -587,13 +602,13 @@ export function KnowledgeExamTreePage() {
           <Space wrap style={{ marginTop: 8 }}>
             {row.suggested_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
               onClick={() => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: selectionForPoint(tree, row.suggested_exam_point_id) } } : current)}>采用 AI 建议</Button>}
+                choices: { ...current.choices, [row.question_id]: selectionForPoint(tree, row.suggested_exam_point_id) } } : current)}>选择 AI 建议</Button>}
             {row.current_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
               onClick={() => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: selectionForPoint(tree, row.current_exam_point_id) } } : current)}>沿用当前标签</Button>}
+                choices: { ...current.choices, [row.question_id]: selectionForPoint(tree, row.current_exam_point_id) } } : current)}>保留题库当前标签</Button>}
             <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
               onClick={() => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: {} } } : current)}>暂不处理</Button>
+                choices: { ...current.choices, [row.question_id]: {} } } : current)}>本次跳过（不提交）</Button>
           </Space>
         </Card>)}
       </Space>}
@@ -613,15 +628,15 @@ export function KnowledgeExamTreePage() {
         <Typography.Text strong>AI 建议</Typography.Text>
         <RelabelLabelDetails labels={reviewing.suggested_labels} emptyText="未生成建议标签" />
         {reviewing.uncertainty && <Alert type="warning" showIcon message={reviewing.uncertainty} />}
-        <Typography.Paragraph>请先<Link to={`/questions/${reviewing.question_id}`} target="_blank">查看完整题目和题图</Link>，再确认考点。</Typography.Paragraph>
+        <Typography.Paragraph>请先<Link to={`/questions/${reviewing.question_id}`} target="_blank">查看完整题目和题图</Link>。下方按钮只选择拟采用标签；要用自己指定的标签，请在下拉框中手动选择。点击“确认并应用标签”后才会保存。</Typography.Paragraph>
         <Typography.Text strong>拟采用标签</Typography.Text>
         <ExamPointCascadeSelect tree={tree} value={chosenSelection} onChange={setChosenSelection}
           disabled={confirming} label={reviewing.original_qid} />
         <Space wrap>
           {reviewing.suggested_exam_point_id && <Button size="small" disabled={confirming}
-            onClick={() => setChosenSelection(selectionForPoint(tree, reviewing.suggested_exam_point_id))}>采用 AI 建议</Button>}
+            onClick={() => setChosenSelection(selectionForPoint(tree, reviewing.suggested_exam_point_id))}>选择 AI 建议</Button>}
           {reviewing.current_exam_point_id && <Button size="small" disabled={confirming}
-            onClick={() => setChosenSelection(selectionForPoint(tree, reviewing.current_exam_point_id))}>沿用当前标签</Button>}
+            onClick={() => setChosenSelection(selectionForPoint(tree, reviewing.current_exam_point_id))}>保留题库当前标签</Button>}
         </Space>
         <Typography.Text type="secondary">确认后只更新考点及其派生的年级、章节、知识点、核心素养；题型、难度、是否必做、答案和入池状态保持不变。</Typography.Text>
       </Space>}
