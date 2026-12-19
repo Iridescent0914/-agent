@@ -320,6 +320,8 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert client.get(review_url, params={"readiness": "invalid"}).status_code == 422
     assert client.get(review_url, params={"suggestion": "invalid"}).status_code == 422
     assert client.get(review_url, params={"comparison": "invalid"}).status_code == 422
+    assert client.get(review_url, params={"status": "invalid"}).status_code == 422
+    assert client.get(review_url, params={"status": "needs_manual"}).json()["total"] == 0
     assert client.post(review_url + f"/{scope['question_id']}/confirm", json={
         "exam_point_id": point_id, "question_type": "choice",
         "expected_review_revision": before["review_revision"],
@@ -371,6 +373,8 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     skipped = client.get(f"/api/v1/exam-points/relabel-jobs/{second.id}").json()
     assert skipped["status"] == "completed"
     assert skipped["skipped_count"] == 1
+    assert skipped["stale_count"] == 1
+    assert skipped["over_limit_count"] == 0
     stale_url = f"/api/v1/exam-points/relabel-jobs/{second.id}/results"
     assert client.get(stale_url, params={"suggestion": "with_suggestion"}).json()["items"][0]["status"] == "stale"
     assert client.post(stale_url + f"/{scope['question_id']}/confirm", json={
@@ -408,6 +412,12 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert no_suggestion.status_code == 200 and no_suggestion.json()["total"] == 1
     assert no_suggestion.json()["items"][0]["status"] == "needs_manual"
     assert no_suggestion.json()["items"][0]["suggested_exam_point_id"] is None
+    assert client.get(uncertain_url, params={"status": "needs_manual"}).json()["total"] == 1
+    assert client.get(uncertain_url, params={
+        "status": "needs_manual", "suggestion": "without_suggestion"}).json()["total"] == 1
+    uncertain_summary = client.get(f"/api/v1/exam-points/relabel-jobs/{third_id}").json()
+    assert (uncertain_summary["unreadable_image_count"],
+            uncertain_summary["model_uncertain_count"]) == (0, 1)
     assert no_suggestion.json()["items"][0]["suggested_labels"] is None
     assert no_suggestion.json()["items"][0]["current_labels"]["exam_point"] == point.json()["name"]
     assert no_suggestion.json()["items"][0]["comparison"] == "unavailable"
@@ -475,6 +485,90 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert client.post(edited_url + f"/{scope['question_id']}/confirm", json={
         "exam_point_id": point_id, "expected_review_revision": edited["items"][0]["review_revision"],
     }).status_code == 409
+
+
+def test_relabel_oversized_images_are_counted_separately_without_model_call(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    monkeypatch.setattr(question_relabel, "SessionLocal", scope["factory"])
+    client = login(scope)
+    started = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert started.status_code == 202, started.text
+    job_id = UUID(started.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        entry = next(entry for entry in job.questions
+                     if UUID(entry["item_id"]) == scope["question_id"])
+        job.questions = [{**entry, "asset_ids": [f"image-{index}" for index in range(13)]}]
+        job.total_count = 1
+        db.commit()
+
+    class UnexpectedProvider:
+        def suggest(self, group, allowed, images):
+            raise AssertionError("Oversized input must not call the model")
+
+    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", UnexpectedProvider)
+    assert question_relabel.process_one() is True
+    summary = client.get(f"/api/v1/exam-points/relabel-jobs/{job_id}").json()
+    assert (summary["stale_count"], summary["over_limit_count"], summary["skipped_count"]) == (0, 1, 1)
+    assert (summary["unreadable_image_count"], summary["model_uncertain_count"]) == (0, 0)
+    assert summary["calls"] == 0
+    results = client.get(f"/api/v1/exam-points/relabel-jobs/{job_id}/results",
+                         params={"suggestion": "without_suggestion"}).json()
+    assert results["items"][0]["status"] == "needs_manual"
+    assert "13 张" in results["items"][0]["uncertainty"]
+    assert "12 张" in results["items"][0]["uncertainty"]
+
+
+def test_relabel_unreadable_images_have_separate_count(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    monkeypatch.setattr(question_relabel, "SessionLocal", scope["factory"])
+    client = login(scope)
+    started = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert started.status_code == 202, started.text
+    job_id = UUID(started.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        job.questions = [entry for entry in job.questions
+                         if UUID(entry["item_id"]) == scope["question_id"]]
+        job.total_count = 1
+        db.commit()
+
+    def unreadable_images(group):
+        item_id = group[0]["item_id"]
+        return {item_id: []}, {item_id}
+
+    class FakeProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            return ([{"item_id": group[0]["item_id"],
+                      "main_exam_point_id": str(scope["default_id"]),
+                      "uncertainty": None}], {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "_images", unreadable_images)
+    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", FakeProvider)
+    assert question_relabel.process_one() is True
+    summary = client.get(f"/api/v1/exam-points/relabel-jobs/{job_id}").json()
+    assert (summary["uncertain_count"], summary["unreadable_image_count"],
+            summary["model_uncertain_count"]) == (1, 1, 0)
+    results_url = f"/api/v1/exam-points/relabel-jobs/{job_id}/results"
+    assert client.get(results_url, params={"status": "needs_manual"}).json()["total"] == 1
+    assert client.get(results_url, params={
+        "status": "needs_manual", "suggestion": "with_suggestion"}).json()["total"] == 1
+    assert client.get(results_url, params={
+        "status": "needs_manual", "suggestion": "without_suggestion"}).json()["total"] == 0
+    with scope["factory"]() as db:
+        item = db.get(QuestionRelabelResult, (job_id, scope["question_id"]))
+        assert item.status == "needs_manual"
+        assert item.uncertainty == "题图不可读取，请人工核对"
 
 
 def test_whole_bank_relabel_batch_confirmation_is_atomic(scope, monkeypatch):

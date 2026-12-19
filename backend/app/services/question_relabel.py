@@ -35,6 +35,7 @@ MIN_CALL_RESERVE_CNY = 0.10
 MAX_TEACHER_BUDGET_CNY = 1000.0
 RELABEL_HEARTBEAT_SECONDS = 30.0
 RELABEL_MAX_MODEL_THREADS = BoundedSemaphore(6)
+LEGACY_OVER_LIMIT_REASON = "题目内容或图片超出模型上限，请人工选择考点"
 
 
 def _fingerprint(question: Question) -> str:
@@ -67,6 +68,11 @@ def serialize(job: QuestionRelabelJob) -> dict:
             "confirmed_count": job.confirmed_count,
             "updated_count": job.updated_count, "unchanged_count": job.unchanged_count,
             "uncertain_count": job.uncertain_count, "skipped_count": job.skipped_count,
+            "stale_count": max(0, job.skipped_count - job.over_limit_count),
+            "over_limit_count": job.over_limit_count,
+            "unreadable_image_count": job.unreadable_image_count,
+            "model_uncertain_count": max(0, job.uncertain_count - job.over_limit_count
+                                         - job.unreadable_image_count),
             "calls": job.calls, "unpriced_calls": job.unpriced_calls,
             "budget_cny": job.budget_cny,
             "estimated_cny": job.estimated_cny, "error_message": job.error_message,
@@ -150,13 +156,18 @@ def _same_label_question_ids(job_id: uuid.UUID):
 
 
 def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: str,
-                 comparison: str, reviewable: bool = False, page: int, page_size: int) -> dict:
+                 comparison: str, status: str, reviewable: bool = False,
+                 page: int, page_size: int) -> dict:
     job = db.get(QuestionRelabelJob, job_id)
     if job is None:
         raise HTTPException(404, "标签任务不存在")
     conditions = [QuestionRelabelResult.job_id == job_id]
     if reviewable:
         conditions.append(QuestionRelabelResult.status.in_(("suggested", "needs_manual")))
+    if status == "needs_manual":
+        conditions.append(QuestionRelabelResult.status == "needs_manual")
+    elif status != "all":
+        raise HTTPException(422, "无效的处理情况筛选条件")
     if suggestion == "with_suggestion":
         conditions.append(QuestionRelabelResult.suggested_exam_point_id.is_not(None))
     elif suggestion == "without_suggestion":
@@ -183,6 +194,8 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
                       .offset((page - 1) * page_size).limit(page_size)).all()
     same_ids = set(db.scalars(same_ids_query.where(
         QuestionRelabelResult.question_id.in_([row.question_id for row in rows])))) if rows else set()
+    old_over_limit_entries = ({entry["item_id"]: entry for entry in job.questions}
+                              if any(row.uncertainty == LEGACY_OVER_LIMIT_REASON for row in rows) else {})
     items = []
     for row in rows:
         question = db.get(Question, row.question_id)
@@ -238,7 +251,10 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
             "status": status,
             "uncertainty": (("题目已删除或归档，不会重新识别" if question is None or question.archived_at is not None
                              else "题目已变化，旧 AI 建议不能采用；可仅重新识别已变化的题目")
-                            if status == "stale" else row.uncertainty),
+                            if status == "stale" else
+                            _over_limit_reason(old_over_limit_entries[str(row.question_id)])
+                            if row.uncertainty == LEGACY_OVER_LIMIT_REASON
+                            and str(row.question_id) in old_over_limit_entries else row.uncertainty),
             "review_revision": question.review_revision if question else None,
         })
     return {"items": items, "total": total, "page": page, "page_size": page_size}
@@ -487,6 +503,16 @@ def rerun_changed(db: Session, job_id: uuid.UUID, budget_cny: float | None = Non
     return {"job": job, "rerun_count": len(snapshots), "removed_count": removed_count}
 
 
+def _over_limit_reason(entry: dict) -> str:
+    image_count = len(entry["asset_ids"])
+    if image_count > MAX_IMAGES_PER_GROUP:
+        return (f"这道题有 {image_count} 张题图，超过单题 {MAX_IMAGES_PER_GROUP} 张的上限；"
+                "系统未对这道题调用 AI。请核对并整理题图，再仅重新识别已变化题；也可人工选择考点")
+    character_count = len(json.dumps(entry, ensure_ascii=False))
+    return (f"这道题的内容长度为 {character_count} 字符，超过单题 {MAX_GROUP_CHARACTERS} 字符的上限；"
+            "系统未对这道题调用 AI。请整理题目，再仅重新识别已变化题；也可人工选择考点")
+
+
 def _next_group(items: list[dict], cursor: int) -> tuple[list[dict], int]:
     group: list[dict] = []
     size = image_count = 0
@@ -545,6 +571,8 @@ def _record_suggestions(db: Session, job: QuestionRelabelJob, group: list[dict],
             result.uncertainty = ("题图不可读取，请人工核对" if item_id in missing_images
                                   else suggestion.get("uncertainty") or "模型无法确定考点")
             job.uncertain_count += 1
+            if item_id in missing_images:
+                job.unreadable_image_count += 1
             continue
         frozen = job.catalog[point_id]
         result.status = "suggested"
@@ -769,9 +797,10 @@ def process_one() -> bool:
                 if result is not None:
                     result.status = "stale" if changed else "needs_manual"
                     result.uncertainty = ("题目在任务期间被修改或归档，请重新打标签" if changed
-                                          else "题目内容或图片超出模型上限，请人工选择考点")
+                                          else _over_limit_reason(entry))
                 if not changed:
                     job.uncertain_count += 1
+                    job.over_limit_count += 1
                 job.skipped_count += 1
                 job.processed_count += 1
                 job.cursor += 1

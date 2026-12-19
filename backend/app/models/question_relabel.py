@@ -31,6 +31,8 @@ class QuestionRelabelJob(Base):
     unchanged_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     uncertain_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    over_limit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unreadable_image_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     confirmed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     unpriced_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

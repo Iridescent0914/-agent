@@ -1,9 +1,10 @@
 import { DeleteOutlined, DownOutlined, EditOutlined, PlusOutlined, SearchOutlined, UpOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Checkbox, Input, InputNumber, Modal, Progress, Select, Space, Table, Tag, Tree, Typography, message } from 'antd'
+import { Alert, Button, Card, Checkbox, Input, InputNumber, Modal, Progress, Select, Space, Statistic, Table, Tag, Tree, Typography, message } from 'antd'
 import type { DataNode } from 'antd/es/tree'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { apiDelete, apiGet, apiPost, apiPut } from '../api/client'
+import { KnowledgeExamTreeHelp } from '../components/KnowledgeExamTreeHelp'
 import { QuestionOptions } from '../components/QuestionOptions'
 import { RichQuestionText } from '../components/RichQuestionText'
 import type { AssetInfo } from '../types'
@@ -33,6 +34,10 @@ interface RelabelJob {
   unchanged_count: number
   uncertain_count: number
   skipped_count: number
+  stale_count: number
+  over_limit_count: number
+  unreadable_image_count: number
+  model_uncertain_count: number
   calls: number
   unpriced_calls: number
   budget_cny: number
@@ -172,7 +177,7 @@ export function KnowledgeExamTreePage() {
   const [relabel, setRelabel] = useState<RelabelState | null>(null)
   const [startingRelabel, setStartingRelabel] = useState(false)
   const [resultsExpanded, setResultsExpanded] = useState(false)
-  const [resultSuggestion, setResultSuggestion] = useState('all')
+  const [resultStatus, setResultStatus] = useState('all')
   const [resultReadiness, setResultReadiness] = useState('all')
   const [resultComparison, setResultComparison] = useState('all')
   const [resultPage, setResultPage] = useState(1)
@@ -223,7 +228,8 @@ export function KnowledgeExamTreePage() {
     const controller = new AbortController()
     setResultsLoading(true)
     const query = new URLSearchParams({
-      suggestion: resultSuggestion, readiness: resultReadiness, comparison: resultComparison,
+      readiness: resultReadiness, comparison: resultComparison,
+      status: resultStatus,
       page: String(resultPage), page_size: '20',
     })
     apiGet<RelabelResultPage>(`/exam-points/relabel-jobs/${jobId}/results?${query}`, controller.signal)
@@ -231,7 +237,8 @@ export function KnowledgeExamTreePage() {
       .catch((reason: Error) => { if (reason.name !== 'AbortError') messageApi.error(reason.message) })
       .finally(() => setResultsLoading(false))
     return () => controller.abort()
-  }, [jobId, jobProgress, resultsExpanded, resultSuggestion, resultReadiness, resultComparison, resultPage, resultRefresh])
+  }, [jobId, jobProgress, resultsExpanded, resultStatus,
+    resultReadiness, resultComparison, resultPage, resultRefresh])
 
   const confirmResult = async () => {
     if (!relabel?.job || !reviewing || !chosenSelection.examPointId || reviewing.review_revision === null) return
@@ -258,7 +265,8 @@ export function KnowledgeExamTreePage() {
     setBulkLoading(true)
     try {
       const query = new URLSearchParams({
-        suggestion: resultSuggestion, readiness: resultReadiness, comparison: resultComparison,
+        readiness: resultReadiness, comparison: resultComparison,
+        status: resultStatus,
         reviewable: 'true', page: String(pageNumber), page_size: '100',
       })
       const page = await apiGet<RelabelResultPage>(`/exam-points/relabel-jobs/${jobId}/results?${query}`)
@@ -482,7 +490,7 @@ export function KnowledgeExamTreePage() {
 
   return <Space direction="vertical" size="large" className="page-stack">
     {contextHolder}
-    <div><Typography.Title level={2}>知识点-考点树</Typography.Title>
+    <div><Space align="center" wrap><Typography.Title level={2} style={{ marginBottom: 0 }}>知识点-考点树</Typography.Title><KnowledgeExamTreeHelp /></Space>
       <Typography.Paragraph type="secondary">按年级、章、节、知识点查看考点。改名会同步更新关联题目的考点名称；删除前需先调整关联题目。</Typography.Paragraph></div>
     <Card title="全题库 AI 重新打标签" extra={<Space>
       <Button type="primary" loading={startingRelabel} disabled={!relabel?.configured || relabel?.job?.status === 'queued' || relabel?.job?.status === 'processing'}
@@ -495,7 +503,22 @@ export function KnowledgeExamTreePage() {
         <Typography.Text>状态：{{ queued: '排队中', processing: '处理中', completed: '已完成', failed: '失败', paused: '已暂停' }[relabel.job.status]} · 模型：{relabel.job.model}</Typography.Text>
         <Progress percent={Math.round(relabel.job.processed_count / relabel.job.total_count * 100)}
           status={relabel.job.status === 'failed' ? 'exception' : relabel.job.status === 'completed' ? 'success' : 'active'} />
-        <Typography.Text type="secondary">累计处理 {relabel.job.processed_count}/{relabel.job.total_count} 题次；建议变更 {relabel.job.updated_count}，建议不变 {relabel.job.unchanged_count}，AI 未确定考点 {relabel.job.uncertain_count}，过期或超限 {relabel.job.skipped_count}，教师已确认 {relabel.job.confirmed_count}。模型调用 {relabel.job.calls} 次，已记录估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / 估算预算 ¥{relabel.job.budget_cny.toFixed(2)}（仅供参考，实际费用以服务商账单为准）。</Typography.Text>
+        <Typography.Text type="secondary">累计处理 {relabel.job.processed_count}/{relabel.job.total_count} 题次。同一道题重新识别会再次计数。</Typography.Text>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, width: '100%' }}>
+          <Card size="small"><Statistic title="AI 已生成建议" value={relabel.job.updated_count + relabel.job.unchanged_count} suffix="题次" />
+            <Typography.Text type="secondary">与原标签不同 {relabel.job.updated_count}；相同 {relabel.job.unchanged_count}。建议不会自动改题。</Typography.Text></Card>
+          <Card size="small"><Statistic title="处理时需人工核对" value={relabel.job.uncertain_count} suffix="题次" />
+            <Space direction="vertical" size={0}>
+              <Typography.Text type="secondary">单题图片数或内容长度超限 {relabel.job.over_limit_count}</Typography.Text>
+              <Typography.Text type="secondary">题图无法读取 {relabel.job.unreadable_image_count}</Typography.Text>
+              <Typography.Text type="secondary">AI 无法确定考点 {relabel.job.model_uncertain_count}</Typography.Text>
+            </Space></Card>
+          <Card size="small"><Statistic title="处理时已过期" value={relabel.job.stale_count} suffix="题次" />
+            <Typography.Text type="secondary">题目在识别期间被修改或删除，旧结果不能确认。</Typography.Text></Card>
+          <Card size="small"><Statistic title="老师已确认" value={relabel.job.confirmed_count} suffix="道题" />
+            <Typography.Text type="secondary">确认后才会将选定的考点标签写入题库。</Typography.Text></Card>
+        </div>
+        <Typography.Text type="secondary">模型调用 {relabel.job.calls} 次；已记录估算费用 ¥{relabel.job.estimated_cny.toFixed(3)}，本任务估算预算 ¥{relabel.job.budget_cny.toFixed(2)}。实际费用以服务商账单为准。</Typography.Text>
         {relabel.job.unpriced_calls > 0 && <Alert type="warning" showIcon message={`${relabel.job.unpriced_calls} 次历史请求费用无法核算`} description="任务中断或模型未返回用量时可能发生；估算金额未包含这些请求，实际费用请以服务商账单为准。" />}
         {relabel.job.error_message && <Alert type="error" showIcon message={relabel.job.error_message} />}
       </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成考点建议。年级、章节、知识点和核心素养由考点派生，老师确认后才写入题库。</Typography.Text>}
@@ -508,9 +531,10 @@ export function KnowledgeExamTreePage() {
       <Button type="primary" icon={resultsExpanded ? <UpOutlined /> : <DownOutlined />}
         onClick={() => setResultsExpanded(value => !value)}>{resultsExpanded ? '收起' : '展开'}</Button>
       {resultsExpanded && <>
-      <Select value={resultSuggestion} style={{ width: 180 }} onChange={value => { setResultSuggestion(value); setResultPage(1) }}
-        options={[{ value: 'all', label: '全部 AI 结果' }, { value: 'with_suggestion', label: 'AI 生成了建议标签' },
-          { value: 'without_suggestion', label: 'AI 未生成建议标签' }]} />
+      <Select aria-label="处理情况筛选" value={resultStatus} style={{ width: 170 }}
+        onChange={value => { setResultStatus(value); setResultPage(1) }}
+        options={[{ value: 'all', label: '全部处理情况' },
+          { value: 'needs_manual', label: '待人工核对' }]} />
       <Select value={resultReadiness} style={{ width: 150 }} onChange={value => { setResultReadiness(value); setResultPage(1) }}
         options={[{ value: 'all', label: '全部题目状态' }, { value: 'machine_ready', label: '自动组卷池' },
           { value: 'raw_answer_only', label: '待入库验证' }]} />
@@ -522,7 +546,7 @@ export function KnowledgeExamTreePage() {
       </>}
     </Space>}>
       {resultsExpanded && <>
-      <Typography.Paragraph type="secondary">对比当前题库标签与本次 AI 建议的考点及派生标签；AI 未给出建议时显示“无法比较”，不进入相同或不同筛选。人工确认会更新当前标签，但不会改变 AI 建议的筛选归类。AI 不确定时保留原标签，老师可手动选择；题型、难度、是否必做和入池状态保持不变。</Typography.Paragraph>
+      <Typography.Paragraph type="secondary">对比当前题库标签与本次 AI 建议的考点及派生标签；AI 未给出建议时显示“无法比较”，不进入相同或不同筛选。“待人工核对”包含没有 AI 建议的题，也包含因题图未读全而需要核对的候选建议。AI 不确定时保留原标签，老师可手动选择；题型、难度、是否必做和入池状态保持不变。</Typography.Paragraph>
       <Typography.Paragraph type="secondary">批量审核工作台按当前筛选条件分页载入待审题，每页最多 100 道。按钮只选择拟采用标签；也可在下拉框中手动指定考点。点击“整批确认”后才写入已选定的题；期间被修改或删除的题会自动跳过，其他题照常确认。仍在题库中的已变化题可单独重新识别。</Typography.Paragraph>
       <Table<RelabelResult> rowKey="question_id" loading={resultsLoading} dataSource={results?.items || []}
         pagination={{ current: resultPage, pageSize: 20, total: results?.total || 0,
@@ -546,7 +570,7 @@ export function KnowledgeExamTreePage() {
             ? <Tag color="green">老师已确认</Tag> : row.status === 'pending'
               ? <Tag>等待 AI</Tag> : row.status === 'stale'
                 ? <Tag color="orange">题目已变化或删除</Tag> : row.status === 'needs_manual'
-                  ? <Tag color="red">AI 未确定，可人工选择</Tag> : <Tag color="blue">待老师确认</Tag> },
+                  ? <Tag color="red">需人工选择考点</Tag> : <Tag color="blue">待老师确认</Tag> },
           { title: '操作', key: 'action', width: 130, render: (_, row) => <Button size="small"
             disabled={!tree || ['queued', 'processing'].includes(relabel.job?.status || '') || !['suggested', 'needs_manual'].includes(row.status)}
             onClick={() => {

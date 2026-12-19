@@ -57,12 +57,14 @@ def get_relabel_job(job_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
 def get_relabel_results(job_id: uuid.UUID, suggestion: str = Query("all"),
                         readiness: str = Query("all"),
                         comparison: str = Query("all"),
+                        status: str = Query("all"),
                         reviewable: bool = Query(False),
                         page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                         db: Session = Depends(get_db)) -> dict:
     return question_relabel.list_results(
         db, job_id, suggestion=suggestion, readiness=readiness,
-        comparison=comparison, reviewable=reviewable, page=page, page_size=page_size)
+        comparison=comparison, status=status, reviewable=reviewable,
+        page=page, page_size=page_size)
 
 
 class RelabelConfirmInput(BaseModel):
