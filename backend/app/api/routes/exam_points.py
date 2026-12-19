@@ -35,6 +35,7 @@ class RelabelBudgetInput(BaseModel):
     budget_cny: float | None = Field(default=None, ge=0.1,
                                      le=question_relabel.MAX_TEACHER_BUDGET_CNY,
                                      allow_inf_nan=False)
+    acknowledge_unpriced_calls: bool = False
 
 
 @router.post("/relabel-jobs", status_code=202)
@@ -104,7 +105,8 @@ def confirm_relabel_result(job_id: uuid.UUID, question_id: uuid.UUID,
 @router.post("/relabel-jobs/{job_id}/resume", status_code=202)
 def resume_relabel_job(job_id: uuid.UUID, request: RelabelBudgetInput,
                        db: Session = Depends(get_db)) -> dict:
-    return question_relabel.serialize(question_relabel.resume(db, job_id, request.budget_cny))
+    return question_relabel.serialize(question_relabel.resume(
+        db, job_id, request.budget_cny, request.acknowledge_unpriced_calls))
 
 
 class ExamPointInput(BaseModel):

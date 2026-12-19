@@ -1,5 +1,5 @@
 import { DeleteOutlined, DownOutlined, EditOutlined, PlusOutlined, SearchOutlined, UpOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Input, InputNumber, Modal, Progress, Select, Space, Table, Tag, Tree, Typography, message } from 'antd'
+import { Alert, Button, Card, Checkbox, Input, InputNumber, Modal, Progress, Select, Space, Table, Tag, Tree, Typography, message } from 'antd'
 import type { DataNode } from 'antd/es/tree'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -34,6 +34,7 @@ interface RelabelJob {
   uncertain_count: number
   skipped_count: number
   calls: number
+  unpriced_calls: number
   budget_cny: number
   estimated_cny: number
   error_message: string | null
@@ -317,6 +318,7 @@ export function KnowledgeExamTreePage() {
         : job.budget_cny)
       : relabel?.default_budget_cny ?? 20
     let selectedBudget: number | null = initialBudget
+    let acknowledgedUnpricedCalls = false
     Modal.confirm({
       title: resume ? '继续全题库标签任务？' : '对整个题库重新打标签？',
       content: <Space direction="vertical" style={{ width: '100%' }}>
@@ -329,6 +331,9 @@ export function KnowledgeExamTreePage() {
         </label>
         <Typography.Text type="secondary">按模型返回的 token 用量和配置单价估算，仅供参考；实际费用以模型服务商账单为准。此预算不是实际扣费上限，中断重试等情况可能使实际费用高于预算。</Typography.Text>
         {resume && job && <Typography.Text type="secondary">当前估算预算 ¥{job.budget_cny.toFixed(2)}，已记录估算费用 ¥{job.estimated_cny.toFixed(3)}。</Typography.Text>}
+        {resume && job && job.unpriced_calls > 0 && <Checkbox onChange={event => { acknowledgedUnpricedCalls = event.target.checked }}>
+          我已了解有 {job.unpriced_calls} 次请求费用无法核算，实际费用可能更高，仍要继续
+        </Checkbox>}
       </Space>,
       okText: resume ? '继续任务' : '开始重新打标签',
       cancelText: '取消',
@@ -345,9 +350,15 @@ export function KnowledgeExamTreePage() {
           messageApi.error('估算费用预算不足，请提高金额后继续')
           throw new Error('估算费用预算不足')
         }
+        if (resume && job && job.unpriced_calls > 0 && !acknowledgedUnpricedCalls) {
+          messageApi.error('请先确认无法核算的历史请求费用')
+          throw new Error('尚未确认历史请求费用风险')
+        }
         setStartingRelabel(true)
         try {
-          if (resume && job) await apiPost(`/exam-points/relabel-jobs/${job.id}/resume`, { budget_cny: selectedBudget })
+          if (resume && job) await apiPost(`/exam-points/relabel-jobs/${job.id}/resume`, {
+            budget_cny: selectedBudget, acknowledge_unpriced_calls: acknowledgedUnpricedCalls,
+          })
           else await apiPost('/exam-points/relabel-jobs', { budget_cny: selectedBudget })
           setResults(null)
           setBulkReview(null)
@@ -472,6 +483,7 @@ export function KnowledgeExamTreePage() {
         <Progress percent={Math.round(relabel.job.processed_count / relabel.job.total_count * 100)}
           status={relabel.job.status === 'failed' ? 'exception' : relabel.job.status === 'completed' ? 'success' : 'active'} />
         <Typography.Text type="secondary">已处理 {relabel.job.processed_count}/{relabel.job.total_count} 道；建议变更 {relabel.job.updated_count}，建议不变 {relabel.job.unchanged_count}，AI 未确定考点 {relabel.job.uncertain_count}，过期或超限 {relabel.job.skipped_count}，教师已确认 {relabel.job.confirmed_count}。模型调用 {relabel.job.calls} 次，已记录估算费用 ¥{relabel.job.estimated_cny.toFixed(3)} / 估算预算 ¥{relabel.job.budget_cny.toFixed(2)}（仅供参考，实际费用以服务商账单为准）。</Typography.Text>
+        {relabel.job.unpriced_calls > 0 && <Alert type="warning" showIcon message={`${relabel.job.unpriced_calls} 次历史请求费用无法核算`} description="任务中断或模型未返回用量时可能发生；估算金额未包含这些请求，实际费用请以服务商账单为准。" />}
         {relabel.job.error_message && <Alert type="error" showIcon message={relabel.job.error_message} />}
       </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成考点建议。年级、章节、知识点和核心素养由考点派生，老师确认后才写入题库。</Typography.Text>}
     </Card>

@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.models import ExamPoint, KnowledgePoint, Question, QuestionRelabelJob, QuestionRelabelResult
+from app.models import (ExamPoint, KnowledgePoint, Question, QuestionRelabelAttempt,
+                        QuestionRelabelJob, QuestionRelabelResult)
 from app.services.assets import question_asset_png, resolve_assets
 from app.services.knowledge_catalog import formal_question_literacy
 from app.services.question_import import ImportProblem
@@ -30,6 +31,7 @@ from app.services.question_relabel_provider import QwenExamPointProvider, valida
 logger = logging.getLogger(__name__)
 MIN_CALL_RESERVE_CNY = 0.10
 MAX_TEACHER_BUDGET_CNY = 1000.0
+RELABEL_HEARTBEAT_SECONDS = 30.0
 
 
 def _fingerprint(question: Question) -> str:
@@ -54,6 +56,7 @@ def configured() -> bool:
 def serialize(job: QuestionRelabelJob) -> dict:
     return {"id": job.id, "status": job.status, "model": job.model,
             "can_resume": (job.status in {"failed", "paused"} and configured()
+                           and job.failure_code != "usage_unavailable"
                            and job.model == get_settings().question_import_s2_model
                            and job.calls < get_settings().question_relabel_max_calls
                            and job.estimated_cny + MIN_CALL_RESERVE_CNY <= MAX_TEACHER_BUDGET_CNY + 1e-9),
@@ -61,7 +64,8 @@ def serialize(job: QuestionRelabelJob) -> dict:
             "confirmed_count": job.confirmed_count,
             "updated_count": job.updated_count, "unchanged_count": job.unchanged_count,
             "uncertain_count": job.uncertain_count, "skipped_count": job.skipped_count,
-            "calls": job.calls, "budget_cny": job.budget_cny,
+            "calls": job.calls, "unpriced_calls": job.unpriced_calls,
+            "budget_cny": job.budget_cny,
             "estimated_cny": job.estimated_cny, "error_message": job.error_message,
             "requested_by": job.requested_by, "created_at": job.created_at,
             "completed_at": job.completed_at}
@@ -355,7 +359,8 @@ def confirm_batch(db: Session, job_id: uuid.UUID,
     return {"confirmed_count": len(confirmed), "items": confirmed}
 
 
-def resume(db: Session, job_id: uuid.UUID, budget_cny: float | None = None) -> QuestionRelabelJob:
+def resume(db: Session, job_id: uuid.UUID, budget_cny: float | None = None,
+           acknowledge_unpriced_calls: bool = False) -> QuestionRelabelJob:
     db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
     job = db.scalar(select(QuestionRelabelJob).where(
         QuestionRelabelJob.id == job_id).with_for_update())
@@ -363,6 +368,10 @@ def resume(db: Session, job_id: uuid.UUID, budget_cny: float | None = None) -> Q
         raise HTTPException(404, "任务不存在")
     if job.status not in {"failed", "paused"}:
         raise HTTPException(409, "只能继续失败或暂停的任务")
+    if job.failure_code == "usage_unavailable":
+        raise HTTPException(409, "模型未返回可核算的 token 用量；请检查模型接口后重新创建任务")
+    if job.unpriced_calls and not acknowledge_unpriced_calls:
+        raise HTTPException(409, "存在无法核算费用的历史请求，请确认风险后再继续")
     if not configured() or job.model != get_settings().question_import_s2_model:
         raise HTTPException(409, "原任务所用模型已不可用，请检查配置")
     if budget_cny is not None and budget_cny + 1e-9 < job.budget_cny:
@@ -378,6 +387,7 @@ def resume(db: Session, job_id: uuid.UUID, budget_cny: float | None = None) -> Q
     job.budget_cny = resume_budget
     job.status = "queued"
     job.error_message = None
+    job.failure_code = None
     job.lease_until = None
     job.worker_token = None
     return job
@@ -484,16 +494,56 @@ def _parallel_group_count(job: QuestionRelabelJob) -> int:
                       settings.question_relabel_max_calls - job.calls, budget_room))
 
 
+def _extend_lease(job_id: uuid.UUID, worker_token: uuid.UUID) -> bool:
+    with SessionLocal() as db:
+        job = db.scalar(select(QuestionRelabelJob).where(
+            QuestionRelabelJob.id == job_id).with_for_update())
+        if job is None or job.status != "processing" or job.worker_token != worker_token:
+            return False
+        job.lease_until = datetime.now(timezone.utc) + timedelta(
+            seconds=get_settings().question_import_s2_timeout_seconds + 120)
+        db.commit()
+        return True
+
+
+def _settle_attempt(db: Session, job: QuestionRelabelJob,
+                    attempt_id: uuid.UUID, outcome: dict) -> None:
+    attempt = db.get(QuestionRelabelAttempt, attempt_id)
+    if attempt is None or attempt.status not in {"in_flight", "unknown"}:
+        return
+    was_unknown = attempt.status == "unknown"
+    cost = outcome["cost"] if outcome["error"] is None else outcome["failed_call_cost"]
+    if not outcome["requested"]:
+        job.calls -= 1
+        if was_unknown:
+            job.unpriced_calls -= 1
+        attempt.status = "not_sent"
+    elif cost is not None:
+        job.estimated_cny = round(job.estimated_cny + cost, 6)
+        if was_unknown:
+            job.unpriced_calls -= 1
+        attempt.status = "accounted"
+        attempt.estimated_cny = cost
+    elif not was_unknown:
+        job.unpriced_calls += 1
+        attempt.status = "unknown"
+    attempt.finished_at = datetime.now(timezone.utc)
+
+
 def _run_group(group: list[dict], allowed: dict) -> dict:
     """Run one independent model request without sharing a DB session or provider."""
     provider = None
+    requested = False
+    usage_unavailable = False
     try:
         provider = QwenExamPointProvider()
         images, missing = _images(group)
+        requested = True
         suggestions, meta = provider.suggest(group, allowed, images)
         suggestions = validate_exam_suggestions({"suggestions": suggestions}, group, allowed)
         cost = meta.get("estimated_cny")
         if cost is None:
+            usage_unavailable = True
             raise ValueError("模型未返回可核算的费用，任务已停止")
     except (ImportProblem, ValueError) as exc:
         error = str(exc)
@@ -507,7 +557,8 @@ def _run_group(group: list[dict], allowed: dict) -> dict:
     raw = provider.last_response if provider is not None else None
     usage = raw.get("usage") if isinstance(raw, dict) else None
     return {"suggestions": suggestions, "missing": missing, "cost": cost,
-            "error": error, "had_response": raw is not None,
+            "error": error, "requested": requested,
+            "usage_unavailable": usage_unavailable or raw is not None and _text_cost(usage or {}) is None,
             "failed_call_cost": _text_cost(usage or {}) if error and usage else None}
 
 
@@ -519,6 +570,12 @@ def process_one() -> bool:
             QuestionRelabelJob.lease_until < datetime.now(timezone.utc),
         ).with_for_update(skip_locked=True).limit(1))
         if stale is not None:
+            for attempt in db.scalars(select(QuestionRelabelAttempt).where(
+                    QuestionRelabelAttempt.job_id == stale.id,
+                    QuestionRelabelAttempt.worker_token == stale.worker_token,
+                    QuestionRelabelAttempt.status == "in_flight").with_for_update()):
+                attempt.status = "unknown"
+                stale.unpriced_calls += 1
             stale.status = "failed"
             stale.error_message = "任务中断，请点击继续；最多三个在途分组可能重复产生模型费用"
             stale.lease_until = None
@@ -584,6 +641,14 @@ def process_one() -> bool:
         start_cursor = job.cursor
         allowed = job.catalog
         worker_token = uuid.uuid4()
+        attempt_ids = []
+        for _group, _end in planned:
+            attempt_id = uuid.uuid4()
+            db.add(QuestionRelabelAttempt(
+                id=attempt_id, job_id=job_id, worker_token=worker_token,
+                status="in_flight"))
+            attempt_ids.append(attempt_id)
+        job.calls += len(attempt_ids)
         job.status = "processing"
         job.worker_token = worker_token
         job.lease_until = datetime.now(timezone.utc) + timedelta(
@@ -592,7 +657,25 @@ def process_one() -> bool:
 
     with ThreadPoolExecutor(max_workers=len(planned)) as pool:
         futures = [pool.submit(_run_group, group, allowed) for group, _ in planned]
+        while not all(future.done() for future in futures):
+            wait(futures, timeout=RELABEL_HEARTBEAT_SECONDS)
+            if not all(future.done() for future in futures):
+                try:
+                    _extend_lease(job_id, worker_token)
+                except Exception:
+                    logger.exception("question relabel lease extension failed for job %s", job_id)
         outcomes = [future.result() for future in futures]
+
+    # Record known usage even if this run lost its lease. A late result must not
+    # change question labels or the current run's status.
+    with SessionLocal() as db:
+        job = db.scalar(select(QuestionRelabelJob).where(
+            QuestionRelabelJob.id == job_id).with_for_update())
+        if job is None:
+            return True
+        for attempt_id, outcome in zip(attempt_ids, outcomes):
+            _settle_attempt(db, job, attempt_id, outcome)
+        db.commit()
 
     with SessionLocal() as db:
         job = db.scalar(select(QuestionRelabelJob).where(
@@ -605,19 +688,15 @@ def process_one() -> bool:
             for (group, _), outcome in zip(planned, outcomes):
                 if outcome["error"]:
                     first_error = first_error or outcome["error"]
-                    if outcome["had_response"]:
-                        job.calls += 1
-                        if outcome["failed_call_cost"] is not None:
-                            job.estimated_cny = round(job.estimated_cny + outcome["failed_call_cost"], 6)
                     continue
                 _record_suggestions(db, job, group, outcome["suggestions"], outcome["missing"])
-                job.calls += 1
-                job.estimated_cny = round(job.estimated_cny + outcome["cost"], 6)
             db.flush()
             _advance_completed_groups(db, job)
             if first_error:
                 job.status = "failed"
                 job.error_message = first_error
+                job.failure_code = ("usage_unavailable" if any(
+                    outcome["usage_unavailable"] for outcome in outcomes) else None)
             elif job.cursor == job.total_count:
                 job.status = "completed"
                 job.completed_at = datetime.now(timezone.utc)

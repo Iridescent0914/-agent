@@ -33,13 +33,29 @@ class QuestionRelabelJob(Base):
     skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     confirmed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unpriced_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     budget_cny: Mapped[float] = mapped_column(Float, nullable=False)
     estimated_cny: Mapped[float] = mapped_column(Float, nullable=False, default=0)
     error_message: Mapped[str | None] = mapped_column(Text)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     worker_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    failure_code: Mapped[str | None] = mapped_column(String(40))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class QuestionRelabelAttempt(Base):
+    __tablename__ = "question_relabel_attempts"
+    __table_args__ = (Index("ix_question_relabel_attempts_job_status", "job_id", "status"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("question_relabel_jobs.id", ondelete="CASCADE"), nullable=False)
+    worker_token: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="in_flight")
+    estimated_cny: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class QuestionRelabelResult(Base):
