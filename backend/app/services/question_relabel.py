@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, wait
 from datetime import datetime, timedelta, timezone
+from threading import BoundedSemaphore, Thread
 
 from fastapi import HTTPException
 from sqlalchemy import String, and_, cast, func, or_, select, text
@@ -32,6 +34,7 @@ logger = logging.getLogger(__name__)
 MIN_CALL_RESERVE_CNY = 0.10
 MAX_TEACHER_BUDGET_CNY = 1000.0
 RELABEL_HEARTBEAT_SECONDS = 30.0
+RELABEL_MAX_MODEL_THREADS = BoundedSemaphore(6)
 
 
 def _fingerprint(question: Question) -> str:
@@ -494,14 +497,19 @@ def _parallel_group_count(job: QuestionRelabelJob) -> int:
                       settings.question_relabel_max_calls - job.calls, budget_room))
 
 
+def _lease_duration() -> timedelta:
+    settings = get_settings()
+    return timedelta(seconds=max(settings.question_import_s2_timeout_seconds,
+                                 settings.question_relabel_round_timeout_seconds) + 120)
+
+
 def _extend_lease(job_id: uuid.UUID, worker_token: uuid.UUID) -> bool:
     with SessionLocal() as db:
         job = db.scalar(select(QuestionRelabelJob).where(
             QuestionRelabelJob.id == job_id).with_for_update())
         if job is None or job.status != "processing" or job.worker_token != worker_token:
             return False
-        job.lease_until = datetime.now(timezone.utc) + timedelta(
-            seconds=get_settings().question_import_s2_timeout_seconds + 120)
+        job.lease_until = datetime.now(timezone.utc) + _lease_duration()
         db.commit()
         return True
 
@@ -528,6 +536,54 @@ def _settle_attempt(db: Session, job: QuestionRelabelJob,
         job.unpriced_calls += 1
         attempt.status = "unknown"
     attempt.finished_at = datetime.now(timezone.utc)
+
+
+def _future_outcome(future: Future) -> dict:
+    try:
+        return future.result()
+    except BaseException:
+        logger.exception("question relabel model thread failed unexpectedly")
+        return {"suggestions": [], "missing": set(), "cost": None,
+                "error": "标签任务处理失败，请检查服务端日志", "requested": True,
+                "usage_unavailable": False, "failed_call_cost": None}
+
+
+def _settle_late_attempt(job_id: uuid.UUID, attempt_id: uuid.UUID, future: Future) -> None:
+    outcome = _future_outcome(future)
+    try:
+        with SessionLocal() as db:
+            job = db.scalar(select(QuestionRelabelJob).where(
+                QuestionRelabelJob.id == job_id).with_for_update())
+            if job is not None:
+                _settle_attempt(db, job, attempt_id, outcome)
+                db.commit()
+    except Exception:
+        logger.exception("question relabel late usage settlement failed for job %s", job_id)
+
+
+def _start_model_group(group: list[dict], allowed: dict) -> Future:
+    future: Future = Future()
+
+    def run() -> None:
+        try:
+            outcome = _run_group(group, allowed)
+        except BaseException as exc:
+            RELABEL_MAX_MODEL_THREADS.release()
+            future.set_exception(exc)
+        else:
+            RELABEL_MAX_MODEL_THREADS.release()
+            future.set_result(outcome)
+
+    # A timed-out HTTP call cannot hold the worker loop or server shutdown open.
+    try:
+        Thread(target=run, name="question-relabel-model", daemon=True).start()
+    except RuntimeError:
+        RELABEL_MAX_MODEL_THREADS.release()
+        logger.exception("question relabel model thread could not start")
+        future.set_result({"suggestions": [], "missing": set(), "cost": None,
+                           "error": "模型调用线程无法启动，请检查服务端日志", "requested": False,
+                           "usage_unavailable": False, "failed_call_cost": None})
+    return future
 
 
 def _run_group(group: list[dict], allowed: dict) -> dict:
@@ -637,6 +693,20 @@ def process_one() -> bool:
                 break
             planned.append((group, end))
             cursor = end
+        if not planned:
+            # _advance_completed_groups normally consumes this case.
+            db.commit()
+            return True
+        acquired_slots = 0
+        for _ in planned:
+            if not RELABEL_MAX_MODEL_THREADS.acquire(blocking=False):
+                for _ in range(acquired_slots):
+                    RELABEL_MAX_MODEL_THREADS.release()
+                job.status = "failed"
+                job.error_message = "先前超时的模型请求仍未结束，请稍后继续；持续出现请联系管理员"
+                db.commit()
+                return True
+            acquired_slots += 1
         job_id = job.id
         start_cursor = job.cursor
         allowed = job.catalog
@@ -651,20 +721,37 @@ def process_one() -> bool:
         job.calls += len(attempt_ids)
         job.status = "processing"
         job.worker_token = worker_token
-        job.lease_until = datetime.now(timezone.utc) + timedelta(
-            seconds=get_settings().question_import_s2_timeout_seconds + 120)
-        db.commit()
+        job.lease_until = datetime.now(timezone.utc) + _lease_duration()
+        try:
+            db.commit()
+        except Exception:
+            for _ in range(acquired_slots):
+                RELABEL_MAX_MODEL_THREADS.release()
+            raise
 
-    with ThreadPoolExecutor(max_workers=len(planned)) as pool:
-        futures = [pool.submit(_run_group, group, allowed) for group, _ in planned]
-        while not all(future.done() for future in futures):
-            wait(futures, timeout=RELABEL_HEARTBEAT_SECONDS)
-            if not all(future.done() for future in futures):
-                try:
-                    _extend_lease(job_id, worker_token)
-                except Exception:
-                    logger.exception("question relabel lease extension failed for job %s", job_id)
-        outcomes = [future.result() for future in futures]
+    futures = [_start_model_group(group, allowed) for group, _ in planned]
+    deadline = time.monotonic() + get_settings().question_relabel_round_timeout_seconds
+    while not all(future.done() for future in futures):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        wait(futures, timeout=min(RELABEL_HEARTBEAT_SECONDS, remaining))
+        if not all(future.done() for future in futures) and time.monotonic() < deadline:
+            try:
+                _extend_lease(job_id, worker_token)
+            except Exception:
+                logger.exception("question relabel lease extension failed for job %s", job_id)
+    timed_out = not all(future.done() for future in futures)
+    outcomes = [_future_outcome(future) if future.done() else {
+        "suggestions": [], "missing": set(), "cost": None,
+        "error": "单轮模型请求超时，请确认费用风险后继续任务", "requested": True,
+        "usage_unavailable": False, "failed_call_cost": None,
+    } for future in futures]
+    if timed_out:
+        for attempt_id, future in zip(attempt_ids, futures):
+            if not future.done():
+                future.add_done_callback(lambda completed, attempt_id=attempt_id:
+                                         _settle_late_attempt(job_id, attempt_id, completed))
 
     # Record known usage even if this run lost its lease. A late result must not
     # change question labels or the current run's status.
@@ -694,9 +781,13 @@ def process_one() -> bool:
             _advance_completed_groups(db, job)
             if first_error:
                 job.status = "failed"
-                job.error_message = first_error
                 job.failure_code = ("usage_unavailable" if any(
                     outcome["usage_unavailable"] for outcome in outcomes) else None)
+                job.error_message = (
+                    "模型未返回可核算的 token 用量；请检查接口后重新创建任务"
+                    if job.failure_code == "usage_unavailable" else
+                    "单轮模型请求超时；未返回的请求费用暂无法核算，请确认风险后继续"
+                    if timed_out else first_error)
             elif job.cursor == job.total_count:
                 job.status = "completed"
                 job.completed_at = datetime.now(timezone.utc)

@@ -861,6 +861,65 @@ def test_whole_bank_relabel_renews_lease_while_model_is_running(scope, monkeypat
             release_model.set()
 
 
+def test_whole_bank_relabel_round_timeout_returns_and_settles_late_usage(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    monkeypatch.setattr(settings, "question_relabel_round_timeout_seconds", 0.2)
+    monkeypatch.setattr(question_relabel, "RELABEL_HEARTBEAT_SECONDS", 0.03)
+    monkeypatch.setattr(question_relabel, "SessionLocal", scope["factory"])
+    client = login(scope)
+    started = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert started.status_code == 202, started.text
+    job_id = UUID(started.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        job.questions = [next(entry for entry in job.questions
+                              if UUID(entry["item_id"]) == scope["question_id"])]
+        job.total_count = 1
+        db.commit()
+
+    model_started, release_model, late_settled = Event(), Event(), Event()
+    original_settle = question_relabel._settle_late_attempt
+
+    def observed_settle(job_id, attempt_id, future):
+        original_settle(job_id, attempt_id, future)
+        late_settled.set()
+
+    class BlockingProvider:
+        last_response = None
+
+        def suggest(self, group, allowed, images):
+            model_started.set()
+            assert release_model.wait(timeout=15)
+            return ([{"item_id": group[0]["item_id"],
+                     "main_exam_point_id": str(scope["default_id"]), "uncertainty": None}],
+                    {"estimated_cny": 0.01})
+
+    monkeypatch.setattr(question_relabel, "_settle_late_attempt", observed_settle)
+    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", BlockingProvider)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            future = pool.submit(question_relabel.process_one)
+            assert model_started.wait(timeout=15)
+            assert future.result(timeout=15) is True
+            with scope["factory"]() as db:
+                job = db.get(QuestionRelabelJob, job_id)
+                result = db.get(QuestionRelabelResult, (job_id, scope["question_id"]))
+                assert (job.status, job.worker_token, job.unpriced_calls, job.calls) == (
+                    "failed", None, 1, 1)
+                assert result.status == "pending"
+            release_model.set()
+            assert late_settled.wait(timeout=15)
+            with scope["factory"]() as db:
+                job = db.get(QuestionRelabelJob, job_id)
+                assert (job.unpriced_calls, job.estimated_cny) == (0, 0.01)
+        finally:
+            release_model.set()
+
+
 def test_ordinary_teacher_can_upload_and_remove_unused_question_image(scope, tmp_path, monkeypatch):
     monkeypatch.setattr(get_settings(), "teacher_asset_dir", tmp_path)
     client = login(scope)

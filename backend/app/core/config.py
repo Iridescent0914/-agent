@@ -174,6 +174,7 @@ class Settings(BaseSettings):
     question_relabel_max_calls: int = Field(default=200, ge=1, le=10000)
     question_relabel_default_budget_cny: float = Field(default=20.0, ge=0.1, le=1000, allow_inf_nan=False)
     question_relabel_parallel_groups: int = Field(default=3, ge=1, le=3)
+    question_relabel_round_timeout_seconds: float = Field(default=480.0, ge=1, le=3600)
 
     model_config = SettingsConfigDict(
         env_file=".env",
