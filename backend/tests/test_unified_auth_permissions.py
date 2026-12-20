@@ -152,6 +152,7 @@ TEACHER_WRITES = [
     ("PUT", "/exam-points/{default_id}"),
     ("DELETE", "/exam-points/{default_id}"),
     ("POST", "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/results/{question_id}/confirm"),
+    ("PUT", "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/drafts/{question_id}"),
     ("POST", "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/confirm-batch"),
     ("POST", "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/rerun-changed"),
 ]
@@ -619,6 +620,37 @@ def test_whole_bank_relabel_batch_confirmation_is_atomic(scope, monkeypatch):
 
     monkeypatch.setattr(question_relabel, "QwenExamPointProvider", FakeProvider)
     assert question_relabel.process_one() is True
+    draft_url = f"/api/v1/exam-points/relabel-jobs/{job_id}/drafts"
+    results_url = f"/api/v1/exam-points/relabel-jobs/{job_id}/results"
+    first_draft = client.put(f"{draft_url}/{question_ids[0]}", json={
+        "selection": {"examPointId": point_id}, "decision": "ai",
+        "expected_review_revision": before[0]["review_revision"],
+    })
+    assert first_draft.status_code == 200, first_draft.text
+    partial_draft = client.put(f"{draft_url}/{question_ids[1]}", json={
+        "selection": {"gradeIndex": 0}, "decision": None,
+        "expected_review_revision": before[1]["review_revision"],
+    })
+    assert partial_draft.status_code == 200, partial_draft.text
+    own_rows = client.get(results_url, params={"reviewable": True}).json()["items"]
+    assert {row["question_id"]: row["draft"]["decision"] for row in own_rows} == {
+        str(question_ids[0]): "ai", str(question_ids[1]): None,
+    }
+    paged_rows = [client.get(results_url, params={
+        "reviewable": True, "page": page, "page_size": 1,
+    }).json()["items"][0] for page in (1, 2)]
+    assert {row["question_id"] for row in paged_rows} == {str(question_id) for question_id in question_ids}
+    assert all(row["draft"] is not None for row in paged_rows)
+    other_teacher = login(scope, index=1)
+    other_rows = other_teacher.get(results_url, params={"reviewable": True}).json()["items"]
+    assert all(row["draft"] is None for row in other_rows)
+    deferred = client.put(f"{draft_url}/{question_ids[1]}", json={
+        "selection": {}, "decision": "deferred",
+        "expected_review_revision": before[1]["review_revision"],
+    })
+    assert deferred.status_code == 200, deferred.text
+    assert client.get(results_url, params={"reviewable": True, "draft": "deferred"}).json()["total"] == 1
+    assert other_teacher.get(results_url, params={"reviewable": True, "draft": "deferred"}).json()["total"] == 0
     url = f"/api/v1/exam-points/relabel-jobs/{job_id}/confirm-batch"
     items = [{"question_id": str(question_id), "exam_point_id": point_id,
               "expected_review_revision": current["review_revision"]}
@@ -650,6 +682,7 @@ def test_whole_bank_relabel_batch_confirmation_is_atomic(scope, monkeypatch):
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["confirmed_count"] == 2
     assert client.get(f"/api/v1/exam-points/relabel-jobs/{job_id}").json()["confirmed_count"] == 2
+    assert client.get(results_url, params={"draft": "deferred"}).json()["total"] == 0
     for question_id, current in zip(question_ids, before):
         updated = client.get(f"/api/v1/questions/{question_id}").json()
         assert updated["exam_point_id"] == point_id

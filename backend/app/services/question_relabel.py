@@ -12,13 +12,14 @@ from datetime import datetime, timedelta, timezone
 from threading import BoundedSemaphore, Thread
 
 from fastapi import HTTPException
-from sqlalchemy import String, and_, cast, func, or_, select, text
+from sqlalchemy import String, and_, cast, delete, func, or_, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.models import (ExamPoint, KnowledgePoint, Question, QuestionRelabelAttempt,
-                        QuestionRelabelJob, QuestionRelabelResult)
+                        QuestionRelabelJob, QuestionRelabelResult, QuestionRelabelReviewDraft)
 from app.services.assets import question_asset_png, resolve_assets
 from app.services.knowledge_catalog import formal_question_literacy
 from app.services.question_import import ImportProblem
@@ -157,6 +158,7 @@ def _same_label_question_ids(job_id: uuid.UUID):
 
 def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: str,
                  comparison: str, status: str, reviewable: bool = False,
+                 reviewer_key: str | None = None, draft_filter: str = "all",
                  page: int, page_size: int) -> dict:
     job = db.get(QuestionRelabelJob, job_id)
     if job is None:
@@ -164,6 +166,16 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
     conditions = [QuestionRelabelResult.job_id == job_id]
     if reviewable:
         conditions.append(QuestionRelabelResult.status.in_(("suggested", "needs_manual")))
+    if draft_filter == "deferred":
+        if reviewer_key is None:
+            raise HTTPException(422, "暂缓审核筛选需要登录教师")
+        conditions.append(QuestionRelabelResult.question_id.in_(
+            select(QuestionRelabelReviewDraft.question_id).where(
+                QuestionRelabelReviewDraft.job_id == job_id,
+                QuestionRelabelReviewDraft.reviewer_key == reviewer_key,
+                QuestionRelabelReviewDraft.decision == "deferred")))
+    elif draft_filter != "all":
+        raise HTTPException(422, "无效的审核草稿筛选条件")
     if status == "needs_manual":
         conditions.append(QuestionRelabelResult.status == "needs_manual")
     elif status != "all":
@@ -192,6 +204,12 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
     rows = db.scalars(select(QuestionRelabelResult).where(*conditions)
                       .order_by(QuestionRelabelResult.question_id)
                       .offset((page - 1) * page_size).limit(page_size)).all()
+    drafts = ({row.question_id: row for row in db.scalars(
+        select(QuestionRelabelReviewDraft).where(
+            QuestionRelabelReviewDraft.job_id == job_id,
+            QuestionRelabelReviewDraft.reviewer_key == reviewer_key,
+            QuestionRelabelReviewDraft.question_id.in_([row.question_id for row in rows]))) }
+              if rows and reviewer_key is not None else {})
     same_ids = set(db.scalars(same_ids_query.where(
         QuestionRelabelResult.question_id.in_([row.question_id for row in rows])))) if rows else set()
     old_over_limit_entries = ({entry["item_id"]: entry for entry in job.questions}
@@ -256,8 +274,63 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
                             if row.uncertainty == LEGACY_OVER_LIMIT_REASON
                             and str(row.question_id) in old_over_limit_entries else row.uncertainty),
             "review_revision": question.review_revision if question else None,
+            "draft": ({"selection": drafts[row.question_id].selection,
+                       "decision": drafts[row.question_id].decision,
+                       "review_revision": drafts[row.question_id].review_revision}
+                      if row.question_id in drafts else None),
         })
     return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+def save_review_draft(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
+                      reviewer_key: str, *, selection: dict, decision: str | None,
+                      expected_review_revision: int) -> dict:
+    job = db.get(QuestionRelabelJob, job_id)
+    if job is None:
+        raise HTTPException(404, "标签任务不存在")
+    if job.status in {"queued", "processing"}:
+        raise HTTPException(409, "请等待当前 AI 任务结束后再审核")
+    result = db.get(QuestionRelabelResult, (job_id, question_id))
+    if result is None or result.status not in {"suggested", "needs_manual"}:
+        raise HTTPException(409, "该题不在待审核结果中，请刷新工作台")
+    question = db.get(Question, question_id)
+    if (_question_changed(question, {"revision": result.snapshot_revision,
+                                   "fingerprint": result.snapshot_fingerprint})
+            or question.review_revision != expected_review_revision):
+        raise HTTPException(409, "题目已变化，请刷新工作台或重新打标签")
+    exam_point_id = selection.get("examPointId")
+    if decision in {"ai", "current", "manual"} and not exam_point_id:
+        raise HTTPException(422, "请先选定完整考点")
+    if exam_point_id and exam_point_id not in job.catalog:
+        raise HTTPException(409, "考点目录已变化，请重新打标签")
+    if decision == "deferred" and (selection or exam_point_id):
+        raise HTTPException(422, "暂缓审核不能同时选择考点")
+    if decision == "ai" and str(result.suggested_exam_point_id) != exam_point_id:
+        raise HTTPException(422, "AI 建议考点已变化，请刷新工作台")
+    if decision == "current":
+        current_point_id = question.exam_point_id
+        if current_point_id is None:
+            current_point_id = db.scalar(select(ExamPoint.id).where(
+                ExamPoint.knowledge_point_key == question.main_knowledge_point.code,
+                ExamPoint.is_default.is_(True)))
+        if str(current_point_id) != exam_point_id:
+            raise HTTPException(409, "题库当前考点已变化，请刷新工作台")
+    if decision is None and not selection:
+        db.execute(delete(QuestionRelabelReviewDraft).where(
+            QuestionRelabelReviewDraft.job_id == job_id,
+            QuestionRelabelReviewDraft.reviewer_key == reviewer_key,
+            QuestionRelabelReviewDraft.question_id == question_id))
+        return {"selection": {}, "decision": None, "review_revision": expected_review_revision}
+    values = {"job_id": job_id, "reviewer_key": reviewer_key,
+              "question_id": question_id, "review_revision": expected_review_revision,
+              "selection": selection, "decision": decision}
+    statement = insert(QuestionRelabelReviewDraft).values(**values)
+    db.execute(statement.on_conflict_do_update(
+        index_elements=["job_id", "reviewer_key", "question_id"],
+        set_={"review_revision": expected_review_revision, "selection": selection,
+              "decision": decision, "updated_at": func.now()}))
+    return {"selection": selection, "decision": decision,
+            "review_revision": expected_review_revision}
 
 
 def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
@@ -343,6 +416,9 @@ def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
     result.confirmed_by = actor
     result.confirmed_at = now
     job.confirmed_count += 1
+    db.execute(delete(QuestionRelabelReviewDraft).where(
+        QuestionRelabelReviewDraft.job_id == job_id,
+        QuestionRelabelReviewDraft.question_id == question_id))
     assert question.grading_readiness == readiness
     db.flush()
     return {"question_id": question.id, "exam_point_id": point.id,
@@ -489,6 +565,9 @@ def rerun_changed(db: Session, job_id: uuid.UUID, budget_cny: float | None = Non
         row.suggested_question_type = None
         row.suggested_difficulty = None
         row.uncertainty = None
+        db.execute(delete(QuestionRelabelReviewDraft).where(
+            QuestionRelabelReviewDraft.job_id == job_id,
+            QuestionRelabelReviewDraft.question_id == row.question_id))
     if not snapshots:
         raise HTTPException(409, "没有仍在题库中且已变化的待审核题；已删除的题不会重新识别")
     job.questions = [*job.questions, *snapshots]

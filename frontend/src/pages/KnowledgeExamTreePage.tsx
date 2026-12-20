@@ -68,6 +68,7 @@ interface RelabelResult {
   status: 'pending' | 'suggested' | 'needs_manual' | 'stale' | 'confirmed'
   uncertainty: string | null
   review_revision: number | null
+  draft: { selection: PointSelection; decision: BulkReviewDecision | 'deferred' | null; review_revision: number } | null
 }
 interface RelabelResultPage { items: RelabelResult[]; total: number; page: number; page_size: number }
 interface PointSelection {
@@ -77,7 +78,14 @@ interface PointSelection {
   knowledgeKey?: string
   examPointId?: string
 }
-interface BulkReviewDraft { items: RelabelResult[]; total: number; choices: Record<string, PointSelection> }
+type BulkReviewDecision = 'ai' | 'current' | 'manual'
+type BulkDraftDecision = BulkReviewDecision | 'deferred'
+interface BulkReviewDraft {
+  items: RelabelResult[]
+  total: number
+  choices: Record<string, PointSelection>
+  decisions: Record<string, BulkDraftDecision | undefined>
+}
 
 function selectionForPoint(tree: ExamTree | null, pointId: string | null | undefined): PointSelection {
   if (!tree || !pointId) return {}
@@ -189,7 +197,9 @@ export function KnowledgeExamTreePage() {
   const [resultRefresh, setResultRefresh] = useState(0)
   const [bulkReview, setBulkReview] = useState<BulkReviewDraft | null>(null)
   const [bulkPage, setBulkPage] = useState(1)
+  const [bulkDraftFilter, setBulkDraftFilter] = useState<'all' | 'deferred'>('all')
   const [bulkLoading, setBulkLoading] = useState(false)
+  const [bulkSaving, setBulkSaving] = useState(false)
   const [bulkConfirming, setBulkConfirming] = useState(false)
 
   const reload = useCallback(async () => {
@@ -221,7 +231,7 @@ export function KnowledgeExamTreePage() {
 
   const jobId = relabel?.job?.id
   const jobProgress = relabel?.job?.processed_count
-  useEffect(() => { setBulkReview(null) }, [jobId])
+  useEffect(() => { setBulkReview(null); setBulkPage(1); setBulkDraftFilter('all') }, [jobId])
   useEffect(() => {
     if (!jobId) { setResults(null); return }
     if (!resultsExpanded) return
@@ -260,22 +270,39 @@ export function KnowledgeExamTreePage() {
     }
   }
 
-  const openBulkReview = async (pageNumber = 1) => {
+  const openBulkReview = async (pageNumber = 1, draftFilter: 'all' | 'deferred' = bulkDraftFilter) => {
     if (!jobId) return
     setBulkLoading(true)
     try {
       const query = new URLSearchParams({
-        readiness: resultReadiness, comparison: resultComparison,
-        status: resultStatus,
+        readiness: draftFilter === 'deferred' ? 'all' : resultReadiness,
+        comparison: draftFilter === 'deferred' ? 'all' : resultComparison,
+        status: draftFilter === 'deferred' ? 'all' : resultStatus,
+        draft: draftFilter,
         reviewable: 'true', page: String(pageNumber), page_size: '100',
       })
       const page = await apiGet<RelabelResultPage>(`/exam-points/relabel-jobs/${jobId}/results?${query}`)
+      if (draftFilter === 'deferred' && pageNumber > 1 && !page.items.length) {
+        await openBulkReview(Math.max(1, Math.ceil(page.total / 100)), draftFilter)
+        return
+      }
       setBulkReview({
         items: page.items, total: page.total,
         choices: Object.fromEntries(page.items.map(row => [row.question_id,
-          row.status === 'suggested' ? selectionForPoint(tree, row.suggested_exam_point_id) : {}])),
+          row.draft?.review_revision === row.review_revision
+            ? row.draft.selection.examPointId
+              ? selectionForPoint(tree, row.draft.selection.examPointId)
+              : row.draft.selection
+            : row.status === 'suggested' ? selectionForPoint(tree, row.suggested_exam_point_id) : {}])),
+        decisions: Object.fromEntries(page.items.map(row => [row.question_id,
+          row.draft?.review_revision === row.review_revision &&
+          (!row.draft.selection.examPointId || selectionForPoint(tree, row.draft.selection.examPointId).examPointId)
+            ? row.draft.decision ?? undefined
+            : !row.draft && row.status === 'suggested' && selectionForPoint(tree, row.suggested_exam_point_id).examPointId
+              ? 'ai' : undefined])),
       })
       setBulkPage(pageNumber)
+      setBulkDraftFilter(draftFilter)
     } catch (reason) {
       messageApi.error((reason as Error).message)
     } finally {
@@ -283,19 +310,45 @@ export function KnowledgeExamTreePage() {
     }
   }
 
+  const setBulkChoice = async (row: RelabelResult, selection: PointSelection, decision?: BulkDraftDecision) => {
+    if (!jobId || row.review_revision === null || bulkSaving) return
+    const savedDecision = decision === 'deferred' ? decision : selection.examPointId ? decision : undefined
+    setBulkSaving(true)
+    try {
+      await apiPut(`/exam-points/relabel-jobs/${jobId}/drafts/${row.question_id}`, {
+        selection, decision: savedDecision ?? null, expected_review_revision: row.review_revision,
+      })
+      setBulkReview(current => current ? {
+        ...current,
+        choices: { ...current.choices, [row.question_id]: selection },
+        decisions: { ...current.decisions, [row.question_id]: savedDecision },
+      } : current)
+      if (bulkDraftFilter === 'deferred' && savedDecision !== 'deferred') {
+        await openBulkReview(bulkPage, 'deferred')
+      }
+    } catch (reason) {
+      messageApi.error((reason as Error).message)
+    } finally {
+      setBulkSaving(false)
+    }
+  }
+
   const submitBulkReview = () => {
-    if (!jobId || !bulkReview) return
-    const items = bulkReview.items.filter(row =>
-      ['suggested', 'needs_manual'].includes(row.status) && row.review_revision !== null &&
-      !!bulkReview.choices[row.question_id]?.examPointId).map(row => ({
-        question_id: row.question_id,
-        exam_point_id: bulkReview.choices[row.question_id].examPointId,
-        expected_review_revision: row.review_revision,
-      }))
+    if (!jobId || !bulkReview || bulkSaving) return
+    const items = bulkReadyRows.map(row => ({
+      question_id: row.question_id,
+      exam_point_id: bulkReview.choices[row.question_id].examPointId,
+      expected_review_revision: row.review_revision,
+    }))
     if (!items.length) return
+    const decisionCounts = {
+      ai: bulkReadyRows.filter(row => bulkReview.decisions[row.question_id] === 'ai').length,
+      current: bulkReadyRows.filter(row => bulkReview.decisions[row.question_id] === 'current').length,
+      manual: bulkReadyRows.filter(row => bulkReview.decisions[row.question_id] === 'manual').length,
+    }
     Modal.confirm({
       title: `确认应用 ${items.length} 道题的考点标签？`,
-      content: '只会写入已选定考点且题目仍有效的题，包括选择保留当前标签的题。提交期间已变化或删除的题会跳过，其他题照常确认；考点目录变化等其他校验错误仍会整批回滚。题型、难度、必做标记和入池状态不变。',
+      content: `本页拟采用：AI 建议 ${decisionCounts.ai} 题，保留当前标签 ${decisionCounts.current} 题，手动指定 ${decisionCounts.manual} 题。未选定考点及暂缓审核的题不会提交。提交期间已变化或删除的题会跳过，其他题照常确认；考点目录变化等其他校验错误仍会整批回滚。题型、难度、必做标记和入池状态不变。`,
       okText: '整批确认并应用', cancelText: '返回核对',
       onOk: async () => {
         setBulkConfirming(true)
@@ -484,9 +537,11 @@ export function KnowledgeExamTreePage() {
     return { nodes, searchExpanded }
   }, [tree, search])
 
-  const bulkReadyCount = bulkReview?.items.filter(row =>
+  const bulkReadyRows = bulkReview?.items.filter(row =>
     ['suggested', 'needs_manual'].includes(row.status) && row.review_revision !== null &&
-    !!bulkReview.choices[row.question_id]?.examPointId).length || 0
+    !!bulkReview.choices[row.question_id]?.examPointId &&
+    ['ai', 'current', 'manual'].includes(bulkReview.decisions[row.question_id] || '')) || []
+  const bulkReadyCount = bulkReadyRows.length
 
   return <Space direction="vertical" size="large" className="page-stack">
     {contextHolder}
@@ -506,7 +561,7 @@ export function KnowledgeExamTreePage() {
         <Typography.Text type="secondary">累计处理 {relabel.job.processed_count}/{relabel.job.total_count} 题次。同一道题重新识别会再次计数。</Typography.Text>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, width: '100%' }}>
           <Card size="small"><Statistic title="AI 已生成建议" value={relabel.job.updated_count + relabel.job.unchanged_count} suffix="题次" />
-            <Typography.Text type="secondary">与原标签不同 {relabel.job.updated_count}；相同 {relabel.job.unchanged_count}。建议不会自动改题。</Typography.Text></Card>
+            <Typography.Text type="secondary">与原标签不同 {relabel.job.updated_count}；相同 {relabel.job.unchanged_count}。</Typography.Text></Card>
           <Card size="small"><Statistic title="处理时需人工核对" value={relabel.job.uncertain_count} suffix="题次" />
             <Space direction="vertical" size={0}>
               <Typography.Text type="secondary">单题图片数或内容长度超限 {relabel.job.over_limit_count}</Typography.Text>
@@ -525,7 +580,7 @@ export function KnowledgeExamTreePage() {
     </Card>
     {relabel?.job && <Card title="逐题标签结果" extra={<Space wrap>
       <Button type="primary" loading={bulkLoading} disabled={!tree || ['queued', 'processing'].includes(relabel.job.status)}
-        onClick={() => void openBulkReview()}>批量审核工作台</Button>
+        onClick={() => void openBulkReview(bulkPage)}>批量审核工作台</Button>
       <Button loading={startingRelabel} disabled={!relabel.configured || relabel.job.status !== 'completed'}
         onClick={() => requestRelabel('changed')}>仅重新识别已变化题</Button>
       <Button type="primary" icon={resultsExpanded ? <UpOutlined /> : <DownOutlined />}
@@ -589,19 +644,24 @@ export function KnowledgeExamTreePage() {
         onExpand={keys => { if (!search) setExpandedKeys(keys) }} /> : <Typography.Text type="secondary">没有找到匹配的知识点或考点</Typography.Text>)}
     </Card>
     <Modal title="批量审核工作台" open={!!bulkReview} width={1100}
-      onCancel={() => { if (!bulkConfirming) setBulkReview(null) }}
+      onCancel={() => { if (!bulkConfirming && !bulkSaving) setBulkReview(null) }}
       footer={<Space wrap>
-        <Button disabled={bulkConfirming} onClick={() => setBulkReview(null)}>关闭</Button>
-        <Button type="primary" loading={bulkConfirming} disabled={!bulkReadyCount}
-          onClick={submitBulkReview}>整批确认已确定的 {bulkReadyCount} 题</Button>
+        <Button disabled={bulkConfirming || bulkSaving} onClick={() => setBulkReview(null)}>关闭</Button>
+        <Button type="primary" loading={bulkConfirming} disabled={!bulkReadyCount || bulkSaving}
+          onClick={submitBulkReview}>整批确认已选定的 {bulkReadyCount} 题</Button>
       </Space>}>
       {bulkReview && <Space direction="vertical" size="middle" style={{ width: '100%', maxHeight: '68vh', overflowY: 'auto' }}>
-        <Alert type="info" showIcon message={`当前筛选下待审 ${bulkReview.total} 题；第 ${bulkPage} 页载入 ${bulkReview.items.length} 题，已确定 ${bulkReadyCount} 题`}
-          description="AI 建议已预填，请逐题核对。要用自己指定的标签，请在下方依次选择年级、章、节、知识点和考点；选择“保留题库当前标签”也需要整批确认。选择“本次跳过”则不提交该题，原标签不变。切换页面会清除未提交的选择。" />
+        <Alert type="info" showIcon message={`当前筛选下待审 ${bulkReview.total} 题；第 ${bulkPage} 页载入 ${bulkReview.items.length} 题，可批量确认 ${bulkReadyCount} 题`}
+          description="AI 建议会预填并计入本页批量确认；请核对后直接整批确认，或逐题改选、暂缓。调整会按教师保存，翻页、关闭或刷新后可继续；暂缓题可用下方筛选找回。" />
+        {bulkSaving && <Typography.Text type="secondary">正在保存审核草稿…</Typography.Text>}
+        <Select aria-label="审核草稿筛选" value={bulkDraftFilter} style={{ width: 170 }}
+          disabled={bulkLoading || bulkSaving || bulkConfirming}
+          onChange={value => void openBulkReview(1, value)}
+          options={[{ value: 'all', label: '全部待审题' }, { value: 'deferred', label: '暂缓审核' }]} />
         <Space>
-          <Button disabled={bulkPage <= 1 || bulkLoading || bulkConfirming} loading={bulkLoading}
+          <Button disabled={bulkPage <= 1 || bulkLoading || bulkSaving || bulkConfirming} loading={bulkLoading}
             onClick={() => void openBulkReview(bulkPage - 1)}>上一页</Button>
-          <Button disabled={bulkPage * 100 >= bulkReview.total || bulkLoading || bulkConfirming} loading={bulkLoading}
+          <Button disabled={bulkPage * 100 >= bulkReview.total || bulkLoading || bulkSaving || bulkConfirming} loading={bulkLoading}
             onClick={() => void openBulkReview(bulkPage + 1)}>下一页</Button>
         </Space>
         {!bulkReview.items.length && <Typography.Text type="secondary">当前筛选下没有待审题目。</Typography.Text>}
@@ -609,7 +669,10 @@ export function KnowledgeExamTreePage() {
           title={<Space wrap>第 {index + 1} 题 · {row.original_qid}
             {row.grading_readiness === 'machine_ready' ? <Tag color="green">自动组卷池</Tag> : <Tag color="orange">待入库验证</Tag>}
             {row.comparison === 'same' ? <Tag color="green">相同</Tag> : row.comparison === 'different' ? <Tag color="orange">不同</Tag> : <Tag>无法比较</Tag>}
-            {row.status === 'stale' && <Tag color="red">题目已变化或删除</Tag>}</Space>}
+            {row.status === 'stale' ? <Tag color="red">题目已变化或删除</Tag> :
+              bulkReview.decisions[row.question_id] === 'deferred' ? <Tag color="orange">暂缓审核</Tag> :
+              bulkReview.decisions[row.question_id] && bulkReview.choices[row.question_id]?.examPointId
+                ? <Tag color="blue">待确认</Tag> : <Tag>未选定</Tag>}</Space>}
           extra={<Link to={`/questions/${row.question_id}`} target="_blank">查看完整题目和题图</Link>}>
           <RichQuestionText text={row.question_text} assets={row.assets} />
           {row.options !== null && row.options !== undefined && <QuestionOptions options={row.options} assets={row.assets} />}
@@ -620,19 +683,15 @@ export function KnowledgeExamTreePage() {
           {row.uncertainty && <Alert type="warning" showIcon message={row.uncertainty} style={{ marginBottom: 12 }} />}
           <Typography.Text strong>拟采用标签</Typography.Text>
           <ExamPointCascadeSelect tree={tree} value={bulkReview.choices[row.question_id] || {}}
-            disabled={row.status === 'stale' || bulkConfirming} label={row.original_qid}
-            onChange={selection => setBulkReview(current => current ? { ...current,
-              choices: { ...current.choices, [row.question_id]: selection } } : current)} />
+            disabled={row.status === 'stale' || bulkSaving || bulkConfirming} label={row.original_qid}
+            onChange={selection => void setBulkChoice(row, selection, 'manual')} />
           <Space wrap style={{ marginTop: 8 }}>
-            {row.suggested_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
-              onClick={() => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: selectionForPoint(tree, row.suggested_exam_point_id) } } : current)}>选择 AI 建议</Button>}
-            {row.current_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
-              onClick={() => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: selectionForPoint(tree, row.current_exam_point_id) } } : current)}>保留题库当前标签</Button>}
-            <Button size="small" disabled={row.status === 'stale' || bulkConfirming}
-              onClick={() => setBulkReview(current => current ? { ...current,
-                choices: { ...current.choices, [row.question_id]: {} } } : current)}>本次跳过（不提交）</Button>
+            {row.suggested_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkSaving || bulkConfirming}
+              onClick={() => void setBulkChoice(row, selectionForPoint(tree, row.suggested_exam_point_id), 'ai')}>采用 AI 建议</Button>}
+            {row.current_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkSaving || bulkConfirming}
+              onClick={() => void setBulkChoice(row, selectionForPoint(tree, row.current_exam_point_id), 'current')}>保留题库当前标签</Button>}
+            <Button size="small" disabled={row.status === 'stale' || bulkSaving || bulkConfirming}
+              onClick={() => void setBulkChoice(row, {}, 'deferred')}>暂缓审核</Button>
           </Space>
         </Card>)}
       </Space>}

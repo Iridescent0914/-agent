@@ -81,3 +81,20 @@ class QuestionRelabelResult(Base):
     confirmed_difficulty: Mapped[int | None] = mapped_column(Integer)
     confirmed_by: Mapped[str | None] = mapped_column(String(80))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class QuestionRelabelReviewDraft(Base):
+    """One teacher's unfinished choice for one relabel result."""
+
+    __tablename__ = "question_relabel_review_drafts"
+    __table_args__ = (Index("ix_relabel_review_drafts_filter", "job_id", "reviewer_key", "decision"),)
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("question_relabel_jobs.id", ondelete="CASCADE"), primary_key=True)
+    reviewer_key: Mapped[str] = mapped_column(String(40), primary_key=True)
+    question_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    review_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    selection: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    decision: Mapped[str | None] = mapped_column(String(16))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
+                                                  onupdate=func.now(), nullable=False)

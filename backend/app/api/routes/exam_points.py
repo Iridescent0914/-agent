@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -59,12 +60,44 @@ def get_relabel_results(job_id: uuid.UUID, suggestion: str = Query("all"),
                         comparison: str = Query("all"),
                         status: str = Query("all"),
                         reviewable: bool = Query(False),
+                        draft: str = Query("all"),
                         page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
-                        db: Session = Depends(get_db)) -> dict:
+                        db: Session = Depends(get_db),
+                        principal: TeachingPrincipal | None = Depends(authorize)) -> dict:
     return question_relabel.list_results(
         db, job_id, suggestion=suggestion, readiness=readiness,
         comparison=comparison, status=status, reviewable=reviewable,
+        reviewer_key=str(principal.id) if principal else "local-dev", draft_filter=draft,
         page=page, page_size=page_size)
+
+
+class RelabelDraftSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    gradeIndex: int | None = Field(default=None, ge=0)
+    chapterIndex: int | None = Field(default=None, ge=0)
+    sectionIndex: int | None = Field(default=None, ge=0)
+    knowledgeKey: str | None = Field(default=None, max_length=160)
+    examPointId: uuid.UUID | None = None
+
+
+class RelabelReviewDraftInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    selection: RelabelDraftSelection = Field(default_factory=RelabelDraftSelection)
+    decision: Literal["ai", "current", "manual", "deferred"] | None = None
+    expected_review_revision: int = Field(ge=0)
+
+
+@router.put("/relabel-jobs/{job_id}/drafts/{question_id}")
+def save_relabel_review_draft(job_id: uuid.UUID, question_id: uuid.UUID,
+                              request: RelabelReviewDraftInput,
+                              db: Session = Depends(get_db),
+                              principal: TeachingPrincipal | None = Depends(authorize)) -> dict:
+    return question_relabel.save_review_draft(
+        db, job_id, question_id,
+        str(principal.id) if principal else "local-dev",
+        selection=request.selection.model_dump(mode="json", exclude_none=True),
+        decision=request.decision,
+        expected_review_revision=request.expected_review_revision)
 
 
 class RelabelConfirmInput(BaseModel):
