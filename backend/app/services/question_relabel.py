@@ -14,7 +14,7 @@ from threading import BoundedSemaphore, Thread
 from fastapi import HTTPException
 from sqlalchemy import String, and_, cast, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session, aliased, defer
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
@@ -58,9 +58,9 @@ def configured() -> bool:
                 and settings.question_import_s2_model == FLASH_MODEL)
 
 
-def serialize(job: QuestionRelabelJob) -> dict:
+def serialize(job: QuestionRelabelJob, *, is_latest: bool = True) -> dict:
     return {"id": job.id, "status": job.status, "model": job.model,
-            "can_resume": (job.status in {"failed", "paused"} and configured()
+            "can_resume": (is_latest and job.status in {"failed", "paused"} and configured()
                            and job.failure_code != "usage_unavailable"
                            and job.model == get_settings().question_import_s2_model
                            and job.calls < get_settings().question_relabel_max_calls
@@ -89,7 +89,14 @@ def _snapshot(question: Question) -> dict:
                           if isinstance(asset, dict) and isinstance(asset.get("path"), str)]}
 
 
-def start(db: Session, actor: str, budget_cny: float | None = None) -> QuestionRelabelJob:
+def pending_review_count(db: Session, job_id: uuid.UUID) -> int:
+    return db.scalar(select(func.count()).select_from(QuestionRelabelResult).where(
+        QuestionRelabelResult.job_id == job_id,
+        QuestionRelabelResult.status.in_(["suggested", "needs_manual"]))) or 0
+
+
+def start(db: Session, actor: str, budget_cny: float | None = None,
+          supersede_job_id: uuid.UUID | None = None) -> QuestionRelabelJob:
     if not configured():
         raise HTTPException(409, "题库标签模型尚未配置，请先配置批量导入所用的 Flash 模型")
     db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
@@ -99,6 +106,12 @@ def start(db: Session, actor: str, budget_cny: float | None = None) -> QuestionR
         QuestionRelabelJob.status.in_(["queued", "processing"])).limit(1))
     if active is not None:
         raise HTTPException(409, "已有全题库重新打标签任务在运行")
+    previous = latest(db)
+    if supersede_job_id is not None and (previous is None or supersede_job_id != previous.id):
+        raise HTTPException(409, "最新标签任务已变化，请刷新页面后重新确认")
+    pending_count = pending_review_count(db, previous.id) if previous else 0
+    if pending_count and supersede_job_id != previous.id:
+        raise HTTPException(409, f"上一次标签任务仍有 {pending_count} 道待审核题；请继续审核，或明确选择替换旧任务")
     allowed = _allowed_exam_points(db)
     if not allowed:
         raise HTTPException(409, "当前知识点—考点树中没有可用的正式考点")
@@ -113,6 +126,7 @@ def start(db: Session, actor: str, budget_cny: float | None = None) -> QuestionR
         requested_by=actor, status="queued", model=get_settings().question_import_s2_model,
         catalog=allowed, questions=questions, total_count=len(questions),
         budget_cny=budget_cny if budget_cny is not None else get_settings().question_relabel_default_budget_cny,
+        created_at=db.scalar(select(func.clock_timestamp())),
     )
     db.add(job)
     db.flush()
@@ -126,8 +140,28 @@ def start(db: Session, actor: str, budget_cny: float | None = None) -> QuestionR
 
 
 def latest(db: Session) -> QuestionRelabelJob | None:
-    return db.scalar(select(QuestionRelabelJob).order_by(
+    return db.scalar(select(QuestionRelabelJob).options(
+        defer(QuestionRelabelJob.catalog), defer(QuestionRelabelJob.questions)).order_by(
         QuestionRelabelJob.created_at.desc(), QuestionRelabelJob.id.desc()).limit(1))
+
+
+def require_latest(db: Session, job_id: uuid.UUID) -> None:
+    current_id = db.scalar(select(QuestionRelabelJob.id).order_by(
+        QuestionRelabelJob.created_at.desc(), QuestionRelabelJob.id.desc()).limit(1))
+    if current_id != job_id:
+        raise HTTPException(409, "该任务已被新任务取代；历史结果仅供查看，请在最新任务中审核")
+
+
+def list_jobs(db: Session, *, page: int, page_size: int) -> dict:
+    total = db.scalar(select(func.count()).select_from(QuestionRelabelJob)) or 0
+    latest_id = db.scalar(select(QuestionRelabelJob.id).order_by(
+        QuestionRelabelJob.created_at.desc(), QuestionRelabelJob.id.desc()).limit(1))
+    jobs = db.scalars(select(QuestionRelabelJob).options(
+        defer(QuestionRelabelJob.catalog), defer(QuestionRelabelJob.questions)).order_by(
+        QuestionRelabelJob.created_at.desc(), QuestionRelabelJob.id.desc())
+        .offset((page - 1) * page_size).limit(page_size)).all()
+    return {"items": [serialize(job, is_latest=job.id == latest_id) for job in jobs], "total": total,
+            "page": page, "page_size": page_size}
 
 
 def _same_label_question_ids(job_id: uuid.UUID):
@@ -285,9 +319,11 @@ def list_results(db: Session, job_id: uuid.UUID, *, suggestion: str, readiness: 
 def save_review_draft(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
                       reviewer_key: str, *, selection: dict, decision: str | None,
                       expected_review_revision: int) -> dict:
+    db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
     job = db.get(QuestionRelabelJob, job_id)
     if job is None:
         raise HTTPException(404, "标签任务不存在")
+    require_latest(db, job_id)
     if job.status in {"queued", "processing"}:
         raise HTTPException(409, "请等待当前 AI 任务结束后再审核")
     result = db.get(QuestionRelabelResult, (job_id, question_id))
@@ -336,12 +372,14 @@ def save_review_draft(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
 def confirm_result(db: Session, job_id: uuid.UUID, question_id: uuid.UUID,
                    exam_point_id: uuid.UUID, expected_review_revision: int,
                    actor: str, *, allowed: dict | None = None) -> dict:
+    db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
     db.execute(text("SELECT pg_advisory_xact_lock(530054)"))
     db.execute(text("SELECT pg_advisory_xact_lock(530053)"))
     job = db.scalar(select(QuestionRelabelJob).where(
         QuestionRelabelJob.id == job_id).with_for_update())
     if job is None:
         raise HTTPException(404, "标签任务不存在")
+    require_latest(db, job_id)
     if job.status in {"queued", "processing"}:
         raise HTTPException(409, "请等待当前 AI 任务结束后再确认")
     result = db.scalar(select(QuestionRelabelResult).where(
@@ -431,12 +469,14 @@ def confirm_batch(db: Session, job_id: uuid.UUID,
     question_ids = [question_id for question_id, _, _ in items]
     if len(question_ids) != len(set(question_ids)):
         raise HTTPException(422, "批量审核中有重复题目")
+    db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
     db.execute(text("SELECT pg_advisory_xact_lock(530054)"))
     db.execute(text("SELECT pg_advisory_xact_lock(530053)"))
     job = db.scalar(select(QuestionRelabelJob).where(
         QuestionRelabelJob.id == job_id).with_for_update())
     if job is None:
         raise HTTPException(404, "标签任务不存在")
+    require_latest(db, job_id)
     if job.status in {"queued", "processing"}:
         raise HTTPException(409, "请等待当前 AI 任务结束后再批量审核")
     results = {row.question_id: row for row in db.scalars(select(QuestionRelabelResult).where(
@@ -481,6 +521,7 @@ def resume(db: Session, job_id: uuid.UUID, budget_cny: float | None = None,
         QuestionRelabelJob.id == job_id).with_for_update())
     if job is None:
         raise HTTPException(404, "任务不存在")
+    require_latest(db, job_id)
     if job.status not in {"failed", "paused"}:
         raise HTTPException(409, "只能继续失败或暂停的任务")
     if job.failure_code == "usage_unavailable":
@@ -518,6 +559,7 @@ def rerun_changed(db: Session, job_id: uuid.UUID, budget_cny: float | None = Non
         QuestionRelabelJob.id == job_id).with_for_update())
     if job is None:
         raise HTTPException(404, "任务不存在")
+    require_latest(db, job_id)
     if job.status != "completed" or job.cursor != job.total_count:
         raise HTTPException(409, "请先完成当前标签任务，再重新识别已变化的题目")
     if db.scalar(select(QuestionRelabelJob.id).where(

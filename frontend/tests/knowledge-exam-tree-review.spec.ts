@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 
 const jobId = '00000000-0000-4000-8000-000000000101'
+const oldJobId = '00000000-0000-4000-8000-000000000100'
+const replacementJobId = '00000000-0000-4000-8000-000000000106'
 const firstQuestionId = '00000000-0000-4000-8000-000000000102'
 const secondQuestionId = '00000000-0000-4000-8000-000000000103'
 const currentPointId = '00000000-0000-4000-8000-000000000104'
@@ -8,6 +10,7 @@ const suggestedPointId = '00000000-0000-4000-8000-000000000105'
 
 async function openReview(page: Page) {
   const submitted: Array<{ items: Array<{ question_id: string; exam_point_id: string }> }> = []
+  const started: Array<Record<string, unknown>> = []
   const drafts = new Map<string, { selection: Record<string, unknown>; decision: string | null; review_revision: number }>()
   const labels = (examPoint: string) => ({
     grade: '六年级上册', chapter: '测试章', section: '测试节',
@@ -21,6 +24,15 @@ async function openReview(page: Page) {
     suggested_exam_point_id: suggestedPointId, suggested_labels: labels('建议考点'),
     comparison: 'different', status: 'suggested', uncertainty: null, review_revision: 2,
   }))
+  const job = { id: jobId, status: 'completed', can_resume: false, model: 'test-model',
+    total_count: 2, processed_count: 2, confirmed_count: submitted.length,
+    updated_count: 2, unchanged_count: 0, uncertain_count: 0, skipped_count: 0,
+    stale_count: 0, over_limit_count: 0, unreadable_image_count: 0,
+    model_uncertain_count: 0, calls: 1, unpriced_calls: 0,
+    budget_cny: 20, estimated_cny: 0.01, error_message: null,
+    requested_by: '教师 A', pending_review_count: 2,
+    created_at: '2026-12-20T12:00:00Z' }
+  let latestJob = job
 
   await page.route('**/api/v1/**', route => {
     const request = route.request()
@@ -38,14 +50,21 @@ async function openReview(page: Page) {
     }] } })
     if (path === '/exam-points/relabel-jobs/latest') return route.fulfill({ json: {
       configured: true, default_budget_cny: 20, max_budget_cny: 1000,
-      job: { id: jobId, status: 'completed', can_resume: false, model: 'test-model',
-        total_count: 2, processed_count: 2, confirmed_count: submitted.length,
-        updated_count: 2, unchanged_count: 0, uncertain_count: 0, skipped_count: 0,
-        stale_count: 0, over_limit_count: 0, unreadable_image_count: 0,
-        model_uncertain_count: 0, calls: 1, unpriced_calls: 0,
-        budget_cny: 20, estimated_cny: 0.01, error_message: null },
+      job: { ...latestJob, confirmed_count: submitted.length },
     } })
-    if (path === `/exam-points/relabel-jobs/${jobId}/results`) {
+    if (path === '/exam-points/relabel-jobs' && request.method() === 'POST') {
+      started.push(request.postDataJSON() as Record<string, unknown>)
+      return route.fulfill({ status: 202, json: job })
+    }
+    if (path === '/exam-points/relabel-jobs') return route.fulfill({ json: {
+      items: [latestJob, job, { ...job, id: oldJobId, created_at: '2026-12-19T12:00:00Z' }],
+      total: 3, page: 1, page_size: 20,
+    } })
+    if (path === `/exam-points/relabel-jobs/${jobId}`) return route.fulfill({ json: job })
+    if (path === `/exam-points/relabel-jobs/${oldJobId}`) return route.fulfill({ json: {
+      ...job, id: oldJobId, created_at: '2026-12-19T12:00:00Z',
+    } })
+    if (path === `/exam-points/relabel-jobs/${jobId}/results` || path === `/exam-points/relabel-jobs/${oldJobId}/results`) {
       const filter = new URL(request.url()).searchParams.get('draft')
       const visible = filter === 'deferred' ? rows.filter(row => drafts.get(row.question_id)?.decision === 'deferred') : rows
       return route.fulfill({ json: {
@@ -72,7 +91,10 @@ async function openReview(page: Page) {
 
   await page.goto('/knowledge-exam-tree')
   await page.getByRole('button', { name: '批量审核工作台' }).click()
-  return { submitted, review: page.getByRole('dialog', { name: '批量审核工作台' }) }
+  return { submitted, started, drafts,
+    replaceLatestJob: () => { latestJob = { ...job, id: replacementJobId, status: 'queued',
+      requested_by: '教师 B', pending_review_count: 0, created_at: '2026-12-21T12:00:00Z' } },
+    review: page.getByRole('dialog', { name: '批量审核工作台' }) }
 }
 
 test('bulk review can directly confirm all AI-prefilled suggestions', async ({ page }) => {
@@ -118,4 +140,45 @@ test('bulk review restores deferred drafts and excludes them from confirmation',
     question_id: secondQuestionId, exam_point_id: currentPointId,
     expected_review_revision: 2,
   }])
+})
+
+test('historical relabel job shows saved drafts but remains read-only', async ({ page }) => {
+  const { drafts, review } = await openReview(page)
+  drafts.set(firstQuestionId, { selection: {}, decision: 'deferred', review_revision: 2 })
+  await review.getByRole('button', { name: /关\s*闭/ }).click()
+  await page.locator('div.ant-select[aria-label="选择标签任务"]').click()
+  await page.locator('.ant-select-dropdown:visible .ant-select-item-option').nth(1).click()
+  await expect(page.getByText('正在查看历史任务（只读）')).toBeVisible()
+  await expect(page.getByText(/新任务由 教师 A 开启，当前任务已变为只读/)).toBeVisible()
+  await page.getByRole('button', { name: '批量审核工作台' }).click()
+  await expect(review.getByText('历史任务只读；可核对旧结果和审核草稿，不能再提交。')).toBeVisible()
+  await expect(review.getByText('暂缓审核', { exact: true }).first()).toBeVisible()
+  await expect(review.getByRole('button', { name: '整批确认已选定的 1 题' })).toBeDisabled()
+  await expect(review.getByRole('button', { name: '采用 AI 建议' }).first()).toBeDisabled()
+})
+
+test('another teacher starting a new job keeps the old workbench visible with a read-only notice', async ({ page }) => {
+  await page.clock.install()
+  const { replaceLatestJob, review } = await openReview(page)
+  replaceLatestJob()
+  await page.clock.fastForward(15_000)
+  await expect(page.getByText('正在查看历史任务（只读）')).toBeVisible()
+  await expect(page.getByText(/新任务由 教师 B 开启，当前任务已变为只读/)).toBeVisible()
+  await expect(review.getByText('历史任务只读；可核对旧结果和审核草稿，不能再提交。')).toBeVisible()
+  await expect(review.getByRole('button', { name: '整批确认已选定的 2 题' })).toBeDisabled()
+})
+
+test('new relabel job requires explicit replacement of another teacher’s pending review', async ({ page }) => {
+  const { started, review } = await openReview(page)
+  await review.getByRole('button', { name: /关\s*闭/ }).click()
+  await page.getByRole('button', { name: '全部重新打标签' }).first().click()
+  const confirmation = page.getByRole('dialog', { name: '对整个题库重新打标签？' })
+  await expect(confirmation.getByText('上一个任务还有 2 道待审核题')).toBeVisible()
+  await expect(confirmation.getByText(/该任务由 教师 A 创建/)).toBeVisible()
+  await confirmation.getByRole('button', { name: '开始重新打标签' }).click()
+  expect(started).toHaveLength(0)
+  await confirmation.getByRole('checkbox', { name: /仍要替换并重新运行/ }).check()
+  await confirmation.getByRole('button', { name: '开始重新打标签' }).click()
+  await expect.poll(() => started.length).toBe(1)
+  expect(started[0].supersede_job_id).toBe(jobId)
 })

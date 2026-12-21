@@ -1,7 +1,7 @@
 import { DeleteOutlined, DownOutlined, EditOutlined, PlusOutlined, SearchOutlined, UpOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Checkbox, Input, InputNumber, Modal, Progress, Select, Space, Statistic, Table, Tag, Tree, Typography, message } from 'antd'
 import type { DataNode } from 'antd/es/tree'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { apiDelete, apiGet, apiPost, apiPut } from '../api/client'
 import { KnowledgeExamTreeHelp } from '../components/KnowledgeExamTreeHelp'
@@ -43,8 +43,12 @@ interface RelabelJob {
   budget_cny: number
   estimated_cny: number
   error_message: string | null
+  requested_by: string
+  pending_review_count?: number
+  created_at: string
 }
 interface RelabelState { configured: boolean; default_budget_cny: number; max_budget_cny: number; job: RelabelJob | null }
+interface RelabelJobPage { items: RelabelJob[]; total: number; page: number; page_size: number }
 interface RelabelLabels {
   grade: string | null
   chapter: string | null
@@ -182,7 +186,15 @@ export function KnowledgeExamTreePage() {
   const [name, setName] = useState('')
   const [saving, setSaving] = useState(false)
   const [messageApi, contextHolder] = message.useMessage()
-  const [relabel, setRelabel] = useState<RelabelState | null>(null)
+  const [latestRelabel, setLatestRelabel] = useState<RelabelState | null>(null)
+  const previousLatestJob = useRef<RelabelJob | null>(null)
+  const followStartedJob = useRef(false)
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
+  const selectedJobIdRef = useRef<string | null>(null)
+  const [selectedJob, setSelectedJob] = useState<RelabelJob | null>(null)
+  const [jobHistory, setJobHistory] = useState<RelabelJobPage | null>(null)
+  const [jobHistoryPage, setJobHistoryPage] = useState(1)
+  const [jobHistoryRefresh, setJobHistoryRefresh] = useState(0)
   const [startingRelabel, setStartingRelabel] = useState(false)
   const [resultsExpanded, setResultsExpanded] = useState(false)
   const [resultStatus, setResultStatus] = useState('all')
@@ -201,6 +213,7 @@ export function KnowledgeExamTreePage() {
   const [bulkLoading, setBulkLoading] = useState(false)
   const [bulkSaving, setBulkSaving] = useState(false)
   const [bulkConfirming, setBulkConfirming] = useState(false)
+  useEffect(() => { selectedJobIdRef.current = selectedJobId }, [selectedJobId])
 
   const reload = useCallback(async () => {
     try {
@@ -214,20 +227,51 @@ export function KnowledgeExamTreePage() {
 
   const loadRelabel = useCallback(async () => {
     try {
-      setRelabel(await apiGet<RelabelState>('/exam-points/relabel-jobs/latest'))
+      const next = await apiGet<RelabelState>('/exam-points/relabel-jobs/latest')
+      const previous = previousLatestJob.current
+      if (previous && next.job && previous.id !== next.job.id && !followStartedJob.current) {
+        if (selectedJobIdRef.current === null) {
+          selectedJobIdRef.current = previous.id
+          setSelectedJobId(previous.id)
+          setSelectedJob(previous)
+          messageApi.info(`${next.job.requested_by} 开启了新任务，原任务已变为只读`)
+        }
+      }
+      if (!previous || previous.id !== next.job?.id) followStartedJob.current = false
+      previousLatestJob.current = next.job
+      setLatestRelabel(next)
     } catch (reason) {
       message.error((reason as Error).message)
     }
-  }, [])
+  }, [messageApi])
   useEffect(() => { void loadRelabel() }, [loadRelabel])
   useEffect(() => {
-    if (!relabel?.job || !['queued', 'processing'].includes(relabel.job.status)) return
-    const timer = window.setInterval(() => { void loadRelabel() }, 3000)
+    const active = latestRelabel?.job && ['queued', 'processing'].includes(latestRelabel.job.status)
+    const timer = window.setInterval(() => { void loadRelabel() }, active ? 3000 : 15000)
     return () => window.clearInterval(timer)
-  }, [relabel?.job?.id, relabel?.job?.status, loadRelabel])
+  }, [latestRelabel?.job?.id, latestRelabel?.job?.status, loadRelabel])
+  useEffect(() => { setJobHistoryRefresh(value => value + 1) }, [latestRelabel?.job?.id])
   useEffect(() => {
-    if (relabel?.job?.status === 'completed') void reload()
-  }, [relabel?.job?.id, relabel?.job?.status, reload])
+    apiGet<RelabelJobPage>(`/exam-points/relabel-jobs?page=${jobHistoryPage}&page_size=20`)
+      .then(setJobHistory)
+      .catch((reason: Error) => message.error(reason.message))
+  }, [jobHistoryPage, jobHistoryRefresh])
+  useEffect(() => {
+    if (!selectedJobId || selectedJobId === latestRelabel?.job?.id) return
+    let active = true
+    apiGet<RelabelJob>(`/exam-points/relabel-jobs/${selectedJobId}`)
+      .then(job => { if (active) setSelectedJob(job) })
+      .catch((reason: Error) => { if (active) message.error(reason.message) })
+    return () => { active = false }
+  }, [selectedJobId, latestRelabel?.job?.id])
+  const isLatestJob = !selectedJobId || selectedJobId === latestRelabel?.job?.id
+  const relabel = latestRelabel && {
+    ...latestRelabel,
+    job: isLatestJob ? latestRelabel.job : selectedJob?.id === selectedJobId ? selectedJob : null,
+  }
+  useEffect(() => {
+    if (latestRelabel?.job?.status === 'completed') void reload()
+  }, [latestRelabel?.job?.id, latestRelabel?.job?.status, reload])
 
   const jobId = relabel?.job?.id
   const jobProgress = relabel?.job?.processed_count
@@ -251,7 +295,7 @@ export function KnowledgeExamTreePage() {
     resultReadiness, resultComparison, resultPage, resultRefresh])
 
   const confirmResult = async () => {
-    if (!relabel?.job || !reviewing || !chosenSelection.examPointId || reviewing.review_revision === null) return
+    if (!isLatestJob || !relabel?.job || !reviewing || !chosenSelection.examPointId || reviewing.review_revision === null) return
     setConfirming(true)
     try {
       await apiPost(`/exam-points/relabel-jobs/${relabel.job.id}/results/${reviewing.question_id}/confirm`, {
@@ -311,7 +355,7 @@ export function KnowledgeExamTreePage() {
   }
 
   const setBulkChoice = async (row: RelabelResult, selection: PointSelection, decision?: BulkDraftDecision) => {
-    if (!jobId || row.review_revision === null || bulkSaving) return
+    if (!isLatestJob || !jobId || row.review_revision === null || bulkSaving) return
     const savedDecision = decision === 'deferred' ? decision : selection.examPointId ? decision : undefined
     setBulkSaving(true)
     try {
@@ -334,7 +378,7 @@ export function KnowledgeExamTreePage() {
   }
 
   const submitBulkReview = () => {
-    if (!jobId || !bulkReview || bulkSaving) return
+    if (!isLatestJob || !jobId || !bulkReview || bulkSaving) return
     const items = bulkReadyRows.map(row => ({
       question_id: row.question_id,
       exam_point_id: bulkReview.choices[row.question_id].examPointId,
@@ -373,16 +417,18 @@ export function KnowledgeExamTreePage() {
   }
 
   const requestRelabel = (mode: 'new' | 'resume' | 'changed' = 'new') => {
-    const job = relabel?.job
-    const maxBudget = relabel?.max_budget_cny ?? 1000
+    const job = latestRelabel?.job
+    const maxBudget = latestRelabel?.max_budget_cny ?? 1000
     const continuing = mode !== 'new'
     const initialBudget = continuing && job
       ? (job.estimated_cny + 0.1 > job.budget_cny + 1e-9
         ? Math.min(maxBudget, Math.max(job.budget_cny + 1, Math.ceil((job.estimated_cny + 1) * 100) / 100))
         : job.budget_cny)
-      : relabel?.default_budget_cny ?? 20
+      : latestRelabel?.default_budget_cny ?? 20
     let selectedBudget: number | null = initialBudget
     let acknowledgedUnpricedCalls = false
+    let acknowledgedReplacement = false
+    const pendingReviewCount = mode === 'new' ? job?.pending_review_count ?? 0 : 0
     Modal.confirm({
       title: mode === 'changed' ? '只重新识别已变化的题目？'
         : mode === 'resume' ? '继续全题库标签任务？' : '对整个题库重新打标签？',
@@ -400,6 +446,11 @@ export function KnowledgeExamTreePage() {
         {continuing && job && <Typography.Text type="secondary">当前估算预算 ¥{job.budget_cny.toFixed(2)}，已记录估算费用 ¥{job.estimated_cny.toFixed(3)}。</Typography.Text>}
         {continuing && job && job.unpriced_calls > 0 && <Checkbox onChange={event => { acknowledgedUnpricedCalls = event.target.checked }}>
           我已了解有 {job.unpriced_calls} 次请求费用无法核算，实际费用可能更高，仍要继续
+        </Checkbox>}
+        {pendingReviewCount > 0 && job && <Alert type="warning" showIcon message={`上一个任务还有 ${pendingReviewCount} 道待审核题`}
+          description={`该任务由 ${job.requested_by} 创建。新任务开始后，旧任务及各教师已保存的审核草稿只能查看，无法继续确认。建议先在当前任务完成审核。`} />}
+        {pendingReviewCount > 0 && <Checkbox onChange={event => { acknowledgedReplacement = event.target.checked }}>
+          我已了解旧任务将变为只读，仍要替换并重新运行
         </Checkbox>}
       </Space>,
       okText: mode === 'changed' ? '只重新识别已变化题' : mode === 'resume' ? '继续任务' : '开始重新打标签',
@@ -421,7 +472,12 @@ export function KnowledgeExamTreePage() {
           messageApi.error('请先确认无法核算的历史请求费用')
           throw new Error('尚未确认历史请求费用风险')
         }
+        if (pendingReviewCount > 0 && !acknowledgedReplacement) {
+          messageApi.error('请先确认是否替换仍有待审核结果的旧任务')
+          throw new Error('尚未确认替换旧任务')
+        }
         setStartingRelabel(true)
+        followStartedJob.current = mode === 'new'
         try {
           if (mode === 'resume' && job) await apiPost(`/exam-points/relabel-jobs/${job.id}/resume`, {
             budget_cny: selectedBudget, acknowledge_unpriced_calls: acknowledgedUnpricedCalls,
@@ -433,12 +489,20 @@ export function KnowledgeExamTreePage() {
               })
             messageApi.success(`已排队重新识别 ${response.rerun_count} 道已变化题目${response.removed_count ? `；${response.removed_count} 道已删除或归档，不会重跑` : ''}`)
           }
-          else await apiPost('/exam-points/relabel-jobs', { budget_cny: selectedBudget })
+          else await apiPost('/exam-points/relabel-jobs', {
+            budget_cny: selectedBudget,
+            ...(pendingReviewCount > 0 && job ? { supersede_job_id: job.id } : {}),
+          })
           setResults(null)
           setBulkReview(null)
           setResultPage(1)
+          setSelectedJobId(null)
+          setJobHistoryPage(1)
+          setJobHistoryRefresh(value => value + 1)
           await loadRelabel()
+          followStartedJob.current = false
         } catch (reason) {
+          followStartedJob.current = false
           messageApi.error((reason as Error).message)
           throw reason
         } finally {
@@ -542,17 +606,37 @@ export function KnowledgeExamTreePage() {
     !!bulkReview.choices[row.question_id]?.examPointId &&
     ['ai', 'current', 'manual'].includes(bulkReview.decisions[row.question_id] || '')) || []
   const bulkReadyCount = bulkReadyRows.length
+  const jobHistoryOptions = Array.from(new Map([
+    ...(latestRelabel?.job ? [latestRelabel.job] : []),
+    ...(selectedJob ? [selectedJob] : []),
+    ...(jobHistory?.items || []),
+  ].map(job => [job.id, job] as const)).values()).map(job => ({
+    value: job.id,
+    label: `${new Date(job.created_at).toLocaleString('zh-CN')} · ${job.status === 'completed' ? '已完成' : job.status === 'processing' ? '处理中' : job.status === 'queued' ? '排队中' : job.status === 'paused' ? '已暂停' : '失败'} · 已确认 ${job.confirmed_count} 题${job.id === latestRelabel?.job?.id ? '（最新）' : ''}`,
+  }))
 
   return <Space direction="vertical" size="large" className="page-stack">
     {contextHolder}
     <div><Space align="center" wrap><Typography.Title level={2} style={{ marginBottom: 0 }}>知识点-考点树</Typography.Title><KnowledgeExamTreeHelp /></Space>
       <Typography.Paragraph type="secondary">按年级、章、节、知识点查看考点。改名会同步更新关联题目的考点名称；删除前需先调整关联题目。</Typography.Paragraph></div>
     <Card title="全题库 AI 重新打标签" extra={<Space>
-      <Button type="primary" loading={startingRelabel} disabled={!relabel?.configured || relabel?.job?.status === 'queued' || relabel?.job?.status === 'processing'}
+      <Button type="primary" loading={startingRelabel} disabled={!relabel?.configured || latestRelabel?.job?.status === 'queued' || latestRelabel?.job?.status === 'processing'}
         onClick={() => requestRelabel()}>全部重新打标签</Button>
-      {relabel?.job?.can_resume &&
+      {isLatestJob && relabel?.job?.can_resume &&
         <Button disabled={!relabel.configured} onClick={() => requestRelabel('resume')}>继续上次任务</Button>}
     </Space>}>
+      <Space wrap style={{ marginBottom: 16 }}>
+        <Typography.Text>任务记录</Typography.Text>
+        <Select aria-label="选择标签任务" value={selectedJobId ?? latestRelabel?.job?.id}
+          style={{ width: 390 }} placeholder="暂无标签任务" options={jobHistoryOptions}
+          onChange={value => { setSelectedJobId(value === latestRelabel?.job?.id ? null : value); setResultPage(1); setResults(null); setReviewing(null); setBulkReview(null) }} />
+        <Button disabled={jobHistoryPage <= 1} onClick={() => setJobHistoryPage(page => page - 1)}>较新任务</Button>
+        <Button disabled={jobHistoryPage * 20 >= (jobHistory?.total || 0)} onClick={() => setJobHistoryPage(page => page + 1)}>更早任务</Button>
+        <Typography.Text type="secondary">共 {jobHistory?.total ?? 0} 次</Typography.Text>
+      </Space>
+      {!isLatestJob && <Alert type="info" showIcon style={{ marginBottom: 16 }}
+        message="正在查看历史任务（只读）"
+        description={`新任务由 ${latestRelabel?.job?.requested_by ?? '其他教师'} 开启，当前任务已变为只读。旧结果和当前教师的审核草稿仍可查看，不能再确认、续跑或重新识别。`} />}
       {!relabel?.configured && <Alert type="warning" showIcon message="标签模型尚未配置" description="请先配置批量导入使用的 Flash 模型。" />}
       {relabel?.job ? <Space direction="vertical" className="full-width">
         <Typography.Text>状态：{{ queued: '排队中', processing: '处理中', completed: '已完成', failed: '失败', paused: '已暂停' }[relabel.job.status]} · 模型：{relabel.job.model}</Typography.Text>
@@ -581,7 +665,7 @@ export function KnowledgeExamTreePage() {
     {relabel?.job && <Card title="逐题标签结果" extra={<Space wrap>
       <Button type="primary" loading={bulkLoading} disabled={!tree || ['queued', 'processing'].includes(relabel.job.status)}
         onClick={() => void openBulkReview(bulkPage)}>批量审核工作台</Button>
-      <Button loading={startingRelabel} disabled={!relabel.configured || relabel.job.status !== 'completed'}
+      <Button loading={startingRelabel} disabled={!isLatestJob || !relabel.configured || relabel.job.status !== 'completed'}
         onClick={() => requestRelabel('changed')}>仅重新识别已变化题</Button>
       <Button type="primary" icon={resultsExpanded ? <UpOutlined /> : <DownOutlined />}
         onClick={() => setResultsExpanded(value => !value)}>{resultsExpanded ? '收起' : '展开'}</Button>
@@ -627,12 +711,12 @@ export function KnowledgeExamTreePage() {
                 ? <Tag color="orange">题目已变化或删除</Tag> : row.status === 'needs_manual'
                   ? <Tag color="red">需人工选择考点</Tag> : <Tag color="blue">待老师确认</Tag> },
           { title: '操作', key: 'action', width: 130, render: (_, row) => <Button size="small"
-            disabled={!tree || ['queued', 'processing'].includes(relabel.job?.status || '') || !['suggested', 'needs_manual'].includes(row.status)}
+            disabled={!tree || (isLatestJob && ['queued', 'processing'].includes(relabel.job?.status || '')) || !['suggested', 'needs_manual'].includes(row.status)}
             onClick={() => {
               setReviewing(row)
               setChosenSelection(selectionForPoint(tree, row.suggested_exam_point_id))
             }}>
-            查看并确认
+             {isLatestJob ? '查看并确认' : '查看标签'}
           </Button> },
         ]} />
       </>}
@@ -647,10 +731,11 @@ export function KnowledgeExamTreePage() {
       onCancel={() => { if (!bulkConfirming && !bulkSaving) setBulkReview(null) }}
       footer={<Space wrap>
         <Button disabled={bulkConfirming || bulkSaving} onClick={() => setBulkReview(null)}>关闭</Button>
-        <Button type="primary" loading={bulkConfirming} disabled={!bulkReadyCount || bulkSaving}
+        <Button type="primary" loading={bulkConfirming} disabled={!isLatestJob || !bulkReadyCount || bulkSaving}
           onClick={submitBulkReview}>整批确认已选定的 {bulkReadyCount} 题</Button>
       </Space>}>
       {bulkReview && <Space direction="vertical" size="middle" style={{ width: '100%', maxHeight: '68vh', overflowY: 'auto' }}>
+        {!isLatestJob && <Alert type="info" showIcon message="历史任务只读；可核对旧结果和审核草稿，不能再提交。" />}
         <Alert type="info" showIcon message={`当前筛选下待审 ${bulkReview.total} 题；第 ${bulkPage} 页载入 ${bulkReview.items.length} 题，可批量确认 ${bulkReadyCount} 题`}
           description="AI 建议会预填并计入本页批量确认；请核对后直接整批确认，或逐题改选、暂缓。调整会按教师保存，翻页、关闭或刷新后可继续；暂缓题可用下方筛选找回。" />
         {bulkSaving && <Typography.Text type="secondary">正在保存审核草稿…</Typography.Text>}
@@ -683,14 +768,14 @@ export function KnowledgeExamTreePage() {
           {row.uncertainty && <Alert type="warning" showIcon message={row.uncertainty} style={{ marginBottom: 12 }} />}
           <Typography.Text strong>拟采用标签</Typography.Text>
           <ExamPointCascadeSelect tree={tree} value={bulkReview.choices[row.question_id] || {}}
-            disabled={row.status === 'stale' || bulkSaving || bulkConfirming} label={row.original_qid}
+            disabled={!isLatestJob || row.status === 'stale' || bulkSaving || bulkConfirming} label={row.original_qid}
             onChange={selection => void setBulkChoice(row, selection, 'manual')} />
           <Space wrap style={{ marginTop: 8 }}>
-            {row.suggested_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkSaving || bulkConfirming}
+            {row.suggested_exam_point_id && <Button size="small" disabled={!isLatestJob || row.status === 'stale' || bulkSaving || bulkConfirming}
               onClick={() => void setBulkChoice(row, selectionForPoint(tree, row.suggested_exam_point_id), 'ai')}>采用 AI 建议</Button>}
-            {row.current_exam_point_id && <Button size="small" disabled={row.status === 'stale' || bulkSaving || bulkConfirming}
+            {row.current_exam_point_id && <Button size="small" disabled={!isLatestJob || row.status === 'stale' || bulkSaving || bulkConfirming}
               onClick={() => void setBulkChoice(row, selectionForPoint(tree, row.current_exam_point_id), 'current')}>保留题库当前标签</Button>}
-            <Button size="small" disabled={row.status === 'stale' || bulkSaving || bulkConfirming}
+            <Button size="small" disabled={!isLatestJob || row.status === 'stale' || bulkSaving || bulkConfirming}
               onClick={() => void setBulkChoice(row, {}, 'deferred')}>暂缓审核</Button>
           </Space>
         </Card>)}
@@ -704,8 +789,9 @@ export function KnowledgeExamTreePage() {
     </Modal>
     <Modal title={`确认题目标签：${reviewing?.original_qid || ''}`} open={!!reviewing} width={850}
       onCancel={() => setReviewing(null)} onOk={() => void confirmResult()}
-      okText="确认并应用标签" confirmLoading={confirming} okButtonProps={{ disabled: !chosenSelection.examPointId }}>
+      okText="确认并应用标签" confirmLoading={confirming} okButtonProps={{ disabled: !isLatestJob || !chosenSelection.examPointId }}>
       {reviewing && <Space direction="vertical" className="full-width">
+        {!isLatestJob && <Alert type="info" showIcon message="历史任务只读，不能再应用旧标签。" />}
         <Typography.Text strong>当前标签</Typography.Text>
         <RelabelLabelDetails labels={reviewing.current_labels} emptyText="当前标签不可用" />
         <Typography.Text strong>AI 建议</Typography.Text>
@@ -714,11 +800,11 @@ export function KnowledgeExamTreePage() {
         <Typography.Paragraph>请先<Link to={`/questions/${reviewing.question_id}`} target="_blank">查看完整题目和题图</Link>。下方按钮只选择拟采用标签；要用自己指定的标签，请在下拉框中手动选择。点击“确认并应用标签”后才会保存。</Typography.Paragraph>
         <Typography.Text strong>拟采用标签</Typography.Text>
         <ExamPointCascadeSelect tree={tree} value={chosenSelection} onChange={setChosenSelection}
-          disabled={confirming} label={reviewing.original_qid} />
+          disabled={!isLatestJob || confirming} label={reviewing.original_qid} />
         <Space wrap>
-          {reviewing.suggested_exam_point_id && <Button size="small" disabled={confirming}
+          {reviewing.suggested_exam_point_id && <Button size="small" disabled={!isLatestJob || confirming}
             onClick={() => setChosenSelection(selectionForPoint(tree, reviewing.suggested_exam_point_id))}>选择 AI 建议</Button>}
-          {reviewing.current_exam_point_id && <Button size="small" disabled={confirming}
+          {reviewing.current_exam_point_id && <Button size="small" disabled={!isLatestJob || confirming}
             onClick={() => setChosenSelection(selectionForPoint(tree, reviewing.current_exam_point_id))}>保留题库当前标签</Button>}
         </Space>
         <Typography.Text type="secondary">确认后只更新考点及其派生的年级、章节、知识点、核心素养；题型、难度、是否必做、答案和入池状态保持不变。</Typography.Text>

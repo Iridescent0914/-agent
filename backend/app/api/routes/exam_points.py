@@ -8,7 +8,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -28,7 +28,15 @@ def latest_relabel_job(db: Session = Depends(get_db)) -> dict:
     return {"configured": question_relabel.configured(),
             "default_budget_cny": get_settings().question_relabel_default_budget_cny,
             "max_budget_cny": question_relabel.MAX_TEACHER_BUDGET_CNY,
-            "job": question_relabel.serialize(job) if job else None}
+            "job": {**question_relabel.serialize(job),
+                    "pending_review_count": question_relabel.pending_review_count(db, job.id)} if job else None}
+
+
+@router.get("/relabel-jobs")
+def list_relabel_jobs(page: int = Query(1, ge=1),
+                      page_size: int = Query(20, ge=1, le=100),
+                      db: Session = Depends(get_db)) -> dict:
+    return question_relabel.list_jobs(db, page=page, page_size=page_size)
 
 
 class RelabelBudgetInput(BaseModel):
@@ -37,21 +45,26 @@ class RelabelBudgetInput(BaseModel):
                                      le=question_relabel.MAX_TEACHER_BUDGET_CNY,
                                      allow_inf_nan=False)
     acknowledge_unpriced_calls: bool = False
+    supersede_job_id: uuid.UUID | None = None
 
 
 @router.post("/relabel-jobs", status_code=202)
 def start_relabel_job(request: RelabelBudgetInput, db: Session = Depends(get_db),
                       principal: TeachingPrincipal | None = Depends(authorize)) -> dict:
-    job = question_relabel.start(db, principal.username if principal else "本地开发", request.budget_cny)
+    job = question_relabel.start(db, principal.username if principal else "本地开发",
+                                 request.budget_cny, request.supersede_job_id)
     return question_relabel.serialize(job)
 
 
 @router.get("/relabel-jobs/{job_id}")
 def get_relabel_job(job_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
-    job = db.get(question_relabel.QuestionRelabelJob, job_id)
+    job = db.scalar(select(question_relabel.QuestionRelabelJob).options(
+        defer(question_relabel.QuestionRelabelJob.catalog),
+        defer(question_relabel.QuestionRelabelJob.questions)).where(
+        question_relabel.QuestionRelabelJob.id == job_id))
     if job is None:
         raise HTTPException(404, "任务不存在")
-    return question_relabel.serialize(job)
+    return question_relabel.serialize(job, is_latest=question_relabel.latest(db).id == job_id)
 
 
 @router.get("/relabel-jobs/{job_id}/results")

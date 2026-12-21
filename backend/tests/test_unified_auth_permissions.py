@@ -127,6 +127,7 @@ def login(scope, index=0, prefix="auth"):
 @pytest.mark.parametrize("path", [
     "/questions", "/questions/stats", "/questions/catalog",
     "/questions/literacy-dimensions", "/questions/{question_id}", "/exam-points/tree",
+    "/exam-points/relabel-jobs",
     "/exam-points/relabel-jobs/00000000-0000-0000-0000-000000000000/results",
 ])
 def test_shared_catalog_reads_require_login(scope, path):
@@ -362,6 +363,30 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
 
     restarted = client.post("/api/v1/exam-points/relabel-jobs", json={})
     assert restarted.status_code == 202, restarted.text
+    history = client.get("/api/v1/exam-points/relabel-jobs", params={"page_size": 1})
+    assert history.status_code == 200, history.text
+    assert history.json()["total"] >= 2
+    assert history.json()["items"][0]["id"] == restarted.json()["id"]
+    assert client.get("/api/v1/exam-points/relabel-jobs", params={
+        "page": 2, "page_size": 1}).json()["items"][0]["id"] == str(job_id)
+    assert client.get(review_url).status_code == 200  # Historical results remain inspectable.
+    obsolete_confirm = client.post(review_url + f"/{scope['question_id']}/confirm", json={
+        "exam_point_id": point_id, "expected_review_revision": after["review_revision"],
+    })
+    assert obsolete_confirm.status_code == 409 and "取代" in obsolete_confirm.text
+    obsolete_batch = client.post(f"/api/v1/exam-points/relabel-jobs/{job_id}/confirm-batch", json={
+        "items": [{"question_id": str(scope["question_id"]), "exam_point_id": point_id,
+                   "expected_review_revision": after["review_revision"]}],
+    })
+    assert obsolete_batch.status_code == 409 and "取代" in obsolete_batch.text
+    obsolete_draft = client.put(f"/api/v1/exam-points/relabel-jobs/{job_id}/drafts/{scope['question_id']}", json={
+        "selection": {}, "decision": "deferred", "expected_review_revision": after["review_revision"],
+    })
+    assert obsolete_draft.status_code == 409 and "取代" in obsolete_draft.text
+    obsolete_rerun = client.post(f"/api/v1/exam-points/relabel-jobs/{job_id}/rerun-changed", json={})
+    assert obsolete_rerun.status_code == 409 and "取代" in obsolete_rerun.text
+    obsolete_resume = client.post(f"/api/v1/exam-points/relabel-jobs/{job_id}/resume", json={})
+    assert obsolete_resume.status_code == 409 and "取代" in obsolete_resume.text
     with scope["factory"]() as db:
         second = db.get(QuestionRelabelJob, UUID(restarted.json()["id"]))
         second.questions = [entry for entry in second.questions
@@ -485,6 +510,61 @@ def test_ordinary_teacher_reviews_whole_bank_relabel_without_changing_pool_state
     assert edited["items"][0]["status"] == "stale"
     assert client.post(edited_url + f"/{scope['question_id']}/confirm", json={
         "exam_point_id": point_id, "expected_review_revision": edited["items"][0]["review_revision"],
+    }).status_code == 409
+
+
+def test_other_teacher_must_explicitly_replace_unreviewed_relabel_job(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    first_teacher = login(scope, 0)
+    second_teacher = login(scope, 1)
+    url = "/api/v1/exam-points/relabel-jobs"
+    started = first_teacher.post(url, json={})
+    assert started.status_code == 202, started.text
+    first_job_id = UUID(started.json()["id"])
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, first_job_id)
+        job.status = "completed"
+        result = db.scalar(select(QuestionRelabelResult).where(
+            QuestionRelabelResult.job_id == first_job_id,
+            QuestionRelabelResult.question_id == scope["question_id"]))
+        result.status = "suggested"
+        result.suggested_exam_point_id = scope["default_id"]
+        db.commit()
+
+    revision = first_teacher.get(f"/api/v1/questions/{scope['question_id']}").json()["review_revision"]
+    draft_url = f"{url}/{first_job_id}/drafts/{scope['question_id']}"
+    saved = first_teacher.put(draft_url, json={
+        "selection": {}, "decision": "deferred", "expected_review_revision": revision,
+    })
+    assert saved.status_code == 200, saved.text
+    latest = second_teacher.get(url + "/latest")
+    assert latest.status_code == 200
+    assert latest.json()["job"]["pending_review_count"] == 1
+    assert latest.json()["job"]["requested_by"] == scope["accounts"][0]["username"]
+    second_view = second_teacher.get(f"{url}/{first_job_id}/results",
+                                     params={"suggestion": "with_suggestion"}).json()["items"]
+    assert second_view[0]["draft"] is None  # Drafts belong to the account that saved them.
+    blocked = second_teacher.post(url, json={})
+    assert blocked.status_code == 409 and "待审核" in blocked.text
+    assert second_teacher.post(url, json={"supersede_job_id": str(uuid4())}).status_code == 409
+    assert second_teacher.get(url + "/latest").json()["job"]["id"] == str(first_job_id)
+
+    replaced = second_teacher.post(url, json={"supersede_job_id": str(first_job_id)})
+    assert replaced.status_code == 202, replaced.text
+    assert replaced.json()["requested_by"] == scope["accounts"][1]["username"]
+    assert first_teacher.get(f"{url}/{first_job_id}/results").json()["items"]
+    old_results = first_teacher.get(f"{url}/{first_job_id}/results",
+                                    params={"draft": "deferred"}).json()["items"]
+    assert old_results[0]["draft"]["decision"] == "deferred"
+    assert first_teacher.put(draft_url, json={
+        "selection": {}, "decision": "ai", "expected_review_revision": revision,
+    }).status_code == 409
+    assert first_teacher.post(f"{url}/{first_job_id}/results/{scope['question_id']}/confirm", json={
+        "exam_point_id": str(scope["default_id"]), "expected_review_revision": revision,
     }).status_code == 409
 
 
@@ -874,7 +954,9 @@ def test_whole_bank_relabel_runs_three_groups_in_parallel_and_reuses_completed_g
 
     monkeypatch.setattr(question_relabel, "QwenExamPointProvider", BudgetProvider)
     assert client.post("/api/v1/exam-points/relabel-jobs", json={"budget_cny": 0}).status_code == 422
-    limited = client.post("/api/v1/exam-points/relabel-jobs", json={"budget_cny": 0.2})
+    limited = client.post("/api/v1/exam-points/relabel-jobs", json={
+        "budget_cny": 0.2, "supersede_job_id": str(job_id),
+    })
     assert limited.status_code == 202, limited.text
     limited_id = UUID(limited.json()["id"])
     with scope["factory"]() as db:
