@@ -3,7 +3,7 @@ import { Alert, Button, Card, Checkbox, Input, InputNumber, Modal, Progress, Sel
 import type { DataNode } from 'antd/es/tree'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { apiDelete, apiGet, apiPost, apiPut } from '../api/client'
+import { ApiError, apiDelete, apiGet, apiPost, apiPut } from '../api/client'
 import { KnowledgeExamTreeHelp } from '../components/KnowledgeExamTreeHelp'
 import { QuestionOptions } from '../components/QuestionOptions'
 import { RichQuestionText } from '../components/RichQuestionText'
@@ -193,6 +193,8 @@ export function KnowledgeExamTreePage() {
   const selectedJobIdRef = useRef<string | null>(null)
   const [selectedJob, setSelectedJob] = useState<RelabelJob | null>(null)
   const [jobHistory, setJobHistory] = useState<RelabelJobPage | null>(null)
+  const [jobHistoryOpen, setJobHistoryOpen] = useState(false)
+  const [jobHistoryLoading, setJobHistoryLoading] = useState(false)
   const [jobHistoryPage, setJobHistoryPage] = useState(1)
   const [jobHistoryRefresh, setJobHistoryRefresh] = useState(0)
   const [startingRelabel, setStartingRelabel] = useState(false)
@@ -252,18 +254,39 @@ export function KnowledgeExamTreePage() {
   }, [latestRelabel?.job?.id, latestRelabel?.job?.status, loadRelabel])
   useEffect(() => { setJobHistoryRefresh(value => value + 1) }, [latestRelabel?.job?.id])
   useEffect(() => {
+    let active = true
+    setJobHistoryLoading(true)
     apiGet<RelabelJobPage>(`/exam-points/relabel-jobs?page=${jobHistoryPage}&page_size=20`)
-      .then(setJobHistory)
-      .catch((reason: Error) => message.error(reason.message))
-  }, [jobHistoryPage, jobHistoryRefresh])
+      .then(data => {
+        if (!active) return
+        setJobHistory(data)
+        if (jobHistoryPage > Math.max(1, Math.ceil(data.total / 20))) {
+          setJobHistoryPage(Math.max(1, Math.ceil(data.total / 20)))
+        }
+      })
+      .catch((reason: Error) => { if (active) message.error(reason.message) })
+      .finally(() => { if (active) setJobHistoryLoading(false) })
+    return () => { active = false }
+  }, [jobHistoryOpen, jobHistoryPage, jobHistoryRefresh])
   useEffect(() => {
     if (!selectedJobId || selectedJobId === latestRelabel?.job?.id) return
     let active = true
     apiGet<RelabelJob>(`/exam-points/relabel-jobs/${selectedJobId}`)
       .then(job => { if (active) setSelectedJob(job) })
-      .catch((reason: Error) => { if (active) message.error(reason.message) })
+      .catch((reason: Error) => {
+        if (!active) return
+        if (reason instanceof ApiError && reason.status === 404) {
+          selectedJobIdRef.current = null
+          setSelectedJobId(null)
+          setSelectedJob(null)
+          setJobHistoryRefresh(value => value + 1)
+          messageApi.info('该历史任务已按保留规则清理，已返回最新任务')
+        } else {
+          messageApi.error(reason.message)
+        }
+      })
     return () => { active = false }
-  }, [selectedJobId, latestRelabel?.job?.id])
+  }, [selectedJobId, latestRelabel, messageApi])
   const isLatestJob = !selectedJobId || selectedJobId === latestRelabel?.job?.id
   const relabel = latestRelabel && {
     ...latestRelabel,
@@ -448,7 +471,7 @@ export function KnowledgeExamTreePage() {
           我已了解有 {job.unpriced_calls} 次请求费用无法核算，实际费用可能更高，仍要继续
         </Checkbox>}
         {pendingReviewCount > 0 && job && <Alert type="warning" showIcon message={`上一个任务还有 ${pendingReviewCount} 道待审核题`}
-          description={`该任务由 ${job.requested_by} 创建。新任务开始后，旧任务及各教师已保存的审核草稿只能查看，无法继续确认。建议先在当前任务完成审核。`} />}
+          description={`该任务由 ${job.requested_by} 创建。新任务开始后，旧任务及各教师已保存的审核草稿在保留期内只能查看，无法继续确认。建议先在当前任务完成审核。`} />}
         {pendingReviewCount > 0 && <Checkbox onChange={event => { acknowledgedReplacement = event.target.checked }}>
           我已了解旧任务将变为只读，仍要替换并重新运行
         </Checkbox>}
@@ -606,14 +629,17 @@ export function KnowledgeExamTreePage() {
     !!bulkReview.choices[row.question_id]?.examPointId &&
     ['ai', 'current', 'manual'].includes(bulkReview.decisions[row.question_id] || '')) || []
   const bulkReadyCount = bulkReadyRows.length
-  const jobHistoryOptions = Array.from(new Map([
-    ...(latestRelabel?.job ? [latestRelabel.job] : []),
-    ...(selectedJob ? [selectedJob] : []),
-    ...(jobHistory?.items || []),
-  ].map(job => [job.id, job] as const)).values()).map(job => ({
-    value: job.id,
-    label: `${new Date(job.created_at).toLocaleString('zh-CN')} · ${job.status === 'completed' ? '已完成' : job.status === 'processing' ? '处理中' : job.status === 'queued' ? '排队中' : job.status === 'paused' ? '已暂停' : '失败'} · 已确认 ${job.confirmed_count} 题${job.id === latestRelabel?.job?.id ? '（最新）' : ''}`,
-  }))
+  const viewJob = (job: RelabelJob) => {
+    const historical = job.id !== latestRelabel?.job?.id
+    selectedJobIdRef.current = historical ? job.id : null
+    setSelectedJobId(historical ? job.id : null)
+    setSelectedJob(historical ? job : null)
+    setResultPage(1)
+    setResults(null)
+    setReviewing(null)
+    setBulkReview(null)
+    setJobHistoryOpen(false)
+  }
 
   return <Space direction="vertical" size="large" className="page-stack">
     {contextHolder}
@@ -626,17 +652,15 @@ export function KnowledgeExamTreePage() {
         <Button disabled={!relabel.configured} onClick={() => requestRelabel('resume')}>继续上次任务</Button>}
     </Space>}>
       <Space wrap style={{ marginBottom: 16 }}>
-        <Typography.Text>任务记录</Typography.Text>
-        <Select aria-label="选择标签任务" value={selectedJobId ?? latestRelabel?.job?.id}
-          style={{ width: 390 }} placeholder="暂无标签任务" options={jobHistoryOptions}
-          onChange={value => { setSelectedJobId(value === latestRelabel?.job?.id ? null : value); setResultPage(1); setResults(null); setReviewing(null); setBulkReview(null) }} />
-        <Button disabled={jobHistoryPage <= 1} onClick={() => setJobHistoryPage(page => page - 1)}>较新任务</Button>
-        <Button disabled={jobHistoryPage * 20 >= (jobHistory?.total || 0)} onClick={() => setJobHistoryPage(page => page + 1)}>更早任务</Button>
-        <Typography.Text type="secondary">共 {jobHistory?.total ?? 0} 次</Typography.Text>
+        <Typography.Text>当前查看：{relabel?.job
+          ? `${new Date(relabel.job.created_at).toLocaleString('zh-CN')} · ${relabel.job.requested_by}${isLatestJob ? '（最新任务）' : '（历史任务）'}`
+          : '暂无任务'}</Typography.Text>
+        <Button onClick={() => { setJobHistoryPage(1); setJobHistoryOpen(true) }}>查看任务记录</Button>
+        {!isLatestJob && latestRelabel?.job && <Button onClick={() => viewJob(latestRelabel.job!)}>返回最新任务</Button>}
       </Space>
       {!isLatestJob && <Alert type="info" showIcon style={{ marginBottom: 16 }}
         message="正在查看历史任务（只读）"
-        description={`新任务由 ${latestRelabel?.job?.requested_by ?? '其他教师'} 开启，当前任务已变为只读。旧结果和当前教师的审核草稿仍可查看，不能再确认、续跑或重新识别。`} />}
+        description={`新任务由 ${latestRelabel?.job?.requested_by ?? '其他教师'} 开启，当前任务已变为只读。保留期内可查看旧结果和当前教师的审核草稿，不能再确认、续跑或重新识别。`} />}
       {!relabel?.configured && <Alert type="warning" showIcon message="标签模型尚未配置" description="请先配置批量导入使用的 Flash 模型。" />}
       {relabel?.job ? <Space direction="vertical" className="full-width">
         <Typography.Text>状态：{{ queued: '排队中', processing: '处理中', completed: '已完成', failed: '失败', paused: '已暂停' }[relabel.job.status]} · 模型：{relabel.job.model}</Typography.Text>
@@ -662,6 +686,23 @@ export function KnowledgeExamTreePage() {
         {relabel.job.error_message && <Alert type="error" showIcon message={relabel.job.error_message} />}
       </Space> : <Typography.Text type="secondary">按当前目录为全部未归档题目生成考点建议。年级、章节、知识点和核心素养由考点派生，老师确认后才写入题库。</Typography.Text>}
     </Card>
+    <Modal title="标签任务记录" open={jobHistoryOpen} onCancel={() => setJobHistoryOpen(false)} footer={null} width={780}>
+      <Typography.Paragraph type="secondary">任务默认保留 7 天，最多保留最近 30 个；超过任一限制的较早任务会自动清理。最新任务和正在运行的任务暂不清理。清理会移除对应的 AI 结果和审核草稿，已确认写入题库的标签不受影响。</Typography.Paragraph>
+      <Table<RelabelJob> rowKey="id" size="small" loading={jobHistoryLoading} dataSource={jobHistory?.items || []}
+        scroll={{ x: 660 }} pagination={{ current: jobHistoryPage, pageSize: 20, total: jobHistory?.total || 0,
+          showSizeChanger: false, onChange: setJobHistoryPage }}
+        columns={[
+          { title: '创建时间', dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString('zh-CN') },
+          { title: '创建教师', dataIndex: 'requested_by' },
+          { title: '状态', dataIndex: 'status', render: (value: RelabelJob['status']) => ({
+            queued: '排队中', processing: '处理中', completed: '已完成', failed: '失败', paused: '已暂停',
+          })[value] },
+          { title: '已确认', dataIndex: 'confirmed_count', render: (value: number) => `${value} 题` },
+          { title: '操作', key: 'action', render: (_, job) => <Button size="small" onClick={() => viewJob(job)}>
+            {job.id === latestRelabel?.job?.id ? '查看最新任务' : '查看历史任务'}
+          </Button> },
+        ]} />
+    </Modal>
     {relabel?.job && <Card title="逐题标签结果" extra={<Space wrap>
       <Button type="primary" loading={bulkLoading} disabled={!tree || ['queued', 'processing'].includes(relabel.job.status)}
         onClick={() => void openBulkReview(bulkPage)}>批量审核工作台</Button>

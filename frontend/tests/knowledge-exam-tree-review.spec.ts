@@ -33,6 +33,8 @@ async function openReview(page: Page) {
     requested_by: '教师 A', pending_review_count: 2,
     created_at: '2026-12-20T12:00:00Z' }
   let latestJob = job
+  let historyRows = [job, { ...job, id: oldJobId, created_at: '2026-12-19T12:00:00Z' }]
+  let oldJobRemoved = false
 
   await page.route('**/api/v1/**', route => {
     const request = route.request()
@@ -56,11 +58,17 @@ async function openReview(page: Page) {
       started.push(request.postDataJSON() as Record<string, unknown>)
       return route.fulfill({ status: 202, json: job })
     }
-    if (path === '/exam-points/relabel-jobs') return route.fulfill({ json: {
-      items: [latestJob, job, { ...job, id: oldJobId, created_at: '2026-12-19T12:00:00Z' }],
-      total: 3, page: 1, page_size: 20,
-    } })
+    if (path === '/exam-points/relabel-jobs') {
+      const pageNumber = Number(new URL(request.url()).searchParams.get('page') || '1')
+      return route.fulfill({ json: {
+        items: historyRows.slice((pageNumber - 1) * 20, pageNumber * 20),
+        total: historyRows.length, page: pageNumber, page_size: 20,
+      } })
+    }
     if (path === `/exam-points/relabel-jobs/${jobId}`) return route.fulfill({ json: job })
+    if (path === `/exam-points/relabel-jobs/${oldJobId}` && oldJobRemoved) {
+      return route.fulfill({ status: 404, json: { message: '标签任务不存在' } })
+    }
     if (path === `/exam-points/relabel-jobs/${oldJobId}`) return route.fulfill({ json: {
       ...job, id: oldJobId, created_at: '2026-12-19T12:00:00Z',
     } })
@@ -92,8 +100,14 @@ async function openReview(page: Page) {
   await page.goto('/knowledge-exam-tree')
   await page.getByRole('button', { name: '批量审核工作台' }).click()
   return { submitted, started, drafts,
+    removeOldJob: () => { oldJobRemoved = true; historyRows = historyRows.filter(row => row.id !== oldJobId) },
     replaceLatestJob: () => { latestJob = { ...job, id: replacementJobId, status: 'queued',
-      requested_by: '教师 B', pending_review_count: 0, created_at: '2026-12-21T12:00:00Z' } },
+      requested_by: '教师 B', pending_review_count: 0, created_at: '2026-12-21T12:00:00Z' }
+      historyRows = [latestJob, ...historyRows] },
+    addHistoryPage: () => { historyRows = [job, ...Array.from({ length: 19 }, (_, index) => ({
+      ...job, id: `00000000-0000-4000-8000-${String(200 + index).padStart(12, '0')}`,
+      created_at: `2026-12-19T${String(19 - index).padStart(2, '0')}:00:00Z`,
+    })), { ...job, id: oldJobId, created_at: '2026-12-18T12:00:00Z' }] },
     review: page.getByRole('dialog', { name: '批量审核工作台' }) }
 }
 
@@ -146,8 +160,8 @@ test('historical relabel job shows saved drafts but remains read-only', async ({
   const { drafts, review } = await openReview(page)
   drafts.set(firstQuestionId, { selection: {}, decision: 'deferred', review_revision: 2 })
   await review.getByRole('button', { name: /关\s*闭/ }).click()
-  await page.locator('div.ant-select[aria-label="选择标签任务"]').click()
-  await page.locator('.ant-select-dropdown:visible .ant-select-item-option').nth(1).click()
+  await page.getByRole('button', { name: '查看任务记录' }).click()
+  await page.getByRole('dialog', { name: '标签任务记录' }).getByRole('button', { name: '查看历史任务' }).click()
   await expect(page.getByText('正在查看历史任务（只读）')).toBeVisible()
   await expect(page.getByText(/新任务由 教师 A 开启，当前任务已变为只读/)).toBeVisible()
   await page.getByRole('button', { name: '批量审核工作台' }).click()
@@ -155,6 +169,34 @@ test('historical relabel job shows saved drafts but remains read-only', async ({
   await expect(review.getByText('暂缓审核', { exact: true }).first()).toBeVisible()
   await expect(review.getByRole('button', { name: '整批确认已选定的 1 题' })).toBeDisabled()
   await expect(review.getByRole('button', { name: '采用 AI 建议' }).first()).toBeDisabled()
+})
+
+test('task history pages within its dialog and opens an older job', async ({ page }) => {
+  const { addHistoryPage, review } = await openReview(page)
+  await review.getByRole('button', { name: /关\s*闭/ }).click()
+  addHistoryPage()
+  await page.getByRole('button', { name: '查看任务记录' }).click()
+  const records = page.getByRole('dialog', { name: '标签任务记录' })
+  await expect(records.getByText('教师 A').first()).toBeVisible()
+  await records.locator('.ant-pagination-item-2').click()
+  await expect(records.getByRole('button', { name: '查看历史任务' })).toHaveCount(1)
+  await records.getByRole('button', { name: '查看历史任务' }).click()
+  await expect(page.getByText('正在查看历史任务（只读）')).toBeVisible()
+  await page.getByRole('button', { name: '返回最新任务' }).click()
+  await expect(page.getByText('正在查看历史任务（只读）')).toHaveCount(0)
+})
+
+test('cleaned historical job returns the viewer to the latest job', async ({ page }) => {
+  await page.clock.install()
+  const { removeOldJob, review } = await openReview(page)
+  await review.getByRole('button', { name: /关\s*闭/ }).click()
+  await page.getByRole('button', { name: '查看任务记录' }).click()
+  await page.getByRole('dialog', { name: '标签任务记录' }).getByRole('button', { name: '查看历史任务' }).click()
+  await expect(page.getByText('正在查看历史任务（只读）')).toBeVisible()
+  removeOldJob()
+  await page.clock.fastForward(15_000)
+  await expect(page.getByText('该历史任务已按保留规则清理，已返回最新任务')).toBeVisible()
+  await expect(page.getByText('正在查看历史任务（只读）')).toHaveCount(0)
 })
 
 test('another teacher starting a new job keeps the old workbench visible with a read-only notice', async ({ page }) => {

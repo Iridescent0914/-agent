@@ -22,6 +22,7 @@ from app.services.question_import_s6_commit import reconcile_ready_import_batche
 from app.services.answer_image_cleanup import run_due_cleanup
 from app.services.auth_protection import purge_expired_limits
 from app.services.assignment_export_worker import cleanup as cleanup_exports
+from app.services.question_relabel import prune_history as prune_relabel_history
 
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,13 @@ def run_literacy_score_maintenance(
     return report
 
 
+def run_relabel_history_maintenance() -> dict[str, int]:
+    with SessionLocal() as db:
+        removed = prune_relabel_history(db)
+        db.commit()
+    return {"removed": removed}
+
+
 def seconds_until_next_business_midnight(now: datetime | None = None) -> float:
     """Return the delay until the next Asia/Shanghai natural day begins."""
 
@@ -127,5 +135,6 @@ def run_system_maintenance() -> dict:
         "assignment_exports": {"removed": cleanup_exports()},
         "files": run_file_maintenance(),
         "answer_card_images": run_due_cleanup(),
+        "question_relabel_history": run_relabel_history_maintenance(),
         "literacy_scores": run_literacy_score_maintenance(),
     }

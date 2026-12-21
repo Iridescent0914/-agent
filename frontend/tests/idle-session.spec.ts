@@ -6,7 +6,7 @@ const serverStart = clientStart + 5 * 60_000
 
 async function workspace(page: Page, absoluteSeconds = 28_800) {
   const state = {
-    now: serverStart, idle: serverStart + 900_000, absolute: serverStart + absoluteSeconds * 1000,
+    now: serverStart, idle: serverStart + 1_800_000, absolute: serverStart + absoluteSeconds * 1000,
     active: true, sessionId: 'session-1', username: 'idle_teacher', activities: 0, logouts: 0,
     meReads: 0, studentReads: 0, importReads: 0, meStatus: 0, activityStatus: 0, switchOnActivity: false,
     unexpected: [] as string[],
@@ -16,7 +16,7 @@ async function workspace(page: Page, absoluteSeconds = 28_800) {
     session: { session_id: state.sessionId, server_time: new Date(state.now).toISOString(),
       idle_expires_at: new Date(Math.min(state.idle, state.absolute)).toISOString(),
       absolute_expires_at: new Date(state.absolute).toISOString(),
-      idle_timeout_seconds: 900, warning_seconds: 60, activity_throttle_seconds: 60 },
+      idle_timeout_seconds: 1800, warning_seconds: 60, activity_throttle_seconds: 60 },
   })
   await page.context().route('**/api/v1/**', async route => {
     const request = route.request(), path = new URL(request.url()).pathname.replace('/api/v1', '')
@@ -24,7 +24,7 @@ async function workspace(page: Page, absoluteSeconds = 28_800) {
     if (path === '/auth/login') {
       state.username = request.postDataJSON().username
       state.sessionId = `new-${state.username}`; state.active = true
-      state.idle = state.now + 900_000; state.absolute = state.now + 28_800_000
+      state.idle = state.now + 1_800_000; state.absolute = state.now + 28_800_000
       return route.fulfill({ json: teacher() })
     }
     if (path === '/auth/me') {
@@ -37,7 +37,7 @@ async function workspace(page: Page, absoluteSeconds = 28_800) {
       state.activities++
       if (state.activityStatus) return route.fulfill({ status: state.activityStatus, json: { message: '活动确认暂时不可用' } })
       if (state.switchOnActivity) { state.username = 'other_teacher'; state.sessionId = 'session-2' }
-      state.idle = Math.min(state.now + 900_000, state.absolute)
+      state.idle = Math.min(state.now + 1_800_000, state.absolute)
       return route.fulfill({ json: teacher() })
     }
     if (path === '/classes' || path === '/questions/catalog' || path === '/question-imports/label-catalog') return route.fulfill({ json: [] })
@@ -76,7 +76,7 @@ test('polling and synthetic events do not renew idle time; warning precedes auto
   await page.goto('/question-imports')
   await expect(page.getByText('批量题目导入', { exact: true })).toBeVisible()
   const reads = state.importReads
-  await advance(page, state, 840_000)
+  await advance(page, state, 1_740_000)
   await expect(page.getByRole('dialog', { name: '会话即将到期' })).toBeVisible()
   expect(state.importReads).toBeGreaterThan(reads)
   expect(state.activities).toBe(0)
@@ -108,7 +108,7 @@ test('trusted interaction is throttled and continue renews without remounting th
   await search.press('ArrowRight')
   await search.press('ArrowLeft')
   expect(state.activities).toBe(1)
-  await advance(page, state, 775_000)
+  await advance(page, state, 1_675_000)
   await expect(page.getByRole('dialog', { name: '会话即将到期' })).toBeHidden()
   await expect(search).toHaveValue('保留未提交内容')
   await advance(page, state, 65_000)
@@ -152,9 +152,9 @@ test('a locally expired tab confirms a missed renewal instead of logging out the
   await search.fill('到期确认后仍保留')
   const reads = state.studentReads
   await advance(page, state, 600_000)
-  state.idle = state.now + 900_000 // Another tab renewed; its broadcast was missed.
+  state.idle = state.now + 1_800_000 // Another tab renewed; its broadcast was missed.
   const checks = state.meReads
-  await advance(page, state, 300_000)
+  await advance(page, state, 1_200_000)
   await expect.poll(() => state.meReads).toBeGreaterThan(checks)
   await expect(search).toBeVisible()
   await expect(search).toHaveValue('到期确认后仍保留')
@@ -184,11 +184,11 @@ test('failed expiry verification hides private content and explicit retry restor
   await search.fill('网络恢复后保留')
   const reads = state.studentReads
   state.meStatus = 503
-  await advance(page, state, 900_000)
+  await advance(page, state, 1_800_000)
   await expect(page.getByText('无法确认会话是否仍然有效，请检查网络后重试', { exact: true })).toBeVisible()
   await expect(page.locator('.app-header')).toBeHidden()
   await expect(search).toBeHidden()
-  state.meStatus = 0; state.idle = state.now + 900_000
+  state.meStatus = 0; state.idle = state.now + 1_800_000
   await page.getByRole('button', { name: '重试', exact: true }).click()
   await expect(search).toBeVisible()
   await expect(search).toHaveValue('网络恢复后保留')
@@ -270,7 +270,7 @@ test('late activity replies and old-session broadcasts cannot renew a replacemen
     key: 'math-agent:auth-event', newValue: JSON.stringify({ source: 'old-tab', id: 'stale-activity', kind: 'activity',
       session: { session_id: 'session-1', idle_expires_at: '2099-01-01T00:00:00Z' } }),
   })))
-  await advance(page, state, 900_000)
+  await advance(page, state, 1_800_000)
   await expect(page.getByRole('heading', { name: '登录数学教学 Agent', exact: true })).toBeVisible()
   expect(state.logouts).toBe(1)
 })

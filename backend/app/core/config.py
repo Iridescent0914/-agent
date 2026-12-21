@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     teaching_auth_enabled: bool = True
     auth_csrf_enabled: bool = True
     stage6_production_enabled: bool = False
-    auth_idle_timeout_seconds: int = Field(default=900, ge=60, le=86400)
+    auth_idle_timeout_seconds: int = Field(default=1800, ge=60, le=86400)
     auth_session_lifetime_seconds: int = Field(default=28800, ge=300, le=604800)
     auth_idle_warning_seconds: int = Field(default=60, ge=1, le=300)
     auth_activity_throttle_seconds: int = Field(default=60, ge=1, le=300)
@@ -175,6 +175,8 @@ class Settings(BaseSettings):
     question_relabel_default_budget_cny: float = Field(default=20.0, ge=0.1, le=1000, allow_inf_nan=False)
     question_relabel_parallel_groups: int = Field(default=3, ge=1, le=3)
     question_relabel_round_timeout_seconds: float = Field(default=480.0, ge=1, le=3600)
+    question_relabel_retention_days: int = Field(default=7, ge=1, le=365)
+    question_relabel_history_limit: int = Field(default=30, ge=1, le=1000)
 
     model_config = SettingsConfigDict(
         env_file=".env",

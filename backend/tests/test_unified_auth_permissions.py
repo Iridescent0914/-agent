@@ -24,8 +24,12 @@ from app.models import (
 )
 from app.services import import_teacher_auth
 from app.services import question_relabel
+from app.services import maintenance
 from app.services.question_import_s2 import FLASH_MODEL
-from app.models import QuestionRelabelJob, QuestionRelabelResult
+from app.models import (
+    QuestionRelabelAttempt, QuestionRelabelJob, QuestionRelabelResult,
+    QuestionRelabelReviewDraft,
+)
 from app.services.assets import (
     cleanup_orphan_teacher_assets, delete_teacher_asset_if_unreferenced,
     referenced_teacher_assets,
@@ -566,6 +570,94 @@ def test_other_teacher_must_explicitly_replace_unreviewed_relabel_job(scope, mon
     assert first_teacher.post(f"{url}/{first_job_id}/results/{scope['question_id']}/confirm", json={
         "exam_point_id": str(scope["default_id"]), "expected_review_revision": revision,
     }).status_code == 409
+
+
+def test_relabel_history_retains_newest_30_and_seven_days(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_relabel_retention_days", 7)
+    monkeypatch.setattr(settings, "question_relabel_history_limit", 30)
+    monkeypatch.setattr(maintenance, "SessionLocal", scope["factory"])
+    now = datetime.now(timezone.utc)
+    with scope["factory"]() as db:
+        jobs = []
+        for index in range(33):
+            job = QuestionRelabelJob(
+                requested_by="retention-teacher", status="completed", model=FLASH_MODEL,
+                catalog={}, questions=[], total_count=0, budget_cny=20,
+                created_at=now - (timedelta(days=8) if index == 32 else timedelta(hours=index)),
+            )
+            db.add(job)
+            jobs.append(job)
+        db.flush()
+        for index in (0, 31, 32):
+            db.add(QuestionRelabelResult(
+                job_id=jobs[index].id, question_id=scope["question_id"],
+                snapshot_revision=0, snapshot_fingerprint="0" * 64, status="suggested",
+            ))
+            db.add(QuestionRelabelReviewDraft(
+                job_id=jobs[index].id, reviewer_key="retention-reviewer",
+                question_id=scope["question_id"], review_revision=0,
+                selection={}, decision="deferred",
+            ))
+        attempt = QuestionRelabelAttempt(
+            job_id=jobs[32].id, worker_token=uuid4(), status="in_flight")
+        db.add(attempt)
+        db.commit()
+        job_ids = [job.id for job in jobs]
+        attempt_id = attempt.id
+
+    assert maintenance.run_relabel_history_maintenance() == {"removed": 2}
+    with scope["factory"]() as db:
+        assert db.get(QuestionRelabelJob, job_ids[0]) is not None
+        assert db.get(QuestionRelabelJob, job_ids[29]) is not None
+        assert db.get(QuestionRelabelJob, job_ids[30]) is None
+        assert db.get(QuestionRelabelJob, job_ids[31]) is None
+        assert db.get(QuestionRelabelResult, (job_ids[31], scope["question_id"])) is None
+        assert db.get(QuestionRelabelReviewDraft, (job_ids[31], "retention-reviewer", scope["question_id"])) is None
+        assert db.get(QuestionRelabelJob, job_ids[32]) is not None
+        attempt = db.get(QuestionRelabelAttempt, attempt_id)
+        attempt.status = "unknown"
+        db.commit()
+
+    assert maintenance.run_relabel_history_maintenance() == {"removed": 0}
+    with scope["factory"]() as db:
+        db.get(QuestionRelabelAttempt, attempt_id).finished_at = now
+        db.commit()
+    assert maintenance.run_relabel_history_maintenance() == {"removed": 1}
+    with scope["factory"]() as db:
+        assert db.get(QuestionRelabelJob, job_ids[32]) is None
+        assert db.get(QuestionRelabelAttempt, attempt_id) is None
+        assert db.get(QuestionRelabelResult, (job_ids[0], scope["question_id"])) is not None
+        assert question_relabel.prune_history(db, as_of=now + timedelta(days=9)) == 29
+        assert db.get(QuestionRelabelJob, job_ids[0]) is not None  # Keep current task.
+        db.commit()
+
+
+def test_start_relabel_job_immediately_prunes_excess_history(scope, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_enabled", True)
+    monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
+    monkeypatch.setattr(settings, "question_import_s2_base_url", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "question_import_s2_model", FLASH_MODEL)
+    monkeypatch.setattr(settings, "question_relabel_retention_days", 7)
+    monkeypatch.setattr(settings, "question_relabel_history_limit", 30)
+    now = datetime.now(timezone.utc)
+    with scope["factory"]() as db:
+        for index in range(30):
+            db.add(QuestionRelabelJob(
+                requested_by="old-teacher", status="completed", model=FLASH_MODEL,
+                catalog={}, questions=[], total_count=0, budget_cny=20,
+                created_at=now - timedelta(minutes=index + 1),
+            ))
+        db.commit()
+
+    client = login(scope)
+    started = client.post("/api/v1/exam-points/relabel-jobs", json={})
+    assert started.status_code == 202, started.text
+    history = client.get("/api/v1/exam-points/relabel-jobs?page=1&page_size=30")
+    assert history.status_code == 200, history.text
+    assert history.json()["total"] == 30
+    assert history.json()["items"][0]["id"] == started.json()["id"]
 
 
 def test_relabel_oversized_images_are_counted_separately_without_model_call(scope, monkeypatch):

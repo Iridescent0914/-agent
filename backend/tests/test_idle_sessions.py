@@ -31,7 +31,7 @@ def clock(monkeypatch):
     settings = get_settings()
     for key, value in {
         "app_env": "test", "teaching_auth_enabled": True, "question_import_auth_enabled": True,
-        "question_import_secure_cookies": False, "auth_idle_timeout_seconds": 900,
+        "question_import_secure_cookies": False, "auth_idle_timeout_seconds": 1800,
         "auth_session_lifetime_seconds": 28800, "auth_idle_warning_seconds": 60,
         "auth_activity_throttle_seconds": 60,
     }.items():
@@ -108,9 +108,9 @@ def test_auth_aliases_issue_the_same_safe_session_contract_and_eight_hour_cookie
     assert set(metadata) == SESSION_FIELDS
     assert UUID(metadata["session_id"]) == session_values(scope)["session_id"]
     assert datetime.fromisoformat(metadata["server_time"]) == scope.clock.now
-    assert datetime.fromisoformat(metadata["idle_expires_at"]) == scope.clock.now + timedelta(minutes=15)
+    assert datetime.fromisoformat(metadata["idle_expires_at"]) == scope.clock.now + timedelta(minutes=30)
     assert datetime.fromisoformat(metadata["absolute_expires_at"]) == scope.clock.now + timedelta(hours=8)
-    assert metadata["idle_timeout_seconds"] == 900 and metadata["warning_seconds"] == 60
+    assert metadata["idle_timeout_seconds"] == 1800 and metadata["warning_seconds"] == 60
     assert metadata["activity_throttle_seconds"] == 60
     cookie = response.headers["set-cookie"].lower()
     assert all(part in cookie for part in ("max-age=28800", "httponly", "samesite=strict", "path=/api/v1"))
@@ -141,13 +141,13 @@ def test_get_polling_and_images_never_renew_and_all_entry_points_expire_at_idle_
     paths = ["/api/v1/auth/me", "/api/v1/teaching-auth/me", "/api/v1/import-auth/me",
              "/api/v1/classes", "/api/v1/question-imports", "/api/v1/questions",
              f"/api/v1/assets/rational/{scope.filename}", f"/assets/rational/{scope.filename}"]
-    for elapsed in (300, 600, 899):
+    for elapsed in (300, 900, 1799):
         scope.clock.now = original["last_activity_at"] + timedelta(seconds=elapsed)
         for path in paths:
             response = scope.client.get(path)
             assert response.status_code == 200, (path, response.text)
         assert session_values(scope) == original
-    scope.clock.now = original["last_activity_at"] + timedelta(seconds=900)
+    scope.clock.now = original["last_activity_at"] + timedelta(seconds=1800)
     for path in paths:
         response = scope.client.get(path)
         assert response.status_code == 401, (path, response.text)
@@ -159,7 +159,7 @@ def test_get_polling_and_images_never_renew_and_all_entry_points_expire_at_idle_
 def test_only_explicit_activity_renews_idle_without_changing_absolute_expiry_or_cookie(scope, prefix):
     initial = login(scope).json()["session"]
     before = session_values(scope)
-    scope.clock.now += timedelta(minutes=14)
+    scope.clock.now += timedelta(minutes=29)
     response = scope.client.post(f"/api/v1/{prefix}/activity", headers={"Origin": "http://testserver"})
     assert response.status_code == 200, response.text
     assert response.json()["session"]["session_id"] == initial["session_id"]
@@ -169,7 +169,7 @@ def test_only_explicit_activity_renews_idle_without_changing_absolute_expiry_or_
     after = session_values(scope)
     assert after["last_activity_at"] == scope.clock.now
     assert after["expires_at"] == before["expires_at"]
-    scope.clock.now += timedelta(minutes=14)
+    scope.clock.now += timedelta(minutes=29)
     assert scope.client.get("/api/v1/auth/me").status_code == 200
     scope.clock.now += timedelta(minutes=1)
     assert scope.client.post("/api/v1/auth/activity").status_code == 401
@@ -200,7 +200,7 @@ def test_activity_cannot_recreate_or_renew_an_invalid_old_session(scope, reason)
     token = scope.client.cookies.get(auth.COOKIE_NAME)
     original = session_values(scope)
     if reason == "idle":
-        scope.clock.now += timedelta(minutes=15)
+        scope.clock.now += timedelta(minutes=30)
     elif reason == "absolute":
         scope.clock.now = original["expires_at"]
     elif reason == "logout":

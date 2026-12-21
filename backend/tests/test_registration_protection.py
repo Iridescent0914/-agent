@@ -122,7 +122,7 @@ def test_policy_and_invitation_requirement_are_shared_by_all_auth_aliases(scope,
     created = signup(scope, invite["code"], prefix=prefix)
     assert created.status_code == 201, created.text
     assert created.json()["is_admin"] is False
-    assert created.json()["session"]["idle_timeout_seconds"] == 900
+    assert created.json()["session"]["idle_timeout_seconds"] == 1800
     with scope.factory() as db:
         stored = db.get(RegistrationInvite, UUID(invite["id"]))
         assert stored.used_by == UUID(created.json()["id"])

@@ -136,6 +136,7 @@ def start(db: Session, actor: str, budget_cny: float | None = None,
         status="pending",
     ) for entry in questions)
     db.flush()
+    prune_history(db)
     return job
 
 
@@ -143,6 +144,34 @@ def latest(db: Session) -> QuestionRelabelJob | None:
     return db.scalar(select(QuestionRelabelJob).options(
         defer(QuestionRelabelJob.catalog), defer(QuestionRelabelJob.questions)).order_by(
         QuestionRelabelJob.created_at.desc(), QuestionRelabelJob.id.desc()).limit(1))
+
+
+def prune_history(db: Session, *, as_of: datetime | None = None) -> int:
+    """Remove expired or excess historical runs without touching live work."""
+    db.execute(text("SELECT pg_advisory_xact_lock(530060)"))
+    settings = get_settings()
+    now = as_of or db.scalar(select(func.clock_timestamp()))
+    cutoff = now - timedelta(days=settings.question_relabel_retention_days)
+    jobs = list(db.execute(select(
+        QuestionRelabelJob.id, QuestionRelabelJob.created_at, QuestionRelabelJob.status,
+    ).order_by(QuestionRelabelJob.created_at.desc(), QuestionRelabelJob.id.desc())))
+    candidates = [job_id for index, (job_id, created_at, status) in enumerate(jobs)
+                  if index > 0 and status not in {"queued", "processing"}
+                  and (created_at < cutoff or index >= settings.question_relabel_history_limit)]
+    if not candidates:
+        return 0
+    late_request_cutoff = now - _lease_duration()
+    in_flight = set(db.scalars(select(QuestionRelabelAttempt.job_id).where(
+        QuestionRelabelAttempt.job_id.in_(candidates),
+        or_(QuestionRelabelAttempt.status == "in_flight",
+            and_(QuestionRelabelAttempt.status == "unknown",
+                 QuestionRelabelAttempt.finished_at.is_(None),
+                 QuestionRelabelAttempt.created_at >= late_request_cutoff))).distinct()))
+    removable = [job_id for job_id in candidates if job_id not in in_flight]
+    for offset in range(0, len(removable), 500):
+        db.execute(delete(QuestionRelabelJob).where(
+            QuestionRelabelJob.id.in_(removable[offset:offset + 500])))
+    return len(removable)
 
 
 def require_latest(db: Session, job_id: uuid.UUID) -> None:

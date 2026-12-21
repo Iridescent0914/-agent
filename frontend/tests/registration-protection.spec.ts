@@ -12,8 +12,8 @@ async function setup(page: Page, account: 'admin' | 'teacher' | null = null) {
     unexpected: [] as string[] }
   const teacher = () => ({ id: state.account, username: state.account, is_admin: state.account === 'admin', auth_enabled: true,
     session: { session_id: `session-${state.account}`, server_time: new Date(state.now).toISOString(),
-      idle_expires_at: new Date(start + 900_000).toISOString(), absolute_expires_at: new Date(start + 28_800_000).toISOString(),
-      idle_timeout_seconds: 900, warning_seconds: 60, activity_throttle_seconds: 60 } })
+      idle_expires_at: new Date(start + 1_800_000).toISOString(), absolute_expires_at: new Date(start + 28_800_000).toISOString(),
+      idle_timeout_seconds: 1800, warning_seconds: 60, activity_throttle_seconds: 60 } })
   await page.context().route('**/api/v1/**', async route => {
     const request = route.request(), path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/auth/me') return route.fulfill(state.account ? { json: teacher() } : { status: 401, json: { message: '请登录' } })
