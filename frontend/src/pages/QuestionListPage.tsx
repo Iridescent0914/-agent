@@ -5,7 +5,6 @@ import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { apiDelete, apiGet } from '../api/client'
 import type { Page, QuestionCatalogStats, QuestionSummary } from '../types'
-import { useTeachingAccess } from '../components/TeachingAccess'
 import { SingleQuestionUpload } from '../components/SingleQuestionUpload'
 
 const typeLabel: Record<string, string> = {
@@ -44,8 +43,6 @@ function pathForExamPoint(tree: ExamPointTree, id: string) {
 }
 
 export function QuestionListPage() {
-  const { teacher } = useTeachingAccess()
-  const isAdmin = teacher?.is_admin === true
   const [filterForm] = Form.useForm()
   const [searchParams, setSearchParams] = useSearchParams()
   const [data, setData] = useState<Page<QuestionSummary> | null>(null)
@@ -112,7 +109,6 @@ export function QuestionListPage() {
   }, [filterForm, searchParams, tree])
 
   function deleteQuestion(record: QuestionSummary) {
-    if (!isAdmin) return
     Modal.confirm({
       title: `删除题目 ${record.original_qid}？`,
       content: '题目将退出题库和后续组卷；既有试卷快照与历史作答会保留。',
@@ -176,7 +172,7 @@ export function QuestionListPage() {
               查看/编辑
             </Button>
           </Link>
-          {isAdmin && <Button danger type='text' icon={<DeleteOutlined />} onClick={() => deleteQuestion(record)}>删除</Button>}
+          <Button danger type='text' icon={<DeleteOutlined />} onClick={() => deleteQuestion(record)}>删除</Button>
         </Space>
       },
     },
@@ -207,9 +203,8 @@ export function QuestionListPage() {
           <Typography.Title level={2}>题库</Typography.Title>
           <Typography.Text type='secondary'>可按六至九年级完整教材目录逐级选择年级、章、主属节、知识点和主属考点；只有结构化答案可靠的题目才进入自动组卷池。</Typography.Text>
         </div>
-        {isAdmin && <SingleQuestionUpload />}
+        <SingleQuestionUpload />
       </div>
-      {!isAdmin && <Alert type="info" showIcon message="可编辑共享题库并调整题目入池状态" description="上传单题和删除题目由管理员操作。" />}
       <Row gutter={16}>
         <Col xs={24} md={8}><Card><Statistic title="原始题库" value={stats?.total ?? 0} suffix="组" /></Card></Col>
         <Col xs={12} md={8}><Card><Statistic title="自动组卷池" value={stats?.ready_count ?? 0} suffix="组" valueStyle={{ color: '#237804' }} /></Card></Col>

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import ExamPoint, KnowledgePoint, Question, QuestionImportItem
-from app.services.teaching_access import TeachingPrincipal, authorize, require_admin
+from app.services.teaching_access import TeachingPrincipal, authorize
 from pydantic import BaseModel
 from app.schemas.common import Page
 from app.schemas.questions import (
@@ -247,10 +247,10 @@ def delete_question_asset(
     return Response(status_code=204)
 
 
-@router.post('', response_model=QuestionDetail, status_code=201, dependencies=[Depends(require_admin)])
+@router.post('', response_model=QuestionDetail, status_code=201)
 def create_question(
     request: QuestionCreateRequest, db: Session = Depends(get_db),
-    principal: TeachingPrincipal | None = Depends(require_admin),
+    principal: TeachingPrincipal | None = Depends(authorize),
 ) -> QuestionDetail:
     actor = _question_actor(principal)
     db.execute(text('SELECT pg_advisory_xact_lock(530054)'))
@@ -572,12 +572,12 @@ def assign_exam_point(
     return _detail(db, question.id)
 
 
-@router.delete('/{question_id}', dependencies=[Depends(require_admin)])
+@router.delete('/{question_id}')
 def archive_question(
     question_id: uuid.UUID,
     request: QuestionArchiveRequest,
     db: Session = Depends(get_db),
-    principal: TeachingPrincipal | None = Depends(require_admin),
+    principal: TeachingPrincipal | None = Depends(authorize),
 ):
     question = db.scalar(
         select(Question).where(

@@ -139,12 +139,9 @@ def test_shared_catalog_reads_require_login(scope, path):
     assert response.status_code == 401, response.text
 
 
-CATALOG_WRITES = [
+TEACHER_WRITES = [
     ("POST", "/questions"),
     ("DELETE", "/questions/{question_id}"),
-]
-
-TEACHER_WRITES = [
     ("POST", "/questions/assets"),
     ("DELETE", "/questions/assets/00000000000000000000000000000001.png"),
     ("PUT", "/questions/{question_id}"),
@@ -163,22 +160,35 @@ TEACHER_WRITES = [
 ]
 
 
-@pytest.mark.parametrize("method,path", CATALOG_WRITES)
-def test_catalog_writes_reject_anonymous_and_ordinary_teachers(scope, method, path):
-    client = scope["clients"][0]
-    url = "/api/v1" + path.format(**scope)
-    assert client.request(method, url, json={}).status_code == 401
-    login(scope)
-    response = client.request(method, url, json={})
-    assert response.status_code == 403, response.text
-    assert "管理员" in response.json()["message"]
-
-
 @pytest.mark.parametrize("method,path", TEACHER_WRITES)
 def test_teacher_writes_still_require_login(scope, method, path):
     url = "/api/v1" + path.format(**scope)
     response = scope["clients"][0].request(method, url, json={})
     assert response.status_code == 401, response.text
+
+
+def test_ordinary_teachers_can_upload_and_archive_shared_question(scope):
+    author = login(scope)
+    peer = login(scope, 1)
+    created = author.post("/api/v1/questions", json={
+        "question_type": "fill_blank", "difficulty": 3,
+        "question_text": f"教师单题上传 {uuid4().hex}：1+1=____。",
+        "reference_answer_raw": "2",
+        "main_knowledge_point_code": scope["knowledge_code"],
+    })
+    assert created.status_code == 201, created.text
+    question_id = created.json()["id"]
+    assert created.json()["reviewed_by"] == scope["accounts"][0]["username"]
+    assert peer.get(f"/api/v1/questions/{question_id}").status_code == 200
+
+    archived = peer.request("DELETE", f"/api/v1/questions/{question_id}", json={})
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["deleted_id"] == question_id
+    assert author.get(f"/api/v1/questions/{question_id}").status_code == 404
+    with scope["factory"]() as db:
+        question = db.get(Question, UUID(question_id))
+        assert question.archived_at is not None
+        assert question.archived_by == scope["accounts"][1]["username"]
 
 
 def test_ordinary_teacher_reads_shared_questions_and_exam_points(scope):
