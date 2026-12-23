@@ -169,8 +169,26 @@ type AnswerUnitDraft = { item_id: string; subquestion_no: number | null; blank_n
   answer: string; accepted_answers: string; answer_match_type: 'choice' | 'numeric' | 'exact' | 'latex_exact' }
 type S5ReviewDraft = { itemId: string; revision: number; route: 'library_only' | 'direct_pool';
   reason: string; units: AnswerUnitDraft[]; preflight: S5PreflightRow | null }
-type S5BulkDraft = { selectedIds: string[]; route: 'library_only' | 'direct_pool'; reason: string;
+type S5BulkDraft = { mode: 'manual' | 'automatic'; selectedIds: string[]; route: 'library_only' | 'direct_pool'; reason: string;
   units: Record<string, AnswerUnitDraft[]>; preflight: S5Preflight | null; screening: S5Preflight | null }
+type AutomaticFinalView = { snapshot: string; items: Array<{ id: string; revision: number; payload: Candidate['payload'] }>;
+  catalog: { items: Array<{ item_id: string; matches: CatalogReviewMatch[] }> } }
+type AutomaticFinalRequest = { operation_id: string; snapshot: string; items: Array<{
+  item_id: string; expected_revision: number; route: 'library_only' | 'direct_pool';
+  selected_answer_id?: string; matches: Array<{ match_id: string; decision: 'not_duplicate' }>;
+  answer_review_items?: ReturnType<typeof answerUnitsPayload>
+}> }
+
+function automaticFinalPendingKey(batchId: string) { return privateStorageKey(`import-final:${batchId}`) }
+function readAutomaticFinalPending(batchId: string): AutomaticFinalRequest | null {
+  try {
+    const raw = localStorage.getItem(automaticFinalPendingKey(batchId))
+    const value = raw ? JSON.parse(raw) as AutomaticFinalRequest : null
+    if (value && typeof value.operation_id === 'string' && typeof value.snapshot === 'string'
+        && Array.isArray(value.items)) return value
+  } catch { /* The server remains authoritative if browser storage is unavailable. */ }
+  return null
+}
 type S5IssueDraft = { issue: ReviewIssue; decision: 'acknowledged' | 'deferred' | 'ignored' | 'pending'; reason: string }
 type S6Selection = { item_id: string; expected_revision: number; question_event_id: string }
 type S6Request = { operation_id: string; items: S6Selection[] }
@@ -453,6 +471,9 @@ export function QuestionImportPage() {
   const [reviewBusy, setReviewBusy] = useState(false)
   const [bulkDraft, setBulkDraft] = useState<S5BulkDraft | null>(null)
   const [bulkBusy, setBulkBusy] = useState(false)
+  const [automaticFinalPending, setAutomaticFinalPending] = useState<AutomaticFinalRequest | null>(null)
+  const [automaticFinalChecked, setAutomaticFinalChecked] = useState(false)
+  const [automaticFinalError, setAutomaticFinalError] = useState<string | null>(null)
   const [structureDraft, setStructureDraft] = useState<AnswerStructureDraft | null>(null)
   const [structureBusy, setStructureBusy] = useState(false)
   const [bulkRevokeBusy, setBulkRevokeBusy] = useState(false)
@@ -477,6 +498,10 @@ export function QuestionImportPage() {
     setS5Summary(null)
     setS5Reviews(null)
     setReviewDraft(null)
+    setBulkDraft(null)
+    setAutomaticFinalPending(null)
+    setAutomaticFinalChecked(false)
+    setAutomaticFinalError(null)
     setS6Draft(null)
     setIssueDraft(null)
     setAnswerSourceDraft(null)
@@ -697,7 +722,7 @@ export function QuestionImportPage() {
     })
   }
 
-  async function viewCandidates(id: string) {
+  async function viewCandidates(id: string): Promise<Candidate[] | null> {
     try {
       const [items, issues, initialImages, currentCatalog, summary, reviews] = await Promise.all([
         apiGet<Candidate[]>(`/question-imports/${id}/items`),
@@ -728,7 +753,8 @@ export function QuestionImportPage() {
         preflight: null, requestItems: pending.items, pendingRequest: pending,
         result: null, serverBlockers: null } : null)
       if (imageRows !== initialImages) await refreshS5(id)
-    } catch (error) { message.error(error instanceof Error ? error.message : '候选题加载失败') }
+      return items
+    } catch (error) { message.error(error instanceof Error ? error.message : '候选题加载失败'); return null }
   }
 
   async function checkExactCatalog(id: string) {
@@ -934,7 +960,81 @@ export function QuestionImportPage() {
   }
 
   function openBulkReview() {
-    setBulkDraft({ selectedIds: [], route: 'library_only', reason: '', units: {}, preflight: null, screening: null })
+    setBulkDraft({ mode: 'manual', selectedIds: [], route: 'library_only', reason: '', units: {}, preflight: null, screening: null })
+  }
+
+  async function openAutomaticFinal(batchId: string) {
+    const rows = await viewCandidates(batchId)
+    if (!rows) return
+    setAutomaticFinalPending(readAutomaticFinalPending(batchId))
+    setAutomaticFinalChecked(false)
+    setAutomaticFinalError(null)
+    setBulkDraft({ mode: 'automatic', selectedIds: rows.filter((item) => !item.is_fake
+      && !['skipped_duplicate', 'rejected'].includes(item.payload.teacher_decision || ''))
+      .slice(0, 200).map((item) => item.id), route: 'library_only', reason: '', units: {},
+      preflight: null, screening: null })
+  }
+
+  async function submitAutomaticFinal(batchId: string, request: AutomaticFinalRequest) {
+    setBulkBusy(true)
+    setAutomaticFinalError(null)
+    setAutomaticFinalPending(request)
+    try { localStorage.setItem(automaticFinalPendingKey(batchId), JSON.stringify(request)) }
+    catch { /* Keep the request in component state. */ }
+    try {
+      const result = await apiPost<{ count: number; skipped: number; replayed: boolean; batch_status?: string }>(
+        `/question-imports/${batchId}/automation/confirm`, request)
+      try { localStorage.removeItem(automaticFinalPendingKey(batchId)) } catch { /* Already durable on server. */ }
+      setAutomaticFinalPending(null)
+      setBulkDraft(null)
+      message.success(`${result.replayed ? '已找回提交结果' : '已完成统一确认'}：入库 ${result.count} 题，跳过 ${result.skipped || 0} 题`)
+      if (['completed', 'completed_with_unassigned', 'ended_partial'].includes(result.batch_status || '')) closeCandidateModal()
+      await reload(batchId)
+      if (!['completed', 'completed_with_unassigned', 'ended_partial'].includes(result.batch_status || '')) await viewCandidates(batchId)
+    } catch (error) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+        try { localStorage.removeItem(automaticFinalPendingKey(batchId)) } catch { /* No committed operation. */ }
+        setAutomaticFinalPending(null)
+        setAutomaticFinalChecked(false)
+        setBulkDraft((current) => current ? { ...current, preflight: null, screening: null } : current)
+        setAutomaticFinalError(`${error.message}。请刷新候选与查重结果后重新预检。`)
+      } else setAutomaticFinalError('提交结果尚未确认，请用原操作编号重试，系统会避免重复入库。')
+    } finally { setBulkBusy(false) }
+  }
+
+  async function confirmAutomaticFinal() {
+    if (!selectedBatchId || !bulkDraft || bulkDraft.mode !== 'automatic') return
+    const batchId = selectedBatchId
+    if (automaticFinalPending) { await submitAutomaticFinal(batchId, automaticFinalPending); return }
+    if (!automaticFinalChecked) { message.warning('请先确认已核对所选题目'); return }
+    const ids = bulkDraft.selectedIds
+    if (ids.length && (bulkDraft.preflight?.summary.selected !== ids.length || bulkDraft.preflight.summary.blocked)) {
+      message.warning('请先通过所选题目的整批预检'); return
+    }
+    setBulkBusy(true)
+    try {
+      const view = await apiPost<AutomaticFinalView>(`/question-imports/${batchId}/automation/final-review`, {})
+      const items = ids.map((id) => {
+        const item = view.items.find((row) => row.id === id)
+        const local = candidates.find((row) => row.id === id)
+        if (!item || !local || item.revision !== local.revision) throw new Error('候选题已变化，请刷新并重新预检')
+        const matches = view.catalog.items.find((row) => row.item_id === id)?.matches || []
+        if (matches.some((match) => match.kind === 'exact')) throw new Error(`第 ${local.ordinal} 题与题库完全相同，请刷新候选并跳过`)
+        if (matches.some((match) => match.decision === 'pending')) throw new Error(`请先在候选页面判断第 ${local.ordinal} 题的相似题`)
+        if (matches.some((match) => match.decision === 'skip_existing')) throw new Error(`第 ${local.ordinal} 题已决定跳过，请刷新候选`)
+        return { item_id: id, expected_revision: item.revision, route: bulkDraft.route,
+          ...(item.payload.selected_answer_id ? { selected_answer_id: item.payload.selected_answer_id } : {}),
+          matches: matches.filter((match) => match.kind === 'nearby').map((match) => ({
+            match_id: match.id, decision: 'not_duplicate' as const })),
+          ...(bulkDraft.route === 'direct_pool' ? { answer_review_items: answerUnitsPayload(
+            bulkDraft.units[id] || answerUnitsForItem(local)) } : {}),
+        }
+      })
+      const request: AutomaticFinalRequest = { operation_id: crypto.randomUUID(), snapshot: view.snapshot, items }
+      await submitAutomaticFinal(batchId, request)
+    } catch (error) {
+      setAutomaticFinalError(error instanceof Error ? error.message : '统一确认准备失败')
+    } finally { setBulkBusy(false) }
   }
 
   function bulkSelections(draft: S5BulkDraft, ids: string[], rows: Candidate[] = candidates) {
@@ -1537,6 +1637,7 @@ export function QuestionImportPage() {
   }
 
   const selectedBatch = batches.find((item) => item.id === selectedBatchId)
+  const isAutomaticFinal = selectedBatch?.checkpoint.automation?.status === 'ready_for_confirmation'
   const s2 = selectedBatch?.checkpoint?.s2
   const incompleteS2UnitCount = s2?.units?.filter((unit) => unit.incomplete_review_required).length || 0
   const reconciliation = selectedBatch?.checkpoint?.s3?.source_answer_reconciliation
@@ -1837,19 +1938,41 @@ export function QuestionImportPage() {
           onChange={(event) => setCatalogDecisionReason(event.target.value)} />}
       </>}
     </Modal>
-    <Modal title="批量审核" open={!!bulkDraft} width={1100}
+    <Modal title={bulkDraft?.mode === 'automatic' ? '批量预检与统一确认入库' : '批量审核'} open={!!bulkDraft} width={1100} zIndex={2000}
       onCancel={() => { if (!bulkBusy) setBulkDraft(null) }}
       footer={<Space wrap>
         <Button disabled={bulkBusy} onClick={() => setBulkDraft(null)}>关闭</Button>
-        <Button loading={bulkBusy} onClick={() => void previewBulkReview()}>预检所选题目</Button>
-        <Button type="primary" loading={bulkBusy}
-          disabled={!bulkDraft?.selectedIds.length || bulkDraft.preflight?.summary.selected !== bulkDraft.selectedIds.length || !!bulkDraft.preflight?.summary.blocked}
-          onClick={() => void saveBulkReview('approved')}>整批确认审核意向</Button>
-        <Button danger loading={bulkBusy} disabled={!bulkDraft?.selectedIds.length || !bulkDraft?.reason.trim()}
-          onClick={() => void saveBulkReview('rejected')}>整批拒绝所选题目</Button>
+        {bulkDraft?.mode === 'automatic' ? <>
+          {!automaticFinalPending && <Button loading={bulkBusy} onClick={() => void previewBulkReview()}>预检所选题目</Button>}
+          {!automaticFinalPending && <Checkbox checked={automaticFinalChecked}
+            onChange={(event) => setAutomaticFinalChecked(event.target.checked)}>
+            已核对题面、答案、标签及相似题决定
+          </Checkbox>}
+          <Button type="primary" loading={bulkBusy}
+            disabled={!automaticFinalPending && (!automaticFinalChecked
+              || (!!bulkDraft.selectedIds.length && (bulkDraft.preflight?.summary.selected !== bulkDraft.selectedIds.length
+                || !!bulkDraft.preflight?.summary.blocked))
+              || (!bulkDraft.selectedIds.length && bulkPendingItems().length > 0))}
+            onClick={() => void confirmAutomaticFinal()}>
+            {automaticFinalPending ? '用原操作编号重试' : bulkDraft.selectedIds.length
+              ? `统一确认并入库所选 ${bulkDraft.selectedIds.length} 题` : '确认完成批次'}
+          </Button>
+        </> : <>
+          <Button loading={bulkBusy} onClick={() => void previewBulkReview()}>预检所选题目</Button>
+          <Button type="primary" loading={bulkBusy}
+            disabled={!bulkDraft?.selectedIds.length || bulkDraft.preflight?.summary.selected !== bulkDraft.selectedIds.length || !!bulkDraft.preflight?.summary.blocked}
+            onClick={() => void saveBulkReview('approved')}>整批确认审核意向</Button>
+          <Button danger loading={bulkBusy} disabled={!bulkDraft?.selectedIds.length || !bulkDraft?.reason.trim()}
+            onClick={() => void saveBulkReview('rejected')}>整批拒绝所选题目</Button>
+        </>}
       </Space>}>
       {bulkDraft && <Space direction="vertical" size="middle" style={{ width: '100%', maxHeight: '68vh', overflowY: 'auto' }}>
-        <Alert showIcon type="info" message="答案项调整后请逐题保存草稿，再重新预检；确认审核后还需在正式提交区入库。任一所选题被阻断，本次整批审核都不会保存。" />
+        <Alert showIcon type="info" message={bulkDraft.mode === 'automatic'
+          ? '在候选页面核对和修改题目、答案、标签、题图及相似题；这里预检并一次提交审核与正式入库。任一所选题被阻断，本次提交不会写入。'
+          : '答案项调整后请逐题保存草稿，再重新预检；确认审核后还需在正式提交区入库。任一所选题被阻断，本次整批审核都不会保存。'} />
+        {automaticFinalError && bulkDraft.mode === 'automatic' && <Alert showIcon type="error" message={automaticFinalError} />}
+        {automaticFinalPending && bulkDraft.mode === 'automatic' && <Alert showIcon type="warning"
+          message="上次提交结果尚未确认，请使用原操作编号重试" />}
         <Space wrap>
           <Typography.Text strong>拟入库路径</Typography.Text>
           <Select aria-label="批量拟入库路径" style={{ width: 280 }} value={bulkDraft.route}
@@ -1930,8 +2053,10 @@ export function QuestionImportPage() {
               <Space wrap>
                 <Button size="small" disabled={units.length >= 50 || bulkBusy} onClick={() => setBulkDraft((current) => current ? { ...current, preflight: null, screening: null,
                   units: { ...current.units, [id]: [...units, { ...defaultAnswerUnit(item), item_id: `answer-${crypto.randomUUID().slice(0, 8)}`, answer: '' }] } } : current)}>添加答案项</Button>
-                <Button size="small" type="primary" disabled={bulkBusy || answerDraftSaved} onClick={() => void saveBulkAnswerDraft(item)}>保存本题答案项草稿</Button>
-                <Typography.Text type={answerDraftSaved ? 'success' : 'warning'}>{answerDraftSaved ? '已保存' : '未保存'}</Typography.Text>
+                {bulkDraft.mode === 'manual' && <>
+                  <Button size="small" type="primary" disabled={bulkBusy || answerDraftSaved} onClick={() => void saveBulkAnswerDraft(item)}>保存本题答案项草稿</Button>
+                  <Typography.Text type={answerDraftSaved ? 'success' : 'warning'}>{answerDraftSaved ? '已保存' : '未保存'}</Typography.Text>
+                </>}
               </Space>
             </Card>}
             {check?.blockers.map((problem, index) => <Typography.Paragraph key={`b-${index}`} type="danger">阻断：{problem.message}</Typography.Paragraph>)}
@@ -1940,11 +2065,11 @@ export function QuestionImportPage() {
         })}
         {bulkDraft.preflight && <Alert showIcon type={bulkDraft.preflight.summary.blocked ? 'warning' : 'success'}
           message={`预检 ${bulkDraft.preflight.summary.selected} 题：通过 ${bulkDraft.preflight.summary.eligible}，阻断 ${bulkDraft.preflight.summary.blocked}`} />}
-        <label>批量拒绝理由（拒绝时必填）<Input.TextArea rows={2} maxLength={500} value={bulkDraft.reason}
-          onChange={(event) => setBulkDraft((current) => current ? { ...current, reason: event.target.value } : current)} /></label>
+        {bulkDraft.mode === 'manual' && <label>批量拒绝理由（拒绝时必填）<Input.TextArea rows={2} maxLength={500} value={bulkDraft.reason}
+          onChange={(event) => setBulkDraft((current) => current ? { ...current, reason: event.target.value } : current)} /></label>}
       </Space>}
     </Modal>
-    <Modal title={`第 ${structureItem?.ordinal ?? '?'} 题 · 校对题目结构`} open={!!structureDraft} width={900}
+    <Modal title={`第 ${structureItem?.ordinal ?? '?'} 题 · 校对题目结构`} open={!!structureDraft} width={900} zIndex={2100}
       onCancel={() => { if (!structureBusy) setStructureDraft(null) }}
       footer={<Space wrap>
         <Button disabled={structureBusy} onClick={() => setStructureDraft(null)}>关闭</Button>
@@ -2193,7 +2318,8 @@ export function QuestionImportPage() {
            { title: '操作', width: 300, render: (_, batch: Batch) => <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'flex-start' }}>
              <QuestionImportAutomation batch={batch} budget={budget} operatorToken={operatorToken}
                ready={!!s2Config?.ready} onChange={() => void reload(batch.id)}
-               onAdvanced={() => void viewCandidates(batch.id)} />
+               onAdvanced={() => void viewCandidates(batch.id)}
+               onFinalReview={() => void openAutomaticFinal(batch.id)} />
              {!['queued', 'running', 'paused'].includes(batch.checkpoint.automation?.status || '') && <Space wrap>
              {['awaiting_s2', 's2_budget_paused'].includes(batch.stage) && batch.error_code !== 'CALL_LIMIT_REACHED' && <Button disabled={!s2Config?.ready} onClick={() => confirmStart(batch)}>{batch.stage === 's2_budget_paused' ? '继续题目识别' : '开始题目识别'}</Button>}
              {batch.checkpoint?.s2 && <Button onClick={() => void viewCandidates(batch.id)}>查看候选与页段</Button>}
@@ -2245,8 +2371,12 @@ export function QuestionImportPage() {
         <div><Typography.Text type="secondary">已决定的相似题从“待处理相似题”退出；下方筛选可查看全部相似题。</Typography.Text></div>
       </Card>}
       {s5Summary && <Card size="small" title="教师审核概况" style={{ marginBottom: 16 }}>
-        <Button style={{ marginBottom: 10 }} type="primary" disabled={!canEditCandidates || s5Summary.counts.pending === 0}
-          onClick={openBulkReview}>批量预检与审核</Button>
+        <Button style={{ marginBottom: 10 }} type="primary"
+          disabled={!canEditCandidates || (!isAutomaticFinal && s5Summary.counts.pending === 0)}
+          onClick={isAutomaticFinal ? () => void openAutomaticFinal(selectedBatchId!) : openBulkReview}>
+          {isAutomaticFinal ? '批量预检与统一确认' : '批量预检与审核'}
+        </Button>
+        {!isAutomaticFinal && <>
         <Space wrap style={{ marginBottom: 10, marginLeft: 8 }}>
           <Button type="primary" disabled={!canEditCandidates || (!approvedReviewRows.length && !readPendingS6(selectedBatchId || ''))}
             onClick={openS6Commit}>{readPendingS6(selectedBatchId || '') ? '继续核对上次提交' : `正式提交已审核题（${approvedReviewRows.length}）`}</Button>
@@ -2254,6 +2384,7 @@ export function QuestionImportPage() {
             || s5Summary.counts.invalid_review_records > 0 || !!readPendingS6(selectedBatchId || '')}
             loading={s6CompleteBusy} onClick={confirmS6Complete}>完成批次并清理临时文件</Button>
         </Space>
+        </>}
         <Space wrap>
           <Tag color="blue">真实候选 {s5Summary.counts.active_real}</Tag>
           <Tag>待审 {s5Summary.counts.pending}</Tag>
@@ -2267,7 +2398,9 @@ export function QuestionImportPage() {
         <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 4 }}>
           查重未检查 {s5Summary.counts.missing_catalog_check} 题，已过期 {s5Summary.counts.stale_catalog_check} 题；相同题 {s5Summary.counts.exact_match_items} 题，可能相似 {s5Summary.counts.near_match_items} 题；待认领答案 {s5Summary.counts.unassigned_answer_issues} 条，待认领题图 {s5Summary.counts.unassigned_images} 张。
         </Typography.Paragraph>
-        <Typography.Text type="secondary">先确认审核意向，再点击“正式提交已审核题”查看逐题阻断项与入库路径。可分批提交；所有候选题处理完后再完成批次。</Typography.Text>
+        <Typography.Text type="secondary">{isAutomaticFinal
+          ? '在此核对候选、答案、题图、标签和相似题，再进入批量预检；最终确认一次完成审核和正式入库。'
+          : '先确认审核意向，再点击“正式提交已审核题”查看逐题阻断项与入库路径。可分批提交；所有候选题处理完后再完成批次。'}</Typography.Text>
         {!!approvedReviewRows.length && <details style={{ marginTop: 8 }}>
           <summary>查看拟入库清单</summary>
           <Space direction="vertical" size="small" style={{ marginTop: 8, width: '100%' }}>
@@ -2453,10 +2586,10 @@ export function QuestionImportPage() {
                   <Typography.Title level={5}>题库查重结果</Typography.Title>
                   {renderCatalogReviewContent(item)}
                 </section>
-                <section className="question-import-candidate-panel">
+                {!isAutomaticFinal && <section className="question-import-candidate-panel">
                   <Typography.Title level={5}>入库审核</Typography.Title>
                   {renderS5ReviewContent(item)}
-                </section>
+                </section>}
               </div>
             </div>
           </Card>
