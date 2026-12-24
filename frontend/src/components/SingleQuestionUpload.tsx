@@ -1,19 +1,13 @@
 import { PlusOutlined, UploadOutlined } from '@ant-design/icons'
 import { Alert, Button, Checkbox, Col, Divider, Form, Input, Modal, Radio, Row, Select, Space, Typography, Upload, message } from 'antd'
 import type { UploadFile } from 'antd/es/upload/interface'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { apiDelete, apiGet, apiPost, apiPostForm } from '../api/client'
+import { apiDelete, apiPost, apiPostForm } from '../api/client'
 import type { AssetInfo, QuestionAnswerItemInput, QuestionDetail } from '../types'
 import { MathTextEditor } from './MathTextEditor'
+import { QuestionClassificationFields } from './QuestionClassificationFields'
 import { QuestionAnswerItemsEditor, answerItemFromReference, choiceLabelsInStem, newAnswerItem, normalizedAnswerItems } from './QuestionAnswerItemsEditor'
-
-interface ExamPoint { id: string; name: string; is_default: boolean }
-interface KnowledgePoint { key: string; name: string; exam_points: ExamPoint[] }
-interface Section { name: string; knowledge_points: KnowledgePoint[] }
-interface Chapter { code: string; name: string; sections: Section[] }
-interface Grade { name: string; chapters: Chapter[] }
-interface ExamPointTree { grades: Grade[] }
 
 interface CreateValues {
   original_qid?: string
@@ -28,6 +22,8 @@ interface CreateValues {
   options?: string[]
   reference_answer_raw?: string
   solution?: string
+  wrong_analysis?: string
+  estimated_score_rate?: string
   is_required: boolean
 }
 
@@ -44,29 +40,14 @@ export function SingleQuestionUpload() {
   const [form] = Form.useForm<CreateValues>()
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [tree, setTree] = useState<ExamPointTree | null>(null)
   const [images, setImages] = useState<UploadFile[]>([])
   const [separateOptions, setSeparateOptions] = useState(false)
   const [configureScoring, setConfigureScoring] = useState(false)
   const [answerItems, setAnswerItems] = useState<QuestionAnswerItemInput[]>([newAnswerItem('fill_blank')])
-  const gradeName = Form.useWatch('grade', form)
-  const chapterCode = Form.useWatch('chapter_code', form)
-  const sectionName = Form.useWatch('section', form)
-  const knowledgeCode = Form.useWatch('main_knowledge_point_code', form)
   const questionType = Form.useWatch('question_type', form)
   const questionText = Form.useWatch('question_text', form)
   const referenceAnswer = Form.useWatch('reference_answer_raw', form)
   const options = Form.useWatch('options', form)
-  const grade = tree?.grades.find(item => item.name === gradeName)
-  const chapter = grade?.chapters.find(item => item.code === chapterCode)
-  const section = chapter?.sections.find(item => item.name === sectionName)
-  const knowledge = section?.knowledge_points.find(item => item.key === knowledgeCode)
-
-  useEffect(() => {
-    if (!open || tree) return
-    apiGet<ExamPointTree>('/exam-points/tree').then(setTree)
-      .catch((reason: Error) => message.error(reason.message))
-  }, [open, tree])
 
   const begin = () => {
     form.resetFields()
@@ -116,6 +97,8 @@ export function SingleQuestionUpload() {
         main_knowledge_point_code: values.main_knowledge_point_code,
         exam_point_id: values.exam_point_id,
         solution: values.solution?.trim() || undefined,
+        wrong_analysis: values.wrong_analysis?.trim() || undefined,
+        estimated_score_rate: values.estimated_score_rate?.trim() || undefined,
         is_required: values.is_required,
         assets: uploaded.map(asset => ({ path: asset.path })),
       })
@@ -148,7 +131,7 @@ export function SingleQuestionUpload() {
           <Col xs={24} md={12}><Form.Item name="original_qid" label="题目编号（可留空，系统自动生成）"><Input maxLength={180} /></Form.Item></Col>
           <Col xs={12} md={6}><Form.Item name="question_type" label="题型" rules={[{ required: true }]}>
             <Select options={questionTypes} onChange={(value: string) => {
-              setSeparateOptions(false)
+              setSeparateOptions(value === 'choice')
               setConfigureScoring(false)
               setAnswerItems([newAnswerItem(value)])
               if (value === 'choice') form.setFieldValue('options', ['', '', '', ''])
@@ -157,37 +140,10 @@ export function SingleQuestionUpload() {
             <Select options={[1, 2, 3, 4, 5].map(value => ({ value, label: `${value} 星` }))} />
           </Form.Item></Col>
         </Row>
-        <Row gutter={16}>
-          <Col xs={12} md={6}><Form.Item name="grade" label="年级" rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={(tree?.grades || []).map(item => ({ value: item.name, label: item.name }))}
-              onChange={() => form.setFieldsValue({ chapter_code: undefined, section: undefined, main_knowledge_point_code: undefined, exam_point_id: undefined })} />
-          </Form.Item></Col>
-          <Col xs={12} md={6}><Form.Item name="chapter_code" label="章" rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" disabled={!gradeName}
-              options={(grade?.chapters || []).map(item => ({ value: item.code, label: item.name }))}
-              onChange={() => form.setFieldsValue({ section: undefined, main_knowledge_point_code: undefined, exam_point_id: undefined })} />
-          </Form.Item></Col>
-          <Col xs={12} md={6}><Form.Item name="section" label="主属节" rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" disabled={!chapterCode}
-              options={(chapter?.sections || []).map(item => ({ value: item.name, label: item.name }))}
-              onChange={() => form.setFieldsValue({ main_knowledge_point_code: undefined, exam_point_id: undefined })} />
-          </Form.Item></Col>
-          <Col xs={12} md={6}><Form.Item name="main_knowledge_point_code" label="主属知识点" rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" disabled={!sectionName}
-              options={(section?.knowledge_points || []).map(item => ({ value: item.key, label: item.name }))}
-              onChange={(code: string) => {
-                const point = section?.knowledge_points.find(item => item.key === code)
-                form.setFieldValue('exam_point_id', point?.exam_points.find(item => item.is_default)?.id)
-              }} />
-          </Form.Item></Col>
-        </Row>
-        <Form.Item name="exam_point_id" label="主属考点" rules={[{ required: true }]}>
-          <Select showSearch optionFilterProp="label" disabled={!knowledgeCode}
-            options={(knowledge?.exam_points || []).map(item => ({ value: item.id, label: item.name }))} />
-        </Form.Item>
-        <Form.Item name="question_text" label="题干文字（有题图时可留空）"><MathTextEditor rows={5} maxLength={10000} /></Form.Item>
-        <Form.Item label="题图（JPG、PNG、WebP；单张不超过 8 MB）">
-          <Upload accept="image/jpeg,image/png,image/webp" listType="picture-card" multiple maxCount={8}
+        <QuestionClassificationFields />
+        <Form.Item name="question_text" label="题干" extra="有题图时可留空；新上传的图片保存后会放在题干末尾。"><MathTextEditor rows={5} maxLength={10000} /></Form.Item>
+        <Form.Item label="题目图片（JPG、PNG、WebP；单张不超过 8 MB）">
+          <Upload accept="image/jpeg,image/png,image/webp" listType="picture-card" multiple maxCount={64}
             fileList={images} beforeUpload={file => {
               if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
                 message.error('仅支持 JPG、PNG 或 WebP 图片'); return Upload.LIST_IGNORE
@@ -197,10 +153,10 @@ export function SingleQuestionUpload() {
               }
               return false
             }} onChange={({ fileList }) => setImages(fileList)}>
-            {images.length < 8 && <div><PlusOutlined /><div>添加题图</div></div>}
+            {images.length < 64 && <div><PlusOutlined /><div style={{ marginTop: 8 }}>添加图片</div></div>}
           </Upload>
         </Form.Item>
-        {questionType === 'choice' && <Form.Item label="选项位置">
+        {questionType === 'choice' && <Form.Item label="选项位置" extra="题干中已有 A、B、C、D 等选项时，选择“选项已写在题干中”，避免重复显示。">
           <Radio.Group value={separateOptions ? 'separate' : 'inline'} onChange={event => {
             const separate = event.target.value === 'separate'
             setSeparateOptions(separate)
@@ -208,7 +164,7 @@ export function SingleQuestionUpload() {
               form.setFieldValue('options', ['', '', '', ''])
             }
           }}>
-            <Radio value="inline">选项已写在题干或题图中</Radio>
+            <Radio value="inline">选项已写在题干中</Radio>
             <Radio value="separate">单独填写选项</Radio>
           </Radio.Group>
         </Form.Item>}
@@ -253,8 +209,9 @@ export function SingleQuestionUpload() {
               ? 'ABCDEFGH'.slice(0, options.length).split('')
               : choiceLabelsInStem(questionText || '')} />
         </>}
-        <Form.Item name="solution" label="解析（可留空）"><MathTextEditor rows={3} maxLength={10000} /></Form.Item>
-        <Form.Item name="is_required" label="是否必做"><Select options={[{ value: false, label: '否' }, { value: true, label: '是' }]} /></Form.Item>
+        <Form.Item name="solution" label="解析"><MathTextEditor rows={3} maxLength={10000} /></Form.Item>
+        <Form.Item name="wrong_analysis" label="易错分析"><Input.TextArea rows={2} maxLength={10000} /></Form.Item>
+        <Form.Item name="estimated_score_rate" label="预估得分率"><Input maxLength={64} placeholder="例如 65% 或 0.65" /></Form.Item>
       </Form>
     </Modal>
   </>

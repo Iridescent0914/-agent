@@ -56,14 +56,18 @@ async function teaching(page: Page) {
     if (failure) return route.fulfill({ status: failure, json: { message: failure === 403 ? '没有该操作权限' : '登录已失效' } })
     if (!state.teacher) return route.fulfill({ status: 401, json: { message: '请先登录' } })
     if (path === '/admin/invitations') return route.fulfill({ json: [] })
-    if (path === '/questions/catalog' || path === '/questions/literacy-dimensions' || path === '/knowledge-points'
+    if (path === '/questions/catalog') return route.fulfill({ json: [{ code: 'rational', name: '有理数', sections: ['有理数'], knowledge_points: [] }] })
+    if (path === '/knowledge-points') return route.fulfill({ json: [{ id: 'kp-shared', code: 'rational.kp', name: '有理数',
+      chapter_code: 'rational', chapter_name: '有理数', grade: '六年级', section: '有理数', core_competencies: ['运算能力'],
+      available_question_count: 1, required_available_question_count: 0 }] })
+    if (path === '/questions/literacy-dimensions'
       || path === '/classes' || path === '/analytics/classes' || path === '/assignments/recent-completed') return route.fulfill({ json: [] })
     if (path === '/questions/stats') return route.fulfill({ json: { total: 1, ready_count: 1, pending_count: 0, type_counts: {} } })
     if (path === '/questions') return route.fulfill({ json: { items: [question], total: 1, page: 1, page_size: 20 } })
     if (path === '/questions/shared-question' && method === 'DELETE') return route.fulfill({ json: { deleted_id: question.id } })
     if (path === '/questions/shared-question') return route.fulfill({ json: question })
     if (path === '/exam-points/knowledge/rational.kp') return route.fulfill({ json: [{ id: 'exam-shared', name: '共享考点', is_default: true }] })
-    if (path === '/exam-points/tree') return route.fulfill({ json: { grades: [{ name: '六年级', chapters: [{ name: '有理数', sections: [{ name: '有理数', knowledge_points: [{
+    if (path === '/exam-points/tree') return route.fulfill({ json: { grades: [{ name: '六年级', chapters: [{ code: 'rational', name: '有理数', sections: [{ name: '有理数', knowledge_points: [{
       key: 'rational.kp', name: '有理数', exam_points: [{ id: 'exam-shared', name: '共享考点', knowledge_point_key: 'rational.kp', is_default: true, sort_order: 0, question_count: 1 }],
     }] }] }] }] } })
     if (path === '/question-imports/page') return route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 10, imported_counts: {}, remaining_counts: {} } })
@@ -408,5 +412,43 @@ test('ordinary teachers can open single-question upload and question deletion', 
   await deletion.getByRole('button', { name: '确认删除' }).click()
   await expect(page.getByText('题目已删除')).toBeVisible()
   expect(state.writes).toEqual(['DELETE /questions/shared-question'])
+  expect(state.unexpected).toEqual([])
+})
+
+test('upload and edit select grade, chapter, section and knowledge point before showing literacy', async ({ page }) => {
+  const state = await teaching(page)
+  await page.goto('/questions')
+  await login(page)
+  await page.getByRole('button', { name: /上传单题/ }).click()
+  const upload = page.getByRole('dialog', { name: '上传单题', exact: true })
+  for (const label of ['年级', '章', '节', '知识点', '核心素养（由知识点自动确定）']) {
+    await expect(upload.getByText(label, { exact: true })).toBeVisible()
+  }
+  await expect(upload.getByText('易错分析')).toBeVisible()
+  await expect(upload.getByText('预估得分率')).toBeVisible()
+  await expect(upload.locator('#chapter_code')).toBeDisabled()
+  await expect(upload.locator('#section')).toBeDisabled()
+  await expect(upload.locator('#main_knowledge_point_code')).toBeDisabled()
+  for (const field of ['grade', 'chapter_code', 'section', 'main_knowledge_point_code']) {
+    await upload.locator(`#${field}`).click()
+    await upload.locator(`#${field}`).press('ArrowDown')
+    await upload.locator(`#${field}`).press('Enter')
+  }
+  await expect(upload.locator('input[value="运算能力"]')).toBeVisible()
+  await expect(upload.getByText('共享考点（默认）')).toBeVisible()
+  await upload.getByRole('button', { name: /^取\s*消$/ }).click()
+
+  await page.goto('/questions/shared-question')
+  await page.getByRole('button', { name: '编辑题目内容' }).click()
+  const editor = page.getByRole('dialog', { name: '编辑题目内容' })
+  for (const label of ['年级', '章', '节', '知识点', '核心素养（由知识点自动确定）', '易错分析', '预估得分率']) {
+    await expect(editor.getByText(label, { exact: true })).toBeVisible()
+  }
+  await expect(editor.locator('#grade')).toHaveAttribute('role', 'combobox')
+  await expect(editor.locator('#chapter_code')).toHaveAttribute('role', 'combobox')
+  await expect(editor.locator('#section')).toHaveAttribute('role', 'combobox')
+  await expect(editor.locator('#main_knowledge_point_code')).toHaveAttribute('role', 'combobox')
+  await expect(editor.locator('input[value="运算能力"]')).toBeVisible()
+  expect(state.writes).toEqual([])
   expect(state.unexpected).toEqual([])
 })

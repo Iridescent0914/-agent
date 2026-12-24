@@ -11,10 +11,10 @@ test('question catalog opens single-question upload and edits existing questions
   const qid = 'q.math.g6.expr.school.036'
   await page.goto('/questions')
   await expect(page.getByRole('heading', { name: '题库', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: '上传单题', exact: true }).click()
+  await page.getByRole('button', { name: /上传单题/ }).click()
   const upload = page.getByRole('dialog', { name: '上传单题', exact: true })
   await expect(upload).toBeVisible()
-  await expect(upload.getByText('题干文字（有题图时可留空）')).toBeVisible()
+  await expect(upload.getByText('题干', { exact: true })).toBeVisible()
   await upload.getByRole('button', { name: /^取\s*消$/ }).click()
   await expect(upload).toHaveCount(0)
 

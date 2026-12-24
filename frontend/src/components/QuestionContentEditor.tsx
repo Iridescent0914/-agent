@@ -1,18 +1,16 @@
 import { PlusOutlined } from '@ant-design/icons'
 import { Alert, Button, Checkbox, Col, Divider, Form, Input, Modal, Radio, Row, Select, Space, Typography, Upload, message } from 'antd'
 import type { UploadFile } from 'antd/es/upload/interface'
-import { useEffect, useState } from 'react'
-import { apiDelete, apiGet, apiPostForm, apiPut } from '../api/client'
-import type { AssetInfo, QuestionAnswerItemInput, QuestionCatalogChapter, QuestionDetail, QuestionUpdateRequest } from '../types'
-import type { KnowledgePoint } from '../types/profile'
+import { useState } from 'react'
+import { apiDelete, apiPostForm, apiPut } from '../api/client'
+import type { AssetInfo, QuestionAnswerItemInput, QuestionDetail, QuestionUpdateRequest } from '../types'
 import { MathTextEditor } from './MathTextEditor'
+import { QuestionClassificationFields } from './QuestionClassificationFields'
 import { QuestionAnswerItemsEditor, answerItemFromReference, choiceLabelsInStem, initialAnswerItems, newAnswerItem, normalizedAnswerItems } from './QuestionAnswerItemsEditor'
 
 interface EditValues extends Omit<QuestionUpdateRequest, 'expected_review_revision' | 'answer_items' | 'answer_items_draft'> {
   chapter_code: string
 }
-
-interface ExamPointOption { id: string; name: string; is_default: boolean }
 
 const questionTypes = [
   { value: 'choice', label: '选择题' },
@@ -83,55 +81,20 @@ export function QuestionContentEditor({
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [images, setImages] = useState<UploadFile[]>([])
-  const [knowledgePoints, setKnowledgePoints] = useState<KnowledgePoint[]>([])
-  const [chapters, setChapters] = useState<QuestionCatalogChapter[]>([])
-  const [examPoints, setExamPoints] = useState<ExamPointOption[]>([])
   const [answerItems, setAnswerItems] = useState<QuestionAnswerItemInput[]>([])
   const [configureScoring, setConfigureScoring] = useState(false)
   const [separateOptions, setSeparateOptions] = useState(false)
   const questionType = Form.useWatch('question_type', form)
   const questionText = Form.useWatch('question_text', form)
-  const chapterCode = Form.useWatch('chapter_code', form)
-  const selectedKpCode = Form.useWatch('main_knowledge_point_code', form)
   const referenceAnswer = Form.useWatch('reference_answer_raw', form)
   const options = Form.useWatch('options', form)
-  const selectedKp = knowledgePoints.find((point) => point.code === selectedKpCode)
-
-  useEffect(() => {
-    apiGet<QuestionCatalogChapter[]>('/questions/catalog')
-      .then(setChapters)
-      .catch(() => undefined)
-  }, [])
-
-  useEffect(() => {
-    if (!chapterCode) { setKnowledgePoints([]); return }
-    const controller = new AbortController()
-    setKnowledgePoints([])
-    apiGet<KnowledgePoint[]>(`/knowledge-points?chapter_code=${encodeURIComponent(chapterCode)}`, controller.signal)
-      .then(setKnowledgePoints)
-      .catch(() => undefined)
-    return () => controller.abort()
-  }, [chapterCode])
-
-  useEffect(() => {
-    if (!selectedKpCode) { setExamPoints([]); return }
-    const controller = new AbortController()
-    setExamPoints([])
-    apiGet<ExamPointOption[]>(`/exam-points/knowledge/${encodeURIComponent(selectedKpCode)}`, controller.signal)
-      .then((points) => {
-        setExamPoints(points)
-        if (!form.getFieldValue('exam_point_id')) {
-          form.setFieldValue('exam_point_id', points.find(point => point.is_default)?.id)
-        }
-      })
-      .catch((reason: Error) => { if (reason.name !== 'AbortError') message.error(reason.message) })
-    return () => controller.abort()
-  }, [selectedKpCode, form])
 
   const begin = () => {
     form.setFieldsValue({
       original_qid: question.original_qid,
+      grade: question.grade || undefined,
       chapter_code: question.chapter.code,
+      section: question.section || undefined,
       question_type: question.question_type,
       difficulty: question.difficulty,
       question_text: editableText(question.question_text, question.assets),
@@ -162,8 +125,8 @@ export function QuestionContentEditor({
     } catch {
       return
     }
-    const { chapter_code, ...questionValues } = values
-    void chapter_code
+    const { chapter_code, grade, section, ...questionValues } = values
+    void chapter_code; void grade; void section
     const hasReference = Boolean(values.reference_answer_raw?.trim())
     const hasScoring = configureScoring && values.question_type !== 'unknown'
     const normalized = normalizedAnswerItems(answerItems)
@@ -263,20 +226,7 @@ export function QuestionContentEditor({
             }} /></Form.Item></Col>
           <Col xs={12} md={6}><Form.Item name="difficulty" label="难度" rules={[{ required: true }]}><Select options={[1, 2, 3, 4, 5].map((value) => ({ value, label: `${value} 星` }))} /></Form.Item></Col>
         </Row>
-        <Row gutter={16}>
-          <Col xs={24} md={8}><Form.Item name="chapter_code" label="章节" rules={[{ required: true }]}><Select options={chapters.map((chapter) => ({ value: chapter.code, label: chapter.name }))} onChange={() => form.setFieldsValue({ main_knowledge_point_code: undefined, exam_point_id: undefined })} /></Form.Item></Col>
-          <Col xs={24} md={8}><Form.Item name="main_knowledge_point_code" label="节内主属 KP" rules={[{ required: true }]}><Select showSearch optionFilterProp="label" disabled={!chapterCode} options={knowledgePoints.map((point) => ({ value: point.code, label: `${point.name} · ${point.code}` }))} onChange={() => form.setFieldValue('exam_point_id', undefined)} /></Form.Item></Col>
-          <Col xs={24} md={8}><Form.Item label="主属节（由 KP 自动确定）"><Input value={selectedKp?.section || '请选择主属 KP'} disabled /></Form.Item></Col>
-        </Row>
-        <Row gutter={16}>
-          <Col xs={24} md={8}><Form.Item label="年级（由 KP 自动确定）"><Input value={selectedKp?.grade || '请选择主属 KP'} disabled /></Form.Item></Col>
-          <Col xs={24} md={10}><Form.Item label="核心素养（由 KP 自动确定）"><Input value={selectedKp?.core_competencies.join('、') || '请选择主属 KP'} disabled /></Form.Item></Col>
-          <Col xs={24} md={6}><Form.Item name="is_required" label="是否为必做题" rules={[{ required: true }]}><Select options={[{ value: true, label: '是' }, { value: false, label: '否' }]} /></Form.Item></Col>
-        </Row>
-        <Form.Item name="exam_point_id" label="主属考点" rules={[{ required: true, message: '请选择主属考点' }]}>
-          <Select showSearch optionFilterProp="label" disabled={!selectedKpCode} placeholder="先选择知识点"
-            options={examPoints.map(point => ({ value: point.id, label: `${point.name}${point.is_default ? '（默认）' : ''}` }))} />
-        </Form.Item>
+        <QuestionClassificationFields />
         <Form.Item name="question_text" label="题干" extra="【题目图片1】等字样表示图片在题干中的位置，可移动位置；新上传的图片保存后会放在题干末尾。" rules={[{ required: true, whitespace: true }]}><MathTextEditor rows={5} maxLength={10000} /></Form.Item>
         <Form.Item label="题目图片">
           <Upload
