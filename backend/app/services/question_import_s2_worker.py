@@ -377,6 +377,11 @@ def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
         for position in range(index + 2, len(units)):
             units[position]["index"] = position
         action = "split_core"
+    elif code == "INCOMPLETE_MODEL_OUTPUT" and unit["last_page"] > unit["core_last_page"] + 1:
+        # A cross-page question may need the following page. Legacy units can
+        # contain several context pages; keep only the nearest one on retry.
+        unit["last_page"] = unit["core_last_page"] + 1
+        action = "trim_context"
     elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE", "MODEL_RESPONSE_TIMEOUT"} and unit["last_page"] > unit["core_last_page"]:
         unit["last_page"] = unit["core_last_page"]
         action = "remove_context"

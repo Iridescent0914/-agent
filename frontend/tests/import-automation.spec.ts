@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
-async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answers' | 'answers_queued' | 'auto_waiting_answers' | 'single_page_failed' = 'uploaded', failOnce = false,
-                     mode = 'questions_only', pendingMatch = false, failureCode = 'S2_REVIEW_REQUIRED') {
+async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answers' | 'answers_queued' | 'auto_waiting_answers' | 'single_page_failed' | 'call_limit_paused' = 'uploaded', failOnce = false,
+                     mode = 'questions_only', pendingMatch = false, failureCode = 'S2_REVIEW_REQUIRED', callLimitUsed = 30, serverMaxCalls = 100) {
   const state = { phase: initial as string, starts: 0, matchDecision: pendingMatch ? 'pending' : 'not_duplicate',
     confirmations: [] as Array<Record<string, unknown>>, mutations: [] as string[] }
   const batchId = '00000000-0000-0000-0000-000000000001'
@@ -23,18 +23,20 @@ async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answe
     candidate_revision: 3, current_revision: 3, candidate_stale: false, catalog_stale: false,
     checked_at: new Date().toISOString(), matches: [match()] }] })
   const batch = () => ({ id: batchId, source_mode: mode,
-    status: state.phase === 'single_page_failed' ? 'failed' : state.phase === 'uploaded' ? 'uploaded' : state.phase === 'completed' ? 'completed' : 'review_pending',
-    stage: state.phase === 'single_page_failed' ? 's2_failed' : state.phase === 'uploaded' ? 'awaiting_s2' : state.phase === 'completed' ? 's6_completed' : 's2_completed',
+    status: state.phase === 'single_page_failed' ? 'failed' : state.phase === 'call_limit_paused' ? 'paused' : state.phase === 'uploaded' ? 'uploaded' : state.phase === 'completed' ? 'completed' : 'review_pending',
+    stage: state.phase === 'single_page_failed' ? 's2_failed' : state.phase === 'call_limit_paused' ? 's2_budget_paused' : state.phase === 'uploaded' ? 'awaiting_s2' : state.phase === 'completed' ? 's6_completed' : 's2_completed',
     created_at: new Date().toISOString(), expires_at: '2099-01-01T00:00:00Z', files_purged_at: null,
-    error_code: state.phase === 'single_page_failed' ? failureCode : null,
+    error_code: state.phase === 'single_page_failed' ? failureCode : state.phase === 'call_limit_paused' ? 'CALL_LIMIT_REACHED' : null,
     error_message: state.phase === 'single_page_failed'
       ? failureCode === 'S2_REVIEW_REQUIRED' ? '第 1 页无法继续缩小识别页段；请联系管理员' : '第 1 页题目提取不完整'
-      : null,
+      : state.phase === 'call_limit_paused' ? '题目识别的单批调用次数达到上限' : null,
     attempt_count: 0,
     files: [{ file_id: 'file', original_name: '题目.pdf', size_bytes: 100, page_count: 1, role: 'questions' },
       ...(mode === 'separate' ? [{ file_id: 'answers-file', original_name: '答案.pdf', size_bytes: 100,
         page_count: 1, role: 'answers' }] : [])],
-    checkpoint: state.phase === 'uploaded' ? {} : state.phase === 'single_page_failed'
+    checkpoint: state.phase === 'uploaded' ? {} : state.phase === 'call_limit_paused'
+      ? { s2: { calls: callLimitUsed, units: [] } }
+      : state.phase === 'single_page_failed'
       ? { s2: { calls: 1, failed_unit: { index: 0, code: failureCode === 'S2_REVIEW_REQUIRED' ? 'INCOMPLETE_MODEL_OUTPUT' : failureCode },
         units: [{ index: 0, first_page: 1, last_page: 1, core_first_page: 1,
           core_last_page: 1, status: 'pending' }] } }
@@ -57,7 +59,7 @@ async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answe
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method())) state.mutations.push(path)
     if (path === '/auth/me') return reply({ id: 'teacher-automation', username: 'teacher', is_admin: false,
       auth_enabled: true })
-    if (path === '/question-imports/s2-config') return reply({ ready: true, model: 'offline', max_budget_cny: 20 })
+    if (path === '/question-imports/s2-config') return reply({ ready: true, model: 'offline', max_budget_cny: 20, max_calls: serverMaxCalls })
     if (path === '/question-imports/label-catalog') return reply([{ exam_point_id: pointId, code: 'kp',
       name: '有理数加法', exam_point_name: '有理数加法', grade: '六年级上册', chapter_code: 'chapter',
       chapter_name: '有理数', section: '加法', is_default: true, core_literacies: ['运算能力'] }])
@@ -160,6 +162,19 @@ for (const failureCode of ['S2_REVIEW_REQUIRED', 'INCOMPLETE_MODEL_OUTPUT', 'MOD
     await expect.poll(() => state.mutations.filter(path => path.endsWith('/retry')).length).toBe(1)
   })
 }
+
+test('a batch paused at the old call cap can resume after the server cap rises', async ({ page }) => {
+  await setup(page, 'call_limit_paused')
+  await expect(page.getByRole('button', { name: '继续题目识别' })).toBeVisible()
+  await expect(page.getByText('服务端上限已提高', { exact: false })).toBeVisible()
+  await expect(page.getByText('请将批次号发给管理员', { exact: false })).toHaveCount(0)
+})
+
+test('a batch at the current call cap asks the teacher to split the file', async ({ page }) => {
+  await setup(page, 'call_limit_paused', false, 'questions_only', false, 'S2_REVIEW_REQUIRED', 100)
+  await expect(page.getByRole('button', { name: '继续题目识别' })).toHaveCount(0)
+  await expect(page.getByText('请拆分原文件后新建批次', { exact: false })).toBeVisible()
+})
 
 for (const mode of ['questions_only', 'combined', 'separate']) {
   test(`${mode} reuses bulk review for atomic final import`, async ({ page }) => {

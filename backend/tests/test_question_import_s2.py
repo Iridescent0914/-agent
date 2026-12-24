@@ -319,9 +319,13 @@ def test_incomplete_retry_splits_core_then_allows_single_page_retry(tmp_path, mo
     checkpoint["units"][0]["last_page"] = 4
     checkpoint["failed_unit"] = {"index": 0, "code": "INCOMPLETE_MODEL_OUTPUT"}
     assert s2_worker._adapt_incomplete_unit(checkpoint, uuid4(), str(uuid4()))
-    assert checkpoint["units"][0]["last_page"] == 4
-    assert checkpoint["recovery_history"][-1]["action"] == "retry_single_page"
+    assert checkpoint["units"][0]["last_page"] == 2
+    assert checkpoint["recovery_history"][-1]["action"] == "trim_context"
     assert not s2_worker._adapt_incomplete_unit(checkpoint, uuid4(), str(uuid4()))
+    checkpoint["failed_unit"] = {"index": 0, "code": "INCOMPLETE_MODEL_OUTPUT"}
+    assert s2_worker._adapt_incomplete_unit(checkpoint, uuid4(), str(uuid4()))
+    assert checkpoint["recovery_history"][-1]["action"] == "retry_single_page"
+    assert checkpoint["units"][0]["last_page"] == 2
 
 
 @pytest.mark.parametrize("code", ["MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"])
