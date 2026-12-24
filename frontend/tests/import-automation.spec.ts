@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
-async function setup(page: Page, initial: 'uploaded' | 'ready' = 'uploaded', failOnce = false,
+async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answers' | 'answers_queued' | 'auto_waiting_answers' = 'uploaded', failOnce = false,
                      mode = 'questions_only', pendingMatch = false) {
   const state = { phase: initial as string, starts: 0, matchDecision: pendingMatch ? 'pending' : 'not_duplicate',
     confirmations: [] as Array<Record<string, unknown>>, mutations: [] as string[] }
@@ -30,7 +30,11 @@ async function setup(page: Page, initial: 'uploaded' | 'ready' = 'uploaded', fai
     files: [{ file_id: 'file', original_name: '题目.pdf', size_bytes: 100, page_count: 1, role: 'questions' },
       ...(mode === 'separate' ? [{ file_id: 'answers-file', original_name: '答案.pdf', size_bytes: 100,
         page_count: 1, role: 'answers' }] : [])],
-    checkpoint: state.phase === 'uploaded' ? {} : { s2: { calls: 1, units: [] },
+    checkpoint: state.phase === 'uploaded' ? {} : ['awaiting_answers', 'answers_queued', 'auto_waiting_answers'].includes(state.phase)
+      ? { s2: { calls: 1, units: [] }, s3: { global_dedupe: { status: 'completed' },
+        ...(state.phase === 'answers_queued' ? { separate_answers: { status: 'queued', units: [] } } : {}) },
+        ...(state.phase === 'auto_waiting_answers' ? { automation: { status: 'running', step_name: '提取答案文件', steps: {}, total_steps: 10 } } : {}) }
+      : { s2: { calls: 1, units: [] },
       s3: { global_dedupe: { status: 'completed' }, labels: { status: 'completed' },
         ...(mode === 'separate' ? { separate_answers: { status: 'completed', units: [] } } : {}),
         source_answer_reconciliation: { unassigned_answers: [] } },
@@ -79,6 +83,9 @@ async function setup(page: Page, initial: 'uploaded' | 'ready' = 'uploaded', fai
       expect(req.headers()['x-import-s2-token']).toBe('operator-test')
       state.starts++; state.phase = 'running'; return reply({ id: batchId })
     }
+    if (path.endsWith('/s3/start-separate-answers')) {
+      state.phase = 'answers_queued'; return reply({ id: batchId })
+    }
     if (path.endsWith('/automation/final-review')) return reply({ snapshot: 'a'.repeat(64),
       items: [candidate()], issues: [], catalog: review() })
     if (path.endsWith('/automation/confirm')) {
@@ -109,6 +116,24 @@ async function confirm(page: Page) {
   await modal.getByRole('checkbox', { name: '已核对题面、答案、标签及相似题决定' }).check()
   await modal.getByRole('button', { name: '统一确认并入库所选 1 题' }).click()
 }
+
+test('separate file batch can start answer extraction after dedupe without contacting an administrator', async ({ page }) => {
+  const state = await setup(page, 'awaiting_answers', false, 'separate')
+  await expect(page.getByText('整批去重完成，待开始识别答案文件', { exact: true })).toBeVisible()
+  await page.getByLabel('模型任务操作口令').fill('operator-test')
+  await page.getByRole('button', { name: '开始识别答案', exact: true }).click()
+  await page.getByRole('dialog', { name: '确认发送答案文件到百炼？' })
+    .getByRole('button', { name: '开始识别答案' }).click()
+  await expect(page.getByText('答案文件等待识别', { exact: true })).toBeVisible()
+  expect(state.mutations).toContain('/question-imports/00000000-0000-0000-0000-000000000001/s3/start-separate-answers')
+})
+
+test('separate file batch waits for its running automatic flow to start answer extraction', async ({ page }) => {
+  await setup(page, 'auto_waiting_answers', false, 'separate')
+  await expect(page.getByText('整批去重完成，等待自动识别答案文件', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '开始识别答案', exact: true })).toHaveCount(0)
+  await expect(page.getByText('答案识别未排队，请联系管理员')).toHaveCount(0)
+})
 
 for (const mode of ['questions_only', 'combined', 'separate']) {
   test(`${mode} reuses bulk review for atomic final import`, async ({ page }) => {

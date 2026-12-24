@@ -122,7 +122,7 @@ def register_teacher(db: Session, username: str, password: str, invite_code: str
             RegistrationInvite.code_hash == token_hash(invite_code.strip())).with_for_update())
         if (invitation is None or invitation.used_at is not None or invitation.revoked_at is not None
             or invitation.expires_at <= session_now()):
-            raise HTTPException(403, "邀请码无效、已使用或已过期，请联系管理员")
+            raise HTTPException(403, "邀请码无效、已使用或已过期；请先核对输入，若已失效请联系管理员获取新邀请码")
     if username == "admin":
         raise HTTPException(409, "该账号为管理员保留，请使用其他账号")
     if db.scalar(select(ImportTeacher.id).where(ImportTeacher.username == username)):

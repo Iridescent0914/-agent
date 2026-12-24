@@ -196,7 +196,7 @@ def reset_password(payload: ResetPasswordIn, request: Request, response: Respons
     if not teacher or not teacher.is_active or not grant or grant.used_at or grant.revoked_at or (
         grant.expires_at <= auth.session_now() or grant.auth_version != teacher.auth_version):
         auth_protection.record_failure(ticket, "denied")
-        raise HTTPException(403, "重置码无效、已使用或已过期，请联系管理员")
+        raise HTTPException(403, "重置码无效、已使用或已过期；请先核对输入，若已失效请联系管理员获取新重置码")
     grant.used_at = auth.session_now()
     db.flush()
     password_updated(db, teacher, payload.new_password)

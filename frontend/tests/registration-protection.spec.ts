@@ -22,7 +22,7 @@ async function setup(page: Page, account: 'admin' | 'teacher' | null = null) {
       : { json: { registration_enabled: !state.closed, invite_required: true, password_min_length: 15, password_max_length: 128 } })
     if (path === '/auth/register') {
       const body = request.postDataJSON(); state.registrations.push(body)
-      if (body.invite_code !== code) return route.fulfill({ status: 403, json: { message: '邀请码无效、已使用或已过期，请联系管理员' } })
+      if (body.invite_code !== code) return route.fulfill({ status: 403, json: { message: '邀请码无效、已使用或已过期；请先核对输入，若已失效请联系管理员获取新邀请码' } })
       if (body.password === 'Password123456789!') return route.fulfill({ status: 422, json: { message: '密码过于简单，请使用更长且独立的密码短语' } })
       state.account = 'teacher'
       return route.fulfill({ status: 201, json: teacher() })
@@ -33,6 +33,7 @@ async function setup(page: Page, account: 'admin' | 'teacher' | null = null) {
       ? { status: state.activityStatus, json: { message: '活动确认暂时不可用' } } : { json: teacher() })
     if (path === '/classes') return route.fulfill({ json: [] })
     if (path === '/questions/catalog') return route.fulfill({ json: [] })
+    if (path === '/exam-points/tree') return route.fulfill({ json: { grades: [] } })
     if (path === '/questions/stats') return route.fulfill({ json: { total: 0, ready_count: 0, pending_count: 0, type_counts: {} } })
     if (path === '/questions') return route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 20 } })
     if (path === '/students') return route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 20 } })
@@ -74,7 +75,7 @@ test('invitation registration validates new password length, handles rejection a
   await fillRegistration(page)
   await page.getByLabel('邀请码', { exact: true }).fill('invalid-code')
   await page.getByRole('button', { name: '注册并登录', exact: true }).click()
-  await expect(page.getByText('邀请码无效、已使用或已过期，请联系管理员', { exact: true })).toBeVisible()
+  await expect(page.getByText('邀请码无效、已使用或已过期；请先核对输入，若已失效请联系管理员获取新邀请码', { exact: true })).toBeVisible()
   await page.getByLabel('邀请码', { exact: true }).fill(code)
   await page.getByRole('button', { name: '注册并登录', exact: true }).click()
   await expect(page.getByRole('heading', { name: '学生管理', exact: true })).toBeVisible()
