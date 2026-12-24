@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import multiprocessing
 import time
 import uuid
 from concurrent.futures import Future, wait
 from datetime import datetime, timedelta, timezone
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Event, Thread
 
 from fastapi import HTTPException
 from sqlalchemy import String, and_, cast, delete, func, or_, select, text
@@ -36,6 +37,7 @@ MIN_CALL_RESERVE_CNY = 0.10
 MAX_TEACHER_BUDGET_CNY = 1000.0
 RELABEL_HEARTBEAT_SECONDS = 30.0
 RELABEL_MAX_MODEL_THREADS = BoundedSemaphore(6)
+RELABEL_PROCESS_CONTEXT = multiprocessing.get_context("spawn")
 LEGACY_OVER_LIMIT_REASON = "题目内容或图片超出模型上限，请人工选择考点"
 
 
@@ -830,27 +832,123 @@ def _settle_late_attempt(job_id: uuid.UUID, attempt_id: uuid.UUID, future: Futur
         logger.exception("question relabel late usage settlement failed for job %s", job_id)
 
 
-def _start_model_group(group: list[dict], allowed: dict) -> Future:
-    future: Future = Future()
-
-    def run() -> None:
-        try:
-            outcome = _run_group(group, allowed)
-        except BaseException as exc:
-            RELABEL_MAX_MODEL_THREADS.release()
-            future.set_exception(exc)
-        else:
-            RELABEL_MAX_MODEL_THREADS.release()
-            future.set_result(outcome)
-
-    # A timed-out HTTP call cannot hold the worker loop or server shutdown open.
+def _model_group_child(group: list[dict], allowed: dict, sender, worker=None) -> None:
+    """The spawned child owns the HTTP request; it never receives a DB session."""
     try:
-        Thread(target=run, name="question-relabel-model", daemon=True).start()
+        sender.send((worker or _run_group)(group, allowed))
+    finally:
+        sender.close()
+
+
+class _ModelGroupFuture(Future):
+    def __init__(self, process: multiprocessing.Process):
+        super().__init__()
+        self.process = process
+        self.stop_requested = Event()
+
+    def stop(self) -> None:
+        if not self.done():
+            self.stop_requested.set()
+            if self.process.is_alive():
+                try:
+                    self.process.terminate()
+                except ProcessLookupError:
+                    pass
+
+
+def _reap_model_process(process: multiprocessing.Process) -> None:
+    process.join(timeout=1)
+    if process.is_alive():
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+        process.join(timeout=1)
+    if process.is_alive():
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        process.join(timeout=1)
+    if process.is_alive():
+        logger.error("question relabel model process %s did not exit", process.pid)
+
+
+def _model_process_start_failed() -> Future:
+    RELABEL_MAX_MODEL_THREADS.release()
+    logger.exception("question relabel model process could not start")
+    future: Future = Future()
+    future.set_result({"suggestions": [], "missing": set(), "cost": None,
+                       "error": "模型调用进程无法启动，请检查服务端日志", "requested": False,
+                       "usage_unavailable": False, "failed_call_cost": None})
+    return future
+
+
+def _start_model_group(group: list[dict], allowed: dict, *, worker=None) -> Future:
+    try:
+        receiver, sender = RELABEL_PROCESS_CONTEXT.Pipe(duplex=False)
+    except Exception:
+        return _model_process_start_failed()
+    try:
+        process = RELABEL_PROCESS_CONTEXT.Process(
+            target=_model_group_child, args=(group, allowed, sender, worker),
+            name="question-relabel-model", daemon=True)
+    except Exception:
+        receiver.close()
+        sender.close()
+        return _model_process_start_failed()
+    future = _ModelGroupFuture(process)
+    try:
+        process.start()
+    except Exception:
+        receiver.close()
+        sender.close()
+        return _model_process_start_failed()
+    sender.close()
+
+    def collect() -> None:
+        outcome = None
+        error = None
+        try:
+            while not future.stop_requested.is_set():
+                if receiver.poll(0.1):
+                    outcome = receiver.recv()
+                    break
+                if not process.is_alive():
+                    if receiver.poll(0.1):
+                        outcome = receiver.recv()
+                    break
+            if future.stop_requested.is_set():
+                outcome = None
+            if outcome is None:
+                outcome = {"suggestions": [], "missing": set(), "cost": None,
+                           "error": "模型请求中断，请确认费用风险后继续任务", "requested": True,
+                           "usage_unavailable": False, "failed_call_cost": None}
+        except (EOFError, OSError):
+            outcome = {"suggestions": [], "missing": set(), "cost": None,
+                       "error": "模型请求中断，请确认费用风险后继续任务", "requested": True,
+                       "usage_unavailable": False, "failed_call_cost": None}
+        except BaseException as exc:
+            error = exc
+        finally:
+            receiver.close()
+            _reap_model_process(process)
+            RELABEL_MAX_MODEL_THREADS.release()
+            if error is None:
+                future.set_result(outcome)
+            else:
+                future.set_exception(error)
+
+    try:
+        Thread(target=collect, name="question-relabel-result", daemon=True).start()
     except RuntimeError:
+        future.stop()
+        receiver.close()
+        _reap_model_process(process)
         RELABEL_MAX_MODEL_THREADS.release()
-        logger.exception("question relabel model thread could not start")
+        logger.exception("question relabel result collector could not start")
         future.set_result({"suggestions": [], "missing": set(), "cost": None,
-                           "error": "模型调用线程无法启动，请检查服务端日志", "requested": False,
+                           "error": "模型结果读取线程无法启动，请确认费用风险后继续任务", "requested": True,
                            "usage_unavailable": False, "failed_call_cost": None})
     return future
 
@@ -973,7 +1071,7 @@ def process_one() -> bool:
                 for _ in range(acquired_slots):
                     RELABEL_MAX_MODEL_THREADS.release()
                 job.status = "failed"
-                job.error_message = "先前超时的模型请求仍未结束，请稍后继续；持续出现请联系管理员"
+                job.error_message = "模型请求名额暂时繁忙，请稍后点击继续上次任务"
                 db.commit()
                 return True
             acquired_slots += 1
@@ -1012,6 +1110,11 @@ def process_one() -> bool:
             except Exception:
                 logger.exception("question relabel lease extension failed for job %s", job_id)
     timed_out = not all(future.done() for future in futures)
+    if timed_out:
+        for future in futures:
+            if not future.done() and isinstance(future, _ModelGroupFuture):
+                future.stop()
+        wait(futures, timeout=4)
     outcomes = [_future_outcome(future) if future.done() else {
         "suggestions": [], "missing": set(), "cost": None,
         "error": "单轮模型请求超时，请确认费用风险后继续任务", "requested": True,

@@ -1,11 +1,12 @@
 """Shared authentication and catalog permissions."""
 
 from contextlib import ExitStack
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
-from threading import Barrier, Event, Lock
+from threading import Barrier, Event, Lock, Thread
+import time
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
@@ -39,6 +40,34 @@ from app.services.teaching_access import bind_principal
 
 
 PASSWORD = "unified-offline-test-password"
+_real_start_relabel_group = question_relabel._start_model_group
+
+
+def _sleep_relabel_group(group, allowed):
+    time.sleep(30)
+
+
+def _quick_relabel_group(group, allowed):
+    return {"suggestions": [{"item_id": group[0]["item_id"],
+                              "main_exam_point_id": next(iter(allowed)), "uncertainty": None}],
+            "missing": set(), "cost": 0.01, "error": None, "requested": True,
+            "usage_unavailable": False, "failed_call_cost": None}
+
+
+def _test_start_relabel_group(group, allowed):
+    """Keep transactional tests' patched providers in the same Python process."""
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(question_relabel._run_group(group, allowed))
+        except BaseException as exc:
+            future.set_exception(exc)
+        finally:
+            question_relabel.RELABEL_MAX_MODEL_THREADS.release()
+
+    Thread(target=run, daemon=True).start()
+    return future
 
 
 @pytest.fixture
@@ -48,6 +77,7 @@ def scope(monkeypatch):
     monkeypatch.setattr(settings, "app_env", "test")
     monkeypatch.setattr(settings, "teaching_auth_enabled", True)
     monkeypatch.setattr(settings, "question_import_auth_enabled", True)
+    monkeypatch.setattr(question_relabel, "_start_model_group", _test_start_relabel_group)
     with engine.connect() as connection:
         transaction = connection.begin()
         factory = sessionmaker(
@@ -1263,7 +1293,7 @@ def test_whole_bank_relabel_renews_lease_while_model_is_running(scope, monkeypat
             release_model.set()
 
 
-def test_whole_bank_relabel_round_timeout_returns_and_settles_late_usage(scope, monkeypatch):
+def test_whole_bank_relabel_timeout_stops_request_and_teacher_can_resume(scope, monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "question_import_s2_enabled", True)
     monkeypatch.setattr(settings, "question_import_s2_api_key", "test-key")
@@ -1283,43 +1313,29 @@ def test_whole_bank_relabel_round_timeout_returns_and_settles_late_usage(scope, 
         job.total_count = 1
         db.commit()
 
-    model_started, release_model, late_settled = Event(), Event(), Event()
-    original_settle = question_relabel._settle_late_attempt
-
-    def observed_settle(job_id, attempt_id, future):
-        original_settle(job_id, attempt_id, future)
-        late_settled.set()
-
-    class BlockingProvider:
-        last_response = None
-
-        def suggest(self, group, allowed, images):
-            model_started.set()
-            assert release_model.wait(timeout=15)
-            return ([{"item_id": group[0]["item_id"],
-                     "main_exam_point_id": str(scope["default_id"]), "uncertainty": None}],
-                    {"estimated_cny": 0.01})
-
-    monkeypatch.setattr(question_relabel, "_settle_late_attempt", observed_settle)
-    monkeypatch.setattr(question_relabel, "QwenExamPointProvider", BlockingProvider)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        try:
-            future = pool.submit(question_relabel.process_one)
-            assert model_started.wait(timeout=15)
-            assert future.result(timeout=15) is True
-            with scope["factory"]() as db:
-                job = db.get(QuestionRelabelJob, job_id)
-                result = db.get(QuestionRelabelResult, (job_id, scope["question_id"]))
-                assert (job.status, job.worker_token, job.unpriced_calls, job.calls) == (
-                    "failed", None, 1, 1)
-                assert result.status == "pending"
-            release_model.set()
-            assert late_settled.wait(timeout=15)
-            with scope["factory"]() as db:
-                job = db.get(QuestionRelabelJob, job_id)
-                assert (job.unpriced_calls, job.estimated_cny) == (0, 0.01)
-        finally:
-            release_model.set()
+    monkeypatch.setattr(question_relabel, "_start_model_group", lambda group, allowed:
+                        _real_start_relabel_group(group, allowed, worker=_sleep_relabel_group))
+    assert question_relabel.process_one() is True
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        result = db.get(QuestionRelabelResult, (job_id, scope["question_id"]))
+        assert (job.status, job.worker_token, job.unpriced_calls, job.calls) == (
+            "failed", None, 1, 1)
+        assert result.status == "pending"
+    assert client.post(f"/api/v1/exam-points/relabel-jobs/{job_id}/resume", json={}).status_code == 409
+    resumed = client.post(f"/api/v1/exam-points/relabel-jobs/{job_id}/resume",
+                          json={"acknowledge_unpriced_calls": True})
+    assert resumed.status_code == 202, resumed.text
+    monkeypatch.setattr(settings, "question_relabel_round_timeout_seconds", 10)
+    monkeypatch.setattr(question_relabel, "_start_model_group", lambda group, allowed:
+                        _real_start_relabel_group(group, allowed, worker=_quick_relabel_group))
+    assert question_relabel.process_one() is True
+    with scope["factory"]() as db:
+        job = db.get(QuestionRelabelJob, job_id)
+        result = db.get(QuestionRelabelResult, (job_id, scope["question_id"]))
+        assert (job.status, job.calls, job.unpriced_calls, job.estimated_cny) == (
+            "completed", 2, 1, 0.01)
+        assert result.status == "suggested"
 
 
 def test_ordinary_teacher_can_upload_and_remove_unused_question_image(scope, tmp_path, monkeypatch):
