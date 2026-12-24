@@ -327,6 +327,22 @@ def test_global_model_call_limit_pauses_before_further_dispatch(db, configured, 
     assert configured == []
 
 
+def test_paused_automation_adopts_higher_call_limit_on_teacher_resume(db, configured, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "question_import_s2_max_calls", 30)
+    batch, _, _ = _case(db)
+    _start(db, batch)
+    assert batch.checkpoint["automation"]["max_calls"] == 30
+    pause_automation(db, batch.id)
+    db.commit()
+
+    monkeypatch.setattr(settings, "question_import_s2_max_calls", 100)
+    _start(db, batch, resume=True)
+    db.refresh(batch)
+    assert batch.checkpoint["automation"]["max_calls"] == 100
+    assert batch.checkpoint["automation"]["status"] == "queued"
+
+
 def test_http_manual_mutation_is_blocked_and_final_action_is_replayable(db, configured, monkeypatch):
     from contextlib import nullcontext
     from fastapi.testclient import TestClient

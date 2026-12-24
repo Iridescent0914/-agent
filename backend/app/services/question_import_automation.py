@@ -103,6 +103,9 @@ def start_automation(db, batch_id, *, budget_cny, operator_token=None, teacher_i
     state.pop("error_message", None)
     state.pop("retry_at", None)
     if resume:
+        # An explicit resume adopts the current server cap, so batches created
+        # under an older lower limit can continue without restarting extraction.
+        state["max_calls"] = settings.question_import_s2_max_calls
         state["retries"] = {}
         state["resume_requested"] = True
     _save(batch, state)

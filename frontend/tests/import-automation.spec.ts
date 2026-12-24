@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
-async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answers' | 'answers_queued' | 'auto_waiting_answers' = 'uploaded', failOnce = false,
-                     mode = 'questions_only', pendingMatch = false) {
+async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answers' | 'answers_queued' | 'auto_waiting_answers' | 'single_page_failed' = 'uploaded', failOnce = false,
+                     mode = 'questions_only', pendingMatch = false, failureCode = 'S2_REVIEW_REQUIRED') {
   const state = { phase: initial as string, starts: 0, matchDecision: pendingMatch ? 'pending' : 'not_duplicate',
     confirmations: [] as Array<Record<string, unknown>>, mutations: [] as string[] }
   const batchId = '00000000-0000-0000-0000-000000000001'
@@ -23,14 +23,22 @@ async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answe
     candidate_revision: 3, current_revision: 3, candidate_stale: false, catalog_stale: false,
     checked_at: new Date().toISOString(), matches: [match()] }] })
   const batch = () => ({ id: batchId, source_mode: mode,
-    status: state.phase === 'uploaded' ? 'uploaded' : state.phase === 'completed' ? 'completed' : 'review_pending',
-    stage: state.phase === 'uploaded' ? 'awaiting_s2' : state.phase === 'completed' ? 's6_completed' : 's2_completed',
+    status: state.phase === 'single_page_failed' ? 'failed' : state.phase === 'uploaded' ? 'uploaded' : state.phase === 'completed' ? 'completed' : 'review_pending',
+    stage: state.phase === 'single_page_failed' ? 's2_failed' : state.phase === 'uploaded' ? 'awaiting_s2' : state.phase === 'completed' ? 's6_completed' : 's2_completed',
     created_at: new Date().toISOString(), expires_at: '2099-01-01T00:00:00Z', files_purged_at: null,
-    error_code: null, error_message: null, attempt_count: 0,
+    error_code: state.phase === 'single_page_failed' ? failureCode : null,
+    error_message: state.phase === 'single_page_failed'
+      ? failureCode === 'S2_REVIEW_REQUIRED' ? '第 1 页无法继续缩小识别页段；请联系管理员' : '第 1 页题目提取不完整'
+      : null,
+    attempt_count: 0,
     files: [{ file_id: 'file', original_name: '题目.pdf', size_bytes: 100, page_count: 1, role: 'questions' },
       ...(mode === 'separate' ? [{ file_id: 'answers-file', original_name: '答案.pdf', size_bytes: 100,
         page_count: 1, role: 'answers' }] : [])],
-    checkpoint: state.phase === 'uploaded' ? {} : ['awaiting_answers', 'answers_queued', 'auto_waiting_answers'].includes(state.phase)
+    checkpoint: state.phase === 'uploaded' ? {} : state.phase === 'single_page_failed'
+      ? { s2: { calls: 1, failed_unit: { index: 0, code: failureCode === 'S2_REVIEW_REQUIRED' ? 'INCOMPLETE_MODEL_OUTPUT' : failureCode },
+        units: [{ index: 0, first_page: 1, last_page: 1, core_first_page: 1,
+          core_last_page: 1, status: 'pending' }] } }
+      : ['awaiting_answers', 'answers_queued', 'auto_waiting_answers'].includes(state.phase)
       ? { s2: { calls: 1, units: [] }, s3: { global_dedupe: { status: 'completed' },
         ...(state.phase === 'answers_queued' ? { separate_answers: { status: 'queued', units: [] } } : {}) },
         ...(state.phase === 'auto_waiting_answers' ? { automation: { status: 'running', step_name: '提取答案文件', steps: {}, total_steps: 10 } } : {}) }
@@ -83,6 +91,10 @@ async function setup(page: Page, initial: 'uploaded' | 'ready' | 'awaiting_answe
       expect(req.headers()['x-import-s2-token']).toBe('operator-test')
       state.starts++; state.phase = 'running'; return reply({ id: batchId })
     }
+    if (path === `/question-imports/${batchId}/retry`) {
+      expect(req.headers()['x-import-s2-token']).toBe('operator-test')
+      state.phase = 'uploaded'; return reply(batch())
+    }
     if (path.endsWith('/s3/start-separate-answers')) {
       state.phase = 'answers_queued'; return reply({ id: batchId })
     }
@@ -134,6 +146,20 @@ test('separate file batch waits for its running automatic flow to start answer e
   await expect(page.getByRole('button', { name: '开始识别答案', exact: true })).toHaveCount(0)
   await expect(page.getByText('答案识别未排队，请联系管理员')).toHaveCount(0)
 })
+
+for (const failureCode of ['S2_REVIEW_REQUIRED', 'INCOMPLETE_MODEL_OUTPUT', 'MODEL_OUTPUT_TRUNCATED', 'MODEL_INPUT_TOO_LARGE']) {
+  test(`${failureCode} lets teacher retry a single failed page`, async ({ page }) => {
+    const state = await setup(page, 'single_page_failed', false, 'questions_only', false, failureCode)
+    await expect(page.getByText('请联系管理员')).toHaveCount(0)
+    await expect(page.getByText('拆分原文件后重新上传', { exact: false })).toBeVisible()
+    await page.getByLabel('模型任务操作口令').fill('operator-test')
+    await page.getByRole('button', { name: '重试识别本页' }).click()
+    const dialog = page.getByRole('dialog', { name: '重新识别失败的单页？' })
+    await expect(dialog.getByText('若重试仍失败，请拆分原文件后重新上传。', { exact: false })).toBeVisible()
+    await dialog.getByRole('button', { name: '确认重试' }).click()
+    await expect.poll(() => state.mutations.filter(path => path.endsWith('/retry')).length).toBe(1)
+  })
+}
 
 for (const mode of ['questions_only', 'combined', 'separate']) {
   test(`${mode} reuses bulk review for atomic final import`, async ({ page }) => {

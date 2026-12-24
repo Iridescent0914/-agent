@@ -166,12 +166,12 @@ class Settings(BaseSettings):
     question_import_s2_overlap_pages: int = 1
     question_import_s2_parallel_units: int = Field(default=3, ge=1, le=3)
     question_import_s3_label_parallel_groups: int = Field(default=2, ge=1, le=2)
-    question_import_s2_max_calls: int = 30
+    question_import_s2_max_calls: int = 100
     question_import_s2_max_budget_cny: float = 20.0
     question_import_s2_pdf_page_price_cny: float = 0.02
     question_import_s2_input_million_price_cny: float = 0.8
     question_import_s2_output_million_price_cny: float = 2.7
-    question_relabel_max_calls: int = Field(default=200, ge=1, le=10000)
+    question_relabel_max_calls: int = Field(default=5000, ge=1, le=10000)
     question_relabel_default_budget_cny: float = Field(default=20.0, ge=0.1, le=1000, allow_inf_nan=False)
     question_relabel_parallel_groups: int = Field(default=3, ge=1, le=3)
     question_relabel_round_timeout_seconds: float = Field(default=480.0, ge=1, le=3600)

@@ -5,11 +5,11 @@ import { privateStorageKey } from '../utils/privateStorage'
 
 export type ImportAutomationState = {
   status: string; step?: string; step_name?: string; estimated_cny?: number; budget_cny?: number
-  error_message?: string; steps?: Record<string, string>; total_steps?: number
+  error_code?: string; error_message?: string; steps?: Record<string, string>; total_steps?: number
 }
 
 export function QuestionImportAutomation({ batch, budget, operatorToken, ready, onChange, onAdvanced, onFinalReview }: {
-  batch: { id: string; source_mode: string; status: string; files_purged_at: string | null
+  batch: { id: string; source_mode: string; status: string; error_code?: string | null; files_purged_at: string | null
     checkpoint: { automation?: ImportAutomationState } }
   budget: number | null; operatorToken: string; ready: boolean
   onChange: () => void; onAdvanced: () => void; onFinalReview: () => void
@@ -50,7 +50,9 @@ export function QuestionImportAutomation({ batch, budget, operatorToken, ready, 
       <Button size="small" loading={busy} onClick={() => void pause()}>暂停自动流程</Button>
     </>}
     {state?.status === 'paused' && !terminal && <>
-      <Typography.Text type="warning">{state.error_message || '自动流程已暂停'}</Typography.Text>
+      <Typography.Text type="warning">{state.error_code === 'S2_REVIEW_REQUIRED' || batch.error_code === 'S2_REVIEW_REQUIRED'
+        ? '题目识别已缩至单页，可点击“继续自动流程”重试；若仍失败，请拆分原文件后重新上传。'
+        : state.error_message || '自动流程已暂停'}</Typography.Text>
       <Button loading={busy} disabled={!ready || !!batch.files_purged_at} onClick={() => void start(true)}>继续自动流程</Button>
       <Button size="small" onClick={onAdvanced}>查看已处理内容</Button>
     </>}

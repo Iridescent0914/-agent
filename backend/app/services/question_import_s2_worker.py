@@ -346,7 +346,7 @@ def _recover_reviewable_incomplete_response(s2: dict, batch_id: uuid.UUID, file_
 
 
 def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
-    """On an explicit retry, shrink incomplete, oversized, or timed-out page units."""
+    """On an explicit retry, shrink a failed unit or retry its single core page."""
     failed = s2.get("failed_unit") or {}
     code = failed.get("code")
     shrink = code in {"INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED",
@@ -382,10 +382,10 @@ def _adapt_incomplete_unit(s2: dict, batch_id: uuid.UUID, file_id: str) -> bool:
         action = "remove_context"
     elif code == "MODEL_RESPONSE_TIMEOUT":
         return False
-    elif code in {"MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE"}:
-        raise ImportProblem("S2_REVIEW_REQUIRED", f"第 {unit['first_page']} 页无法继续缩小识别页段；请拆分原文件或联系管理员调整模型配置")
     else:
-        raise ImportProblem("S2_REVIEW_REQUIRED", f"第 {unit['first_page']} 页起始的题在单页主体下仍无法完整提取；请检查原页并重新上传清晰文件，或联系管理员核对")
+        # A retry was requested. A captured invalid or incomplete reply is
+        # archived by _extract_unit before the new model call.
+        action = "retry_single_page"
     s2.setdefault("recovery_history", []).append({"failed_index": index,
                                                      "first_page": unit["first_page"],
                                                      "core_last_page": unit["core_last_page"],
@@ -509,7 +509,8 @@ def _run_page_unit(batch_id: uuid.UUID, file_id: str, pdf, unit: PageUnit,
     return _extract_unit(
         batch_id, file_id, pdf, unit,
         retry_invalid=failed_unit.get("index") == unit.index and failed_unit.get("code") in {
-            "INVALID_MODEL_OUTPUT", "INVALID_MODEL_PAGE", "INCOMPLETE_MODEL_OUTPUT", "MODEL_OUTPUT_TRUNCATED"},
+            "INVALID_MODEL_OUTPUT", "INVALID_MODEL_PAGE", "INCOMPLETE_MODEL_OUTPUT",
+            "MODEL_OUTPUT_TRUNCATED", "MODEL_INPUT_TOO_LARGE", "MODEL_RESPONSE_TIMEOUT"},
         allow_incomplete=failed_unit.get("index") == unit.index and (
             failed_unit.get("covered_overlap") is True or failed_unit.get("allow_partial_review") is True),
         include_answers=include_answers, document_page_roles=document_page_roles,

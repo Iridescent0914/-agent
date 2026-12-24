@@ -410,16 +410,22 @@ function stageLabel(batch: Batch): string {
   return '状态待更新'
 }
 
-function skippableS2Page(batch: Batch): number | null {
+function failedSingleCoreS2Page(batch: Batch): number | null {
   const s2 = batch.checkpoint?.s2
   const failed = s2?.failed_unit
   if (batch.status !== 'failed' || batch.stage !== 's2_failed' || batch.files_purged_at
       || new Date(batch.expires_at).getTime() <= Date.now()
-      || !['INCOMPLETE_MODEL_OUTPUT', 'S2_REVIEW_REQUIRED'].includes(batch.error_code || '')
-      || !failed || failed.code !== 'INCOMPLETE_MODEL_OUTPUT') return null
+      || !['INCOMPLETE_MODEL_OUTPUT', 'S2_REVIEW_REQUIRED', 'MODEL_OUTPUT_TRUNCATED', 'MODEL_INPUT_TOO_LARGE'].includes(batch.error_code || '')
+      || !failed) return null
   const unit = s2?.units?.[failed.index]
   return unit && unit.index === failed.index && unit.status === 'pending'
     && unit.core_first_page === unit.core_last_page ? unit.core_first_page : null
+}
+
+function skippableS2Page(batch: Batch): number | null {
+  return batch.checkpoint?.s2?.failed_unit?.code === 'INCOMPLETE_MODEL_OUTPUT'
+    && ['INCOMPLETE_MODEL_OUTPUT', 'S2_REVIEW_REQUIRED'].includes(batch.error_code || '')
+    ? failedSingleCoreS2Page(batch) : null
 }
 
 export function QuestionImportPage() {
@@ -676,13 +682,18 @@ export function QuestionImportPage() {
   }
 
   function confirmRetry(batch: Batch) {
-    if (batch.error_code !== 'INCOMPLETE_MODEL_OUTPUT') {
+    if (!['INCOMPLETE_MODEL_OUTPUT', 'S2_REVIEW_REQUIRED', 'MODEL_OUTPUT_TRUNCATED', 'MODEL_INPUT_TOO_LARGE'].includes(batch.error_code || '')) {
       void act(batch.id, 'retry')
       return
     }
+    const failed = batch.checkpoint?.s2?.failed_unit
+    const unit = batch.checkpoint?.s2?.units?.[failed?.index ?? -1]
+    const singlePage = unit?.core_first_page === unit?.core_last_page
     Modal.confirm({
-      title: '自动调整失败页段并重试？',
-      content: '系统会缩小失败页段的主体页，每段最多带 1 页后续上下文；主体页已缩至 1 页时将提示人工核对，不再增加上下文页。已完成的页段不会重跑。新的模型调用可能产生费用，仍受本批预算阈值约束。',
+      title: singlePage ? '重新识别失败的单页？' : '自动调整失败页段并重试？',
+      content: singlePage
+        ? '系统会重新请求模型识别失败的单页。已完成的页段不会重跑；新调用可能产生费用，并受本批预算阈值和调用次数上限约束。若重试仍失败，请拆分原文件后重新上传。'
+        : '系统会缩小失败页段的主体页，每段最多带 1 页后续上下文；缩至单页后仍可手动重试。已完成的页段不会重跑。新的模型调用可能产生费用，仍受本批预算阈值和调用次数上限约束。',
       okText: '确认重试', cancelText: '取消',
       onOk: () => act(batch.id, 'retry'),
     })
@@ -2318,7 +2329,7 @@ export function QuestionImportPage() {
           { title: '上传时间', dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString('zh-CN') },
           { title: '场景', dataIndex: 'source_mode', render: (value: string) => modeLabels[value] || value },
           { title: '文件', dataIndex: 'files', render: (files: Batch['files'], batch: Batch) => <Space wrap>{batch.id === focusedBatchId && <Tag color="blue">当前批次</Tag>}{files.map((file) => file.original_name).join('、')}</Space> },
-          { title: '状态', render: (_, batch: Batch) => <Space direction="vertical" size={0}><Tag color={batch.status === 'failed' ? 'red' : batch.status === 'cancelled' ? 'default' : batch.status === 'review_pending' ? 'green' : 'blue'}>{stageLabel(batch)}</Tag>{batch.checkpoint?.s2 && <Typography.Text type="secondary">题目识别调用 {batch.checkpoint.s2.calls || 0} 次</Typography.Text>}{batch.checkpoint?.s3?.separate_answers && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.separate_answers.status) ? 'warning' : 'secondary'}>答案识别：{batch.checkpoint.s3.separate_answers.status}，调用 {batch.checkpoint.s3.separate_answers.calls || 0} 次{batch.checkpoint.s3.separate_answers.error_message ? `；${batch.checkpoint.s3.separate_answers.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.answer_model_matching && <Typography.Text type={['failed', 'pending_budget'].includes(batch.checkpoint.s3.answer_model_matching.status) ? 'warning' : 'secondary'}>模型辅助配对：{batch.checkpoint.s3.answer_model_matching.status}，调用 {batch.checkpoint.s3.answer_model_matching.calls || 0} 次{batch.checkpoint.s3.answer_model_matching.error_message ? `；${batch.checkpoint.s3.answer_model_matching.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.answer_generation && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.answer_generation.status) ? 'warning' : 'secondary'}>答案生成：{batch.checkpoint.s3.answer_generation.status}，调用 {batch.checkpoint.s3.answer_generation.calls || 0} 次{batch.checkpoint.s3.answer_generation.error_message ? `；${batch.checkpoint.s3.answer_generation.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.labels && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.labels.status) ? 'warning' : 'secondary'}>标签建议：{batch.checkpoint.s3.labels.status}，调用 {batch.checkpoint.s3.labels.calls || 0} 次{batch.checkpoint.s3.labels.error_message ? `；${batch.checkpoint.s3.labels.error_message}` : ''}</Typography.Text>}{batch.error_message && <Typography.Text type="danger">{batch.error_message}</Typography.Text>}{batch.error_code === 'S2_REVIEW_REQUIRED' && <Typography.Text type="warning">{skippableS2Page(batch) !== null ? '请核对失败页和前一页段的候选题；确认没有新题遗漏后，可人工跳过本页并继续。' : '请检查原文件对应页面并重新上传清晰版，或将批次号发给管理员；已完成的候选题仍可查看。'}批次号：<Typography.Text copyable={{ text: batch.id }}>{batch.id}</Typography.Text></Typography.Text>}{batch.error_code === 'CALL_LIMIT_REACHED' && <Typography.Text type="warning">已达到单批调用次数上限，请将批次号发给管理员：<Typography.Text copyable={{ text: batch.id }}>{batch.id}</Typography.Text></Typography.Text>}</Space> },
+          { title: '状态', render: (_, batch: Batch) => <Space direction="vertical" size={0}><Tag color={batch.status === 'failed' ? 'red' : batch.status === 'cancelled' ? 'default' : batch.status === 'review_pending' ? 'green' : 'blue'}>{stageLabel(batch)}</Tag>{batch.checkpoint?.s2 && <Typography.Text type="secondary">题目识别调用 {batch.checkpoint.s2.calls || 0} 次</Typography.Text>}{batch.checkpoint?.s3?.separate_answers && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.separate_answers.status) ? 'warning' : 'secondary'}>答案识别：{batch.checkpoint.s3.separate_answers.status}，调用 {batch.checkpoint.s3.separate_answers.calls || 0} 次{batch.checkpoint.s3.separate_answers.error_message ? `；${batch.checkpoint.s3.separate_answers.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.answer_model_matching && <Typography.Text type={['failed', 'pending_budget'].includes(batch.checkpoint.s3.answer_model_matching.status) ? 'warning' : 'secondary'}>模型辅助配对：{batch.checkpoint.s3.answer_model_matching.status}，调用 {batch.checkpoint.s3.answer_model_matching.calls || 0} 次{batch.checkpoint.s3.answer_model_matching.error_message ? `；${batch.checkpoint.s3.answer_model_matching.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.answer_generation && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.answer_generation.status) ? 'warning' : 'secondary'}>答案生成：{batch.checkpoint.s3.answer_generation.status}，调用 {batch.checkpoint.s3.answer_generation.calls || 0} 次{batch.checkpoint.s3.answer_generation.error_message ? `；${batch.checkpoint.s3.answer_generation.error_message}` : ''}</Typography.Text>}{batch.checkpoint?.s3?.labels && <Typography.Text type={['failed', 'paused'].includes(batch.checkpoint.s3.labels.status) ? 'warning' : 'secondary'}>标签建议：{batch.checkpoint.s3.labels.status}，调用 {batch.checkpoint.s3.labels.calls || 0} 次{batch.checkpoint.s3.labels.error_message ? `；${batch.checkpoint.s3.labels.error_message}` : ''}</Typography.Text>}{batch.error_code !== 'S2_REVIEW_REQUIRED' && batch.error_message && <Typography.Text type="danger">{batch.error_message}</Typography.Text>}{['INCOMPLETE_MODEL_OUTPUT', 'MODEL_OUTPUT_TRUNCATED', 'MODEL_INPUT_TOO_LARGE'].includes(batch.error_code || '') && failedSingleCoreS2Page(batch) !== null && <Typography.Text type="warning">若重试识别本页仍失败，请拆分原文件后重新上传。</Typography.Text>}{batch.error_code === 'S2_REVIEW_REQUIRED' && <Typography.Text type="warning">{skippableS2Page(batch) !== null ? '失败页已缩至单页，请点击“重试识别本页”；若重试仍失败，请拆分原文件后重新上传。核对原页和已有候选题后，也可以选择人工跳过本页。' : '失败页已缩至单页，请点击“重试”重新识别；若重试仍失败，请拆分原文件后重新上传。已完成的候选题仍可查看。'}批次号：<Typography.Text copyable={{ text: batch.id }}>{batch.id}</Typography.Text></Typography.Text>}{batch.error_code === 'CALL_LIMIT_REACHED' && <Typography.Text type="warning">已达到单批调用次数上限，请将批次号发给管理员：<Typography.Text copyable={{ text: batch.id }}>{batch.id}</Typography.Text></Typography.Text>}</Space> },
            { title: '操作', width: 300, render: (_, batch: Batch) => <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'flex-start' }}>
              <QuestionImportAutomation batch={batch} budget={budget} operatorToken={operatorToken}
                ready={!!s2Config?.ready} onChange={() => void reload(batch.id)}
@@ -2337,7 +2348,7 @@ export function QuestionImportPage() {
              {batch.stage === 's2_completed' && ['combined', 'separate'].includes(batch.source_mode) && batch.checkpoint?.s3?.global_dedupe?.status === 'completed' && !!batch.checkpoint?.s3?.source_answer_reconciliation && (batch.source_mode !== 'separate' || batch.checkpoint?.s3?.separate_answers?.status === 'completed') && (!batch.checkpoint?.s3?.answer_model_matching || ['pending_budget', 'failed'].includes(batch.checkpoint.s3.answer_model_matching.status)) && (batch.checkpoint?.s3?.answer_model_matching || !(batch.source_mode === 'combined' ? batch.checkpoint?.s2?.auto_answer_matching : batch.checkpoint?.s3?.separate_answers?.auto_answer_matching)) && <Button disabled={!s2Config?.ready || !!batch.files_purged_at || ['queued', 'processing'].includes(batch.checkpoint?.s3?.labels?.status || '')} onClick={() => confirmAnswerMatching(batch)}>{batch.checkpoint?.s3?.answer_model_matching?.status === 'pending_budget' ? '增加预算并继续配对' : batch.checkpoint?.s3?.answer_model_matching?.status === 'failed' ? '重试模型配对' : '模型辅助配对答案'}</Button>}
              {batch.stage === 's2_completed' && batch.checkpoint?.s3?.global_dedupe?.status === 'completed' && (batch.source_mode === 'questions_only' || (batch.source_mode === 'combined' && !!batch.checkpoint?.s3?.source_answer_reconciliation) || (batch.source_mode === 'separate' && batch.checkpoint?.s3?.separate_answers?.status === 'completed' && !!batch.checkpoint?.s3?.source_answer_reconciliation)) && (batch.source_mode === 'questions_only' || (!(batch.source_mode === 'combined' ? batch.checkpoint?.s2?.auto_answer_matching : batch.checkpoint?.s3?.separate_answers?.auto_answer_matching) && !batch.checkpoint?.s3?.answer_model_matching) || batch.checkpoint?.s3?.answer_model_matching?.status === 'completed') && !['queued', 'processing', 'completed'].includes(batch.checkpoint?.s3?.labels?.status || '') && <Button type="primary" disabled={!s2Config?.ready || !!batch.files_purged_at} onClick={() => confirmLabels(batch)}>{batch.checkpoint?.s3?.labels?.status === 'paused' ? '继续打标签' : batch.checkpoint?.s3?.labels?.status === 'failed' ? '重试标签建议' : '生成入库标签建议'}</Button>}
              {batch.stage === 's2_completed' && batch.checkpoint?.s3?.labels?.status === 'completed' && <Button disabled={!s2Config?.ready || !!batch.files_purged_at} onClick={() => confirmLabels(batch, true)}>全部重新打标签</Button>}
-             {batch.status === 'failed' && batch.error_code !== 'S2_REVIEW_REQUIRED' && skippableS2Page(batch) === null && !batch.files_purged_at && <Button disabled={loading} onClick={() => confirmRetry(batch)}>{batch.error_code === 'INCOMPLETE_MODEL_OUTPUT' ? '自动调整页段并重试' : '重试'}</Button>}
+             {batch.status === 'failed' && !batch.files_purged_at && <Button disabled={loading} onClick={() => confirmRetry(batch)}>{batch.stage === 's2_failed' && failedSingleCoreS2Page(batch) !== null ? '重试识别本页' : batch.error_code === 'INCOMPLETE_MODEL_OUTPUT' ? '自动调整页段并重试' : '重试'}</Button>}
              {skippableS2Page(batch) !== null && <Button danger disabled={loading} onClick={() => confirmSkipS2Page(batch, skippableS2Page(batch)!)}>跳过第 {skippableS2Page(batch)} 页并继续</Button>}
              {['review_pending', 'failed', 'cancelled'].includes(batch.status) && !!batch.imported_count && (batch.status === 'cancelled' || !!batch.remaining_count) && <Button disabled={loading} onClick={() => confirmEndPartial(batch)}>{batch.status === 'cancelled' ? batch.remaining_count ? '改为已结束（部分入库）' : '标记为已完成' : '结束（部分入库）'}</Button>}
              </Space>}
