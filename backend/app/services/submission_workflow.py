@@ -337,6 +337,25 @@ def create_manual_submission(db: Session, paper_id: UUID,
     return _create_graded_submission(db, paper_id, request)
 
 
+def grade_recognized_answer(answer, reference, rule, *, response_status, issues=()):
+    """Grade known blanks while unresolved recognition stays explicitly undecided."""
+    result = grade_answer(answer, reference, rule, response_status=response_status)
+    if not issues:
+        return result
+    unknown_ids = {unit["item_id"] for unit in issues}
+    parts = []
+    for part in result.item_results:
+        if part["item_id"] in unknown_ids:
+            pending = GradeResult(normalized_answer=None, grade_status="needs_review", is_correct=None,
+                reason_code="recognition_unresolved", match_type=part["grading_details"]["match_type"])
+            part = {"item_id": part["item_id"], "normalized_answer": None, "grade_status": pending.grade_status,
+                    "is_correct": None, "reason_code": pending.reason_code, "grading_details": pending.details()}
+        parts.append(part)
+    return GradeResult(normalized_answer=None, grade_status="needs_review", is_correct=None,
+        reason_code="recognition_unresolved", match_type=rule.get("answer_match_type", "exact"),
+        item_results=tuple(parts))
+
+
 def create_confirmed_image_submission(db, paper_id, request, provenance, *, unresolved=None):
     """Internal bridge only, called after S3-E validates and locks all evidence."""
     return _create_graded_submission(db, paper_id, request, transcription=provenance, unresolved=unresolved)
@@ -413,12 +432,11 @@ def _create_graded_submission(db, paper_id, request, *, transcription=None, unre
     for item in paper_items:
         answer = incoming[item.id]
         reference_answer, reference_rule, reference_source = grading_references[item.id]
-        result = grade_answer(
+        result = grade_recognized_answer(
             answer.answer, reference_answer, reference_rule,
             response_status=answer.response_status,
-        ) if str(item.id) not in unresolved else GradeResult(
-            normalized_answer=None, grade_status="needs_review", is_correct=None,
-            reason_code="recognition_unresolved", match_type=reference_rule.get("answer_match_type", "exact"))
+            issues=unresolved.get(str(item.id), ()),
+        )
         grading_details = result.details()
         if str(item.id) in unresolved:
             grading_details["recognition_issues"] = deepcopy(unresolved[str(item.id)])

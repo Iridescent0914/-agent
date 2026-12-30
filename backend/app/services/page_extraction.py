@@ -57,12 +57,49 @@ def matched_identity(db, task):
     return None
 
 
+def _printed_identity_check(parsed, expected):
+    """Bind a frozen page by its unique artifact, retaining explicit conflicts."""
+    observed = dict(parsed["observed_identity"])
+    normalized_fields = []
+    for key in ("artifact_code", "instance_code"):
+        if isinstance(observed.get(key), str):
+            observed[key] = observed[key].strip().upper()
+    codes = {key: str(expected[key]).strip().upper() for key in ("artifact_code", "instance_code")}
+    if (codes["artifact_code"] != codes["instance_code"]
+            and observed.get("artifact_code") == codes["instance_code"]
+            and observed.get("instance_code") == codes["artifact_code"]):
+        observed["artifact_code"], observed["instance_code"] = observed["instance_code"], observed["artifact_code"]
+        normalized_fields = ["artifact_code", "instance_code"]
+    normalized_expected = {**expected, **codes}
+    checked = identity_check({"observed_identity": observed}, normalized_expected)
+    # The globally unique, immutable artifact binds its paper and version. The
+    # short code/version may be unreadable, but never explicitly contradictory.
+    # Every artifact, revision, layout and page marker must still be read exactly.
+    anchors = ("artifact_code", "artifact_revision_no", "layout_version", "page_no", "total_pages")
+    if not all(observed.get(key) == normalized_expected[key] for key in anchors):
+        return None
+    inferred_fields = checked["unknown_fields"]
+    inferred = (checked["status"] == "unconfirmed" and bool(inferred_fields)
+                and set(inferred_fields) <= {"instance_code", "version_no"}
+                and not checked["mismatched_fields"])
+    if checked["status"] != "verified" and not inferred:
+        return None
+    return {**checked, "status": "verified", "source": "printed_identity",
+            "normalized_fields": normalized_fields,
+            "inferred_fields": inferred_fields,
+            "instance_from_frozen_artifact": "instance_code" in inferred_fields,
+            "version_from_frozen_artifact": "version_no" in inferred_fields}
+
+
 def checked_identity(db, task, parsed, *, automatic=False):
     check = identity_check(parsed, task.snapshot["expected_identity"])
     if automatic and check["status"] != "verified":
         proof = matched_identity(db, task)
         if proof:
             return {**check, "status": "verified", "extraction_identity_status": check["status"], **proof}
+        printed = _printed_identity_check(parsed, task.snapshot["expected_identity"])
+        if printed:
+            return {**printed, "extraction_identity_status": check["status"]}
     return check
 
 
@@ -106,7 +143,7 @@ def automatic_result(db, task, *, allow_unreadable=False):
     identity = checked_identity(db, task, parsed, automatic=True)
     if identity["status"] != "verified":
         raise AssessmentProblem("PAGE_RESULT_UNVERIFIED", "本页未能确定照片归属，请重新提取")
-    if not real_result_call(db, task, parsed, routed=identity.get("source") == "matched_upload"):
+    if not real_result_call(db, task, parsed, routed=identity.get("source") in {"matched_upload", "printed_identity"}):
         raise AssessmentProblem("PAGE_RESULT_UNVERIFIED", "本页缺少有效提取记录，请重新提取")
     message = _unreadable_message(task, parsed)
     if message and not allow_unreadable:
@@ -116,7 +153,8 @@ def automatic_result(db, task, *, allow_unreadable=False):
 
 def recover_routed_result(db, task):
     """Keep old provider failures intact; recover only a redundant OCR-ID error."""
-    if task.status != "failed" or task.error_code != "PAGE_IDENTITY_MISMATCH" or not matched_identity(db, task):
+    if (task.status != "failed" or task.error_code != "PAGE_IDENTITY_MISMATCH"
+            or task.provider != "bailian"):
         return False
     for call in db.scalars(select(VisionPageCall).where(VisionPageCall.task_id == task.id)
                           .order_by(VisionPageCall.call_no.desc())):
@@ -127,12 +165,19 @@ def recover_routed_result(db, task):
             parsed = parse_page_response(canonical_json(call.parsed_response), task.request_payload)
         except (ValueError, TypeError):
             continue
-        task.result = {**deepcopy(parsed), "identity_check": checked_identity(db, task, parsed, automatic=True),
+        checked = checked_identity(db, task, parsed, automatic=True)
+        if checked["status"] != "verified":
+            continue
+        routed = checked.get("source") == "matched_upload"
+        task.result = {**deepcopy(parsed), "identity_check": checked,
                        "synthetic": False, "requires_transcription_confirmation": False, "can_submit": False}
         task.status, task.error_code, task.completed_at = "needs_review", None, now()
         task.revision_no += 1
-        task.action_history = [*task.action_history, {"action": "reuse_matched_extraction", "at": now().isoformat(),
-            "call_id": str(call.id), "reason": "同一照片已有真实归属记录，复用答案，无需重复核对编号"}]
+        task.action_history = [*task.action_history, {
+            "action": "reuse_matched_extraction" if routed else "reuse_verified_extraction", "at": now().isoformat(),
+            "call_id": str(call.id), "identity_check": checked,
+            "reason": "同一照片已有真实归属记录，复用答案，无需重复核对编号" if routed else
+                      "纸面产物编号、修订及答题页标记与冻结产物一致，复用已返回的答案"}]
         db.flush()
         return True
     return False

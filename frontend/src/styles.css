@@ -452,6 +452,11 @@ a { color: inherit; }
   .app-header, .print-toolbar, .print-history-alert, .print-error-alert { display: none !important; }
   .app-content { margin: 0 !important; padding: 0 !important; }
   .paper-print-page { width: 100%; padding: 0; }
+  /* Long question groups must flow below the title instead of moving to a new page. */
+  .print-question { break-inside: auto; page-break-inside: auto; }
+  .print-question > h5 { break-after: avoid; page-break-after: avoid; }
+  .print-question .question-rich-text { orphans: 3; widows: 3; }
+  .print-question .question-option-row { break-inside: avoid; page-break-inside: avoid; }
   .print-answer-zone { break-before: page; page-break-before: always; margin-top: 0; padding-top: 0; border-top: 0; }
   .answer-card-table thead { display: table-header-group; }
   .answer-card-heading { padding-top: 3mm; }

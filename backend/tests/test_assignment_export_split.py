@@ -226,3 +226,47 @@ def test_real_split_pdfs_have_only_selected_questions_and_original_answer_cards(
                     assert 'PRIVATE_OTHER_ANSWER' not in text
     finally:
         path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize('line_count', [27, 70])
+def test_required_long_question_flows_from_title_page_without_losing_content(context, tmp_path, line_count):
+    db, _, _, _, _ = context
+    assignment, _ = class_papers(context, modules=('required',))
+    _, bundles = renderer.prepare_export(db, assignment.id, 'required')
+    lines = [f'REQUIRED_LINE_{number:03d}' for number in range(1, line_count + 1)]
+    bundles[0]['view']['items'][0]['question_snapshot']['question_text'] = '\n'.join(lines)
+    path = renderer.render_pdf(bundles, directory=tmp_path)
+    try:
+        with fitz.open(path) as document:
+            pages = [page.get_text() for page in document]
+            assert len(pages) > 1
+            assert lines[0] in pages[0], pages
+            text = '\n'.join(pages)
+            assert all(text.count(line) == 1 for line in lines), pages
+            assert all(any(line in page for line in lines) for page in pages), pages
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize('kind', ['required', 'personalized', 'full'])
+def test_question_layout_update_replaces_cached_export_without_changing_answer_cards(context, monkeypatch, tmp_path, kind):
+    db, _, _, _, _ = context
+    assignment, papers = class_papers(context)
+    cards = [create_artifact(db, paper.id, 1)[0].id for paper in papers]
+    monkeypatch.setattr(get_settings(), 'assignment_export_dir', tmp_path)
+    initial = queue.create(db, assignment.id, kind)
+    job = db.get(Job, UUID(initial['id']))
+    job.status = 'completed'
+    job.completed_count = job.total_count
+    job.storage_key = f"{job.id}{renderer.export_format(kind)[0]}"
+    job.expires_at = now() + timedelta(hours=1)
+    (tmp_path / job.storage_key).write_bytes(b'previous layout')
+    db.commit()
+    assert queue.create(db, assignment.id, kind)['id'] == initial['id']
+
+    monkeypatch.setattr(renderer, 'PRINT_LAYOUT_VERSION', 'next-question-layout')
+    assert queue.view(db, job)['status'] == 'stale'
+    replacement = queue.create(db, assignment.id, kind)
+    assert replacement['id'] != initial['id']
+    assert replacement['status'] == 'queued'
+    assert [create_artifact(db, paper.id, 1)[0].id for paper in papers] == cards

@@ -191,6 +191,58 @@ def test_partial_page_retry_preserves_manual_verdict_and_readable_answers(real_c
     assert read(ctx, run_id)["status"] == "completed"
 
 
+def test_clear_reupload_with_unread_short_code_and_version_replaces_only_unresolved_answers(real_context):
+    from app.services import answer_transcription
+    from app.services.vision_page_protocol import identity_check
+    db, _, paper, item, _ = real_context
+    artifact, _ = photos(real_context)
+    run_id, _ = start(real_context)
+    tick(real_context)
+    complete_vision(real_context, values={1: '相等', 2: None, 3: '30'}, unreadable='ambiguous')
+    tick(real_context); tick(real_context)
+    before = read(real_context, run_id)
+    assert before['status'] == 'needs_attention'
+    assert before['jobs'][0]['issues'][0]['message'] == '涂改答案无法辨认'
+    original_task_id = UUID(before['jobs'][0]['pages'][0]['task_id'])
+    head = db.scalar(select(AnswerTranscription))
+    original = deepcopy((head.units, head.evidence, head.revision_no))
+    view = answer_pages.collection_view(db, paper.id, artifact.id)
+    answer_pages.upload_image(db, paper.id, artifact.id, 1, mutation(view['revision_no']), picture('red'))
+    db.commit()
+    assert service.resume_photo_jobs(db, paper.assignment_id)
+    db.commit(); tick(real_context)
+    # Deliberately change already decided slots: the repair must retain them.
+    complete_vision(real_context, values={1: '相等', 2: '不得覆盖留白', 3: '999'})
+    task = db.scalar(select(VisionPageTask).where(VisionPageTask.id != original_task_id))
+    assert task and task.status == 'needs_review'
+    parsed = {key: deepcopy(task.result[key]) for key in (
+        'schema_version', 'request_id', 'page_token', 'observed_identity', 'answers')}
+    parsed['observed_identity'].update(instance_code=None, version_no=None)
+    task.result = {**parsed, 'identity_check': identity_check(parsed, task.snapshot['expected_identity']), 'synthetic': False}
+    call = db.scalar(select(VisionPageCall).where(VisionPageCall.task_id == task.id))
+    call.parsed_response = deepcopy(parsed)
+    db.commit(); tick(real_context); tick(real_context)
+    after = read(real_context, run_id)
+    assert after['status'] == 'completed'
+    assert after['jobs'][0]['issues'] == []
+    assert after['jobs'][0]['pages'][0]['status'] == 'extracted'
+    attempt = db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == item.id))
+    assert attempt.is_correct is False and not attempt.grading_details.get('recognition_issues')
+    assert [part['answer'] for part in attempt.student_answer['items']] == ['相等', None, '30']
+    assert attempt.grading_details['item_results'][1]['reason_code'] == 'blank_answer'
+    db.refresh(head)
+    assert (head.units, head.evidence, head.revision_no) == original
+    effective = answer_transcription.submitted_state(db, head)
+    assert effective.evidence['pages'][0]['identity_check']['source'] == 'printed_identity'
+    assert all(unit['recognition_status'] in {'readable', 'blank'} for unit in effective.units)
+    assert db.scalar(select(func.count()).select_from(AnswerTranscriptionRevision).where(
+        AnswerTranscriptionRevision.action == 'auto_repair')) == 1
+    assert db.scalar(select(func.count()).select_from(VisionPageCall)) == 2
+    assert db.scalar(select(func.count()).select_from(Submission)) == 1
+    db.refresh(call)
+    assert call.parsed_response == parsed
+
+
 def test_class_progress_keeps_other_students_when_latest_run_is_student_scoped(real_context):
     db, _, paper, _, _ = real_context
     other, _ = second_paper(real_context)

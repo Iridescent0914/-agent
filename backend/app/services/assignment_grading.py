@@ -889,7 +889,7 @@ def retry_page(db, assignment_id, run_id, job_id, page_no, request):
     recovered = recover_routed_result(db, task)
     if recovered:
         try:
-            automatic_result(db, task)
+            automatic_result(db, task, allow_unreadable=True)
         except AssessmentProblem:
             recovered = False
     if not recovered:

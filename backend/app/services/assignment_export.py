@@ -36,6 +36,9 @@ EXPORT_FORMATS = {
     'personalized': ('.zip', 'application/zip'),
 }
 
+# Question-page CSS revisions invalidate downloads without changing frozen answer cards.
+PRINT_LAYOUT_VERSION = 'question-flow-v2'
+
 
 def export_format(kind):
     if kind not in EXPORT_FORMATS:

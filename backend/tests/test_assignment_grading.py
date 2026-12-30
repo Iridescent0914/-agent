@@ -894,6 +894,70 @@ def test_old_redundant_identity_failure_reuses_answers_without_paying_again(real
     assert db.scalar(select(AnswerTranscription)).confirmed_page_nos == []
 
 
+@pytest.mark.parametrize('mode', ['blank', 'mixed', 'ambiguous'])
+def test_manual_photo_with_swapped_codes_reuses_answers_and_keeps_blanks_distinct(real_context, mode):
+    from app.models import PaperInstance, PaperInstanceItem
+    from app.services.assessment_protocol import canonical_json
+    db, factory, original, old_item, question = real_context
+    assignment = Assignment(title='Printed identity recovery', chapter_code='s1')
+    db.add(assignment); db.flush()
+    paper = PaperInstance(assignment_id=assignment.id, student_id=original.student_id,
+        version_no=1, status='draft', instance_code='RAT-' + uuid4().hex[:12].upper())
+    db.add(paper); db.flush()
+    item = PaperInstanceItem(paper_instance_id=paper.id, question_id=question.id, order_no=old_item.order_no,
+        question_snapshot=deepcopy(old_item.question_snapshot), answer_snapshot=deepcopy(old_item.answer_snapshot),
+        answer_rule_snapshot=deepcopy(old_item.answer_rule_snapshot),
+        knowledge_point_snapshot=deepcopy(old_item.knowledge_point_snapshot), selection_audit={'source_module': 'required'})
+    db.add(item); db.flush(); paper.status, paper.published_at = 'published', now(); db.flush()
+    scenario = (db, factory, paper, item, question)
+    photos(scenario)
+    run_id, _ = start(scenario)
+    tick(scenario)
+    complete_vision(scenario, values={1: None, 2: None if mode in {'blank', 'ambiguous'} else '负',
+                                      3: None if mode == 'blank' else '30'})
+    task = db.scalar(select(VisionPageTask))
+    parsed = {key: deepcopy(task.result[key]) for key in (
+        'schema_version', 'request_id', 'page_token', 'observed_identity', 'answers')}
+    observed = parsed['observed_identity']
+    observed['artifact_code'], observed['instance_code'] = observed['instance_code'], observed['artifact_code']
+    observed['version_no'] = None
+    if mode == 'ambiguous':
+        parsed['answers'][0].update(recognition_status='ambiguous', answer=None)
+    call = db.scalar(select(VisionPageCall).where(VisionPageCall.task_id == task.id))
+    call.parsed_response, call.raw_response = deepcopy(parsed), canonical_json(parsed)
+    raw = call.raw_response
+    call.status, call.error_code = 'failed', 'PAGE_IDENTITY_MISMATCH'
+    task.status, task.error_code, task.result = 'failed', 'PAGE_IDENTITY_MISMATCH', None
+    job = db.scalar(select(AssignmentGradingJob).where(AssignmentGradingJob.run_id == run_id))
+    service._terminal(job, 'needs_attention', 'PAGE_IDENTITY_MISMATCH', 'previous OCR failure')
+    service.update_run(db, run_id); db.commit()
+    page = read(scenario, run_id)['jobs'][0]['pages'][0]
+    service.retry_page(db, paper.assignment_id, run_id, job.id, 1, retry_page_request(page)); db.commit()
+    assert db.scalar(select(func.count()).select_from(VisionPageTask)) == 1
+    assert db.scalar(select(func.count()).select_from(VisionPageCall)) == 1
+    tick(scenario); tick(scenario)
+    db.refresh(call)
+    assert call.status == 'failed' and call.error_code == 'PAGE_IDENTITY_MISMATCH'
+    assert call.raw_response == raw and call.parsed_response == parsed
+    head = db.scalar(select(AnswerTranscription))
+    assert all(unit['recognition_status'] != 'missing' for unit in head.units)
+    assert head.evidence['pages'][0]['identity_check']['source'] == 'printed_identity'
+    attempt = db.scalar(select(Attempt).where(Attempt.paper_instance_item_id == item.id))
+    if mode == 'ambiguous':
+        assert attempt.grade_status == 'needs_review'
+        assert len(attempt.grading_details['recognition_issues']) == 1
+        assert attempt.grading_details['recognition_issues'][0]['recognition_status'] == 'ambiguous'
+        results = attempt.grading_details['item_results']
+        assert results[0]['is_correct'] is None
+        assert results[1]['is_correct'] is False and results[1]['reason_code'] == 'blank_answer'
+    else:
+        assert attempt.is_correct is False
+        assert not attempt.grading_details.get('recognition_issues')
+        if mode == 'mixed':
+            blank_result = attempt.grading_details['item_results'][0]
+            assert blank_result['is_correct'] is False and blank_result['reason_code'] == 'blank_answer'
+
+
 def retry_page_request(page):
     from app.schemas.assignment_grading import RetryExtractionPage
     return RetryExtractionPage(operation_id=uuid4(), expected_task_id=UUID(page["task_id"]),

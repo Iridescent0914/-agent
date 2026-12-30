@@ -26,6 +26,7 @@ def current_input(db, assignment_id, export_kind='full'):
     signature = {"title": assignment.title, "assignment_type": assignment.assignment_type,
         "answer_cards": get_settings().stage6_enabled,
         "layout": LAYOUT_VERSION, "renderer": RENDERER_VERSION,
+        "print_layout": renderer.PRINT_LAYOUT_VERSION,
         "papers": sorted([[str(p.id), p.version_no, students[p.student_id].student_code] for p in papers])}
     if export_kind != 'full':
         signature.update(export_kind=export_kind, export_format_version='split-v1')

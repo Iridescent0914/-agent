@@ -29,9 +29,14 @@ function gradeSource(attempt: AttemptResult, processing: boolean) {
 }
 
 function recognitionIssueText(attempt: AttemptResult) {
-  const units = attempt.grading_details.recognition_issues as Array<{ page_no?: number; subquestion_no?: number; blank_no?: number; recognition_status?: string }>
+  const units = attempt.grading_details.recognition_issues as Array<{ page_no?: number; subquestion_no?: number; blank_no?: number; recognition_status?: string; issue_code?: string }>
   const reasons: Record<string, string> = { ambiguous: '涂改答案无法辨认', illegible: '字迹无法辨认', missing: '答题页或作答区域缺失' }
-  return units.map(unit => `第 ${unit.page_no ?? '?'} 页 · 第 ${unit.subquestion_no ?? '?'} 小题第 ${unit.blank_no ?? '?'} 空：${reasons[unit.recognition_status ?? ''] ?? '未能提取'}`).join('；')
+  return units.map(unit => {
+    const reason = unit.issue_code === 'PAGE_IDENTITY_MISMATCH' ? '本页编号识别未通过，暂未采用该页答案'
+      : unit.issue_code ? '本页提取未完成，暂未取得本空的识别结果'
+        : reasons[unit.recognition_status ?? ''] ?? '未能提取'
+    return `第 ${unit.page_no ?? '?'} 页 · 第 ${unit.subquestion_no ?? '?'} 小题第 ${unit.blank_no ?? '?'} 空：${reason}`
+  }).join('；')
 }
 
 export function PaperGradingPage() {

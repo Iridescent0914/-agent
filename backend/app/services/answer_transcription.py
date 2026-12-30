@@ -380,7 +380,7 @@ def repair_automatic(db, paper_id, artifact_id, request, *, grading_run_id):
         unit = original
         candidate = by_key.get(original["slot_key"])
         if (original["paper_instance_item_id"] in targets and original["recognition_status"] not in {"readable", "blank"}
-                and candidate and candidate["recognition_status"] in {"readable", "blank"}):
+                and candidate and not candidate.get("issue_code") and candidate != original):
             unit = candidate
             changed.add(original["paper_instance_item_id"])
             changed_pages.add(original["page_no"])
@@ -411,9 +411,8 @@ def repair_automatic(db, paper_id, artifact_id, request, *, grading_run_id):
                 {"item_id": u["item_id"], "answer": u["answer"]} for u in units]}
             if isinstance(item.answer_snapshot, dict) and item.answer_snapshot.get("kind") == "group" else units[0]["answer"])
         reference, rule, _ = submission_workflow._grading_reference(item, attempt)
-        result = submission_workflow.GradeResult(normalized_answer=None, grade_status="needs_review", is_correct=None,
-            reason_code="recognition_unresolved", match_type=rule.get("answer_match_type", "exact")) if issues else (
-            submission_workflow.grade_answer(answer, reference, rule, response_status="blank" if answer is None else "answered"))
+        result = submission_workflow.grade_recognized_answer(answer, reference, rule,
+            response_status="blank" if answer is None else "answered", issues=issues)
         details = {**attempt.grading_details, **result.details()}
         details.pop("automatic_grading_pending", None)
         details.pop("recognition_issues", None)

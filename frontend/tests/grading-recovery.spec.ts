@@ -6,7 +6,7 @@ const paper = '00000000-0000-4000-8000-000000003003'
 const prefix = `/internal/stage6/assignments/${assignment}/answer-uploads`
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHZkAAAAASUVORK5CYII=', 'base64')
 
-async function setup(page: Page, { orphan = false, noSubmission = false, running = false } = {}) {
+async function setup(page: Page, { orphan = false, noSubmission = false, running = false, identityBlocked = false } = {}) {
   let unfinished = orphan, submitted = !noSubmission, verdict = false, secondVerdict = false
   let submissionReads = 0, cancels = 0, starts = 0
   let processing = running, modelComplete = false
@@ -24,6 +24,8 @@ async function setup(page: Page, { orphan = false, noSubmission = false, running
       revision_no: 2, grade_status: n === 1 && modelComplete ? 'auto_confirmed' : n === 1 && verdict || n === 2 && secondVerdict ? 'teacher_confirmed' : 'needs_review',
       is_correct: n === 1 && (verdict || modelComplete) ? true : n === 2 && secondVerdict ? false : null,
       grading_details: { recognition_accepted_automatically: !noSubmission, automatic_grading_pending: { grading_run_id: 'stopped-run' },
+        ...(identityBlocked && n === 1 ? { recognition_issues: [{ page_no: 2, subquestion_no: 5, blank_no: 1,
+          recognition_status: 'missing', issue_code: 'PAGE_IDENTITY_MISMATCH' }] } : {}),
         ...(modelComplete && n === 1 ? { equivalence_review: { adoption_mode: 'automatic' } } : {}) } } : null })
   const detail = () => ({ paper_instance_id: paper, assignment_id: assignment, assignment_title: '恢复测试',
     student_code: 'S1', student_name: '学生1', student_id: 'student-1', instance_code: 'TEST-1', version_no: 1,
@@ -104,6 +106,14 @@ test('terminal model uncertainty shows manual grading and stops processing polli
   const initialReads = state.counts().submissionReads
   await page.clock.fastForward(10000)
   expect(state.counts().submissionReads).toBe(initialReads)
+  expect(state.unexpected).toEqual([])
+})
+
+test('identity-blocked results are not presented as missing answer regions', async ({ page }) => {
+  const state = await setup(page, { identityBlocked: true })
+  await page.goto(`/paper-instances/${paper}/grading`)
+  await expect(page.getByText(/本页编号识别未通过，暂未采用该页答案/)).toBeVisible()
+  await expect(page.getByText(/答题页或作答区域缺失/)).toHaveCount(0)
   expect(state.unexpected).toEqual([])
 })
 
